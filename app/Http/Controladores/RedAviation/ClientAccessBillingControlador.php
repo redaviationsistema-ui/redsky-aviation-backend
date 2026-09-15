@@ -12,6 +12,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Stripe\BillingPortal\Session as BillingPortalSession;
 use Stripe\Checkout\Session;
@@ -52,6 +53,245 @@ class ClientAccessBillingControlador extends ControladorBase
         ]);
     }
 
+    public function subscription(Request $request)
+    {
+        $user = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+        $latestPayment = $this->latestPaymentForUser($user);
+
+        if ($request->boolean('refresh') && $user->provider_subscription_id && config('services.stripe.secret')) {
+            try {
+                Stripe::setApiKey((string) config('services.stripe.secret'));
+                $subscription = StripeSubscription::retrieve((string) $user->provider_subscription_id);
+                $latestPayment = $this->persistSubscriptionSnapshot(
+                    user: $user,
+                    subscription: $subscription,
+                    source: 'client_access_subscription_status_refresh',
+                    payment: $latestPayment,
+                );
+                $user = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+            } catch (\Throwable $exception) {
+                Log::warning('client_access_subscription_refresh_failed', [
+                    'user_id' => $user->id,
+                    'provider_subscription_id' => $user->provider_subscription_id,
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+        }
+
+        return $this->ok([
+            'subscription' => $this->buildSubscriptionPayload($user, $latestPayment),
+            'access' => $this->buildAccessPayload($user, $latestPayment),
+        ]);
+    }
+
+    public function cancelSubscription(Request $request)
+    {
+        if ($response = $this->ensureStripeIsConfigured()) {
+            return $response;
+        }
+
+        $user = $request->user()->fresh();
+        abort_if(! $user->provider_subscription_id, 409, 'No encontramos una suscripcion Stripe activa para cancelar renovacion.');
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        $subscription = StripeSubscription::update((string) $user->provider_subscription_id, [
+            'cancel_at_period_end' => true,
+        ]);
+
+        $latestPayment = $this->persistSubscriptionSnapshot(
+            user: $user,
+            subscription: $subscription,
+            source: 'client_access_subscription_cancel_requested',
+            payment: $this->latestPaymentForUser($user),
+        );
+
+        Log::info('client_access_subscription_cancel_requested', [
+            'user_id' => $user->id,
+            'billing_plan_id' => $latestPayment?->billing_plan_id,
+            'access_payment_id' => $latestPayment?->id,
+            'provider_subscription_id' => (string) ($subscription->id ?? $user->provider_subscription_id),
+            'status' => (string) ($subscription->status ?? ''),
+            'cancel_at_period_end' => (bool) ($subscription->cancel_at_period_end ?? true),
+            'period_end' => $this->timestampToIso($subscription->current_period_end ?? null),
+        ]);
+
+        $freshUser = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+
+        return $this->ok([
+            'subscription' => $this->buildSubscriptionPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'access' => $this->buildAccessPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'message' => 'La renovacion automatica fue cancelada. El acceso permanece activo hasta el fin del periodo pagado.',
+        ]);
+    }
+
+    public function resumeSubscription(Request $request)
+    {
+        if ($response = $this->ensureStripeIsConfigured()) {
+            return $response;
+        }
+
+        $user = $request->user()->fresh();
+        abort_if(! $user->provider_subscription_id, 409, 'No encontramos una suscripcion Stripe para reactivar renovacion.');
+        abort_if($user->access_expires_at && Carbon::parse($user->access_expires_at)->isPast(), 409, 'La suscripcion ya termino. Crea un checkout nuevo.');
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        $subscription = StripeSubscription::update((string) $user->provider_subscription_id, [
+            'cancel_at_period_end' => false,
+        ]);
+
+        $latestPayment = $this->persistSubscriptionSnapshot(
+            user: $user,
+            subscription: $subscription,
+            source: 'client_access_subscription_resume_requested',
+            payment: $this->latestPaymentForUser($user),
+        );
+
+        Log::info('client_access_subscription_resume_requested', [
+            'user_id' => $user->id,
+            'billing_plan_id' => $latestPayment?->billing_plan_id,
+            'access_payment_id' => $latestPayment?->id,
+            'provider_subscription_id' => (string) ($subscription->id ?? $user->provider_subscription_id),
+            'status' => (string) ($subscription->status ?? ''),
+            'cancel_at_period_end' => (bool) ($subscription->cancel_at_period_end ?? false),
+            'period_end' => $this->timestampToIso($subscription->current_period_end ?? null),
+        ]);
+
+        $freshUser = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+
+        return $this->ok([
+            'subscription' => $this->buildSubscriptionPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'access' => $this->buildAccessPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'message' => 'La renovacion automatica fue reactivada.',
+        ]);
+    }
+
+    public function changeSubscriptionPlan(Request $request)
+    {
+        if ($response = $this->ensureStripeIsConfigured()) {
+            return $response;
+        }
+
+        $data = $request->validate([
+            'billing_plan_id' => ['nullable', 'integer', 'min:1'],
+            'plan_code' => ['nullable', 'string', 'max:100'],
+        ]);
+        abort_if(
+            empty($data['billing_plan_id']) && trim((string) ($data['plan_code'] ?? '')) === '',
+            422,
+            'Selecciona el plan destino.'
+        );
+
+        $user = $request->user()->fresh();
+        $latestPayment = $this->latestPaymentForUser($user);
+        abort_if(! $user->provider_subscription_id, 409, 'No encontramos una suscripcion Stripe activa para programar cambio.');
+        abort_if(! $latestPayment?->billingPlan, 409, 'No encontramos el plan actual de la suscripcion.');
+
+        $targetPlan = $this->billingPlanServicio->resolvePlanForCheckout(
+            isset($data['billing_plan_id']) ? (int) $data['billing_plan_id'] : null,
+            $data['plan_code'] ?? null,
+        );
+        abort_if((int) $targetPlan->id === (int) $latestPayment->billing_plan_id, 422, 'El plan destino ya es el plan actual.');
+
+        $currentPeriodEnd = $this->resolveSubscriptionPeriodEnd($user, $latestPayment);
+        abort_if(! $currentPeriodEnd || $currentPeriodEnd->isPast(), 409, 'La suscripcion actual ya termino. Crea un checkout nuevo.');
+
+        $existingChange = $this->pendingPlanChangeFromPayment($latestPayment);
+        if (
+            ($existingChange['status'] ?? '') === 'scheduled' &&
+            (int) ($existingChange['billing_plan_id'] ?? 0) === (int) $targetPlan->id
+        ) {
+            return $this->ok([
+                'subscription' => $this->buildSubscriptionPayload($user, $latestPayment),
+                'access' => $this->buildAccessPayload($user, $latestPayment),
+                'message' => 'El cambio de plan ya estaba programado.',
+            ]);
+        }
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        $subscription = StripeSubscription::update((string) $user->provider_subscription_id, [
+            'cancel_at_period_end' => true,
+        ]);
+
+        $latestPayment = $this->persistSubscriptionSnapshot(
+            user: $user,
+            subscription: $subscription,
+            source: 'client_access_plan_change_requested',
+            payment: $latestPayment,
+            pendingPlanChange: [
+                'billing_plan_id' => $targetPlan->id,
+                'plan_code' => $targetPlan->code,
+                'status' => 'scheduled',
+                'requested_at' => now()->toIso8601String(),
+                'effective_at' => $currentPeriodEnd->toDateString(),
+            ],
+            terminationReason: 'plan_change',
+        );
+
+        Log::info('client_access_plan_change_requested', [
+            'user_id' => $user->id,
+            'current_plan_id' => $latestPayment?->billing_plan_id,
+            'target_plan_id' => $targetPlan->id,
+            'provider_subscription_id' => $user->provider_subscription_id,
+            'requested_at' => now()->toIso8601String(),
+            'effective_at' => $currentPeriodEnd->toDateString(),
+            'status' => 'scheduled',
+        ]);
+
+        $freshUser = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+
+        return $this->ok([
+            'subscription' => $this->buildSubscriptionPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'access' => $this->buildAccessPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'message' => 'El cambio de plan fue programado para el final del periodo actual.',
+        ]);
+    }
+
+    public function cancelSubscriptionPlanChange(Request $request)
+    {
+        if ($response = $this->ensureStripeIsConfigured()) {
+            return $response;
+        }
+
+        $user = $request->user()->fresh();
+        $latestPayment = $this->latestPaymentForUser($user);
+        $pendingChange = $this->pendingPlanChangeFromPayment($latestPayment);
+        abort_if(! $user->provider_subscription_id || ! $latestPayment, 409, 'No encontramos una suscripcion activa.');
+        abort_if(($pendingChange['status'] ?? '') !== 'scheduled', 409, 'No hay un cambio de plan programado para cancelar.');
+
+        $currentPeriodEnd = $this->resolveSubscriptionPeriodEnd($user, $latestPayment);
+        abort_if(! $currentPeriodEnd || $currentPeriodEnd->isPast(), 409, 'El periodo actual ya termino.');
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        $subscription = StripeSubscription::update((string) $user->provider_subscription_id, [
+            'cancel_at_period_end' => false,
+        ]);
+
+        $latestPayment = $this->persistSubscriptionSnapshot(
+            user: $user,
+            subscription: $subscription,
+            source: 'client_access_plan_change_cancelled',
+            payment: $latestPayment,
+            pendingPlanChange: null,
+            terminationReason: null,
+        );
+
+        Log::info('client_access_plan_change_cancelled', [
+            'user_id' => $user->id,
+            'current_plan_id' => $latestPayment?->billing_plan_id,
+            'target_plan_id' => (int) ($pendingChange['billing_plan_id'] ?? 0),
+            'provider_subscription_id' => $user->provider_subscription_id,
+            'status' => 'cancelled',
+        ]);
+
+        $freshUser = $request->user()->fresh(['demo', 'activeSuscripcion.plan']);
+
+        return $this->ok([
+            'subscription' => $this->buildSubscriptionPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'access' => $this->buildAccessPayload($freshUser, $latestPayment?->fresh('billingPlan')),
+            'message' => 'El cambio de plan fue cancelado y la renovacion actual quedo activa.',
+        ]);
+    }
+
     public function create(Request $request)
     {
         if ($response = $this->ensureStripeIsConfigured()) {
@@ -65,6 +305,8 @@ class ClientAccessBillingControlador extends ControladorBase
             'cancel_url' => ['nullable', 'string', 'max:2048'],
             'return_url' => ['nullable', 'string', 'max:2048'],
             'contact_email' => ['nullable', 'string', 'max:255'],
+            'billing_plan_id' => ['nullable', 'integer'],
+            'plan_code' => ['nullable', 'string', 'max:100'],
         ]);
         $intent = strtolower((string) ($data['intent'] ?? 'checkout'));
         $contactEmail = $request->input('contact_email')
@@ -119,10 +361,16 @@ class ClientAccessBillingControlador extends ControladorBase
             }
         }
 
+        $plan = $this->billingPlanServicio->resolvePlanForCheckout(
+            isset($data['billing_plan_id']) ? (int) $data['billing_plan_id'] : null,
+            $data['plan_code'] ?? null,
+        );
+
         $accessPayload = $this->buildAccessPayload($user, $latestPayment);
         $existingCheckoutUrl = trim((string) data_get($latestPayment?->gateway_response, 'checkout_url', ''));
         if (
             $latestPayment &&
+            (int) $latestPayment->billing_plan_id === (int) $plan->id &&
             in_array((string) $latestPayment->status, ['pending', 'processing', 'payment_pending'], true) &&
             trim((string) $latestPayment->provider_checkout_id) !== '' &&
             $this->isStripeHostedUrl($existingCheckoutUrl) &&
@@ -141,27 +389,40 @@ class ClientAccessBillingControlador extends ControladorBase
             ]);
         }
 
-        $plan = $this->billingPlanServicio->findActiveByCode(BillingPlanServicio::CLIENT_ACCESS_CODE);
-        abort_if(! $plan, 404, 'No encontramos el plan de acceso cliente.');
-
-        $baseAmount = (float) ($plan->amount ?: $plan->price ?: 0);
-        abort_if($baseAmount <= 0, 422, 'El plan de acceso cliente no tiene un monto valido.');
+        $baseAmount = $this->billingPlanServicio->amountForPlan($plan);
 
         $pricing = $this->paymentFeeCalculationServicio->membershipBreakdown($baseAmount);
         $amount = (float) $pricing['total_amount'];
 
         Stripe::setApiKey((string) config('services.stripe.secret'));
 
-        [$periodStart, $periodEnd] = $this->resolveMonthlyAccessPeriod();
-        $payment = $this->createPendingPayment(
-            userId: $user->id,
-            planId: $plan->id,
-            amount: $amount,
-            currency: strtoupper((string) ($plan->currency ?: 'USD')),
-            periodStart: $periodStart,
-            periodEnd: $periodEnd,
-            pricing: $pricing,
-        );
+        [$periodStart, $periodEnd] = $this->resolveAccessPeriodForPlan($plan);
+        $payment = DB::transaction(function () use ($user, $plan, $amount, $periodStart, $periodEnd, $pricing) {
+            Usuario::query()->whereKey($user->id)->lockForUpdate()->first();
+
+            $existingPayment = AccessPayment::query()
+                ->where('user_id', $user->id)
+                ->where('billing_plan_id', $plan->id)
+                ->whereIn('status', ['pending', 'processing', 'payment_pending'])
+                ->whereNull('provider_checkout_id')
+                ->latest('id')
+                ->lockForUpdate()
+                ->first();
+
+            if ($existingPayment) {
+                return $existingPayment;
+            }
+
+            return $this->createPendingPayment(
+                userId: $user->id,
+                planId: $plan->id,
+                amount: $amount,
+                currency: strtoupper((string) ($plan->currency ?: 'USD')),
+                periodStart: $periodStart,
+                periodEnd: $periodEnd,
+                pricing: $pricing,
+            );
+        });
 
         $successUrl = $data['success_url']
             ?? rtrim((string) config('services.stripe.frontend_url'), '/').'/cliente/pago?checkout=success&session_id={CHECKOUT_SESSION_ID}';
@@ -178,6 +439,14 @@ class ClientAccessBillingControlador extends ControladorBase
             'purpose' => 'account_activation',
             'access_payment' => 'true',
         ];
+
+        Log::info('client_access_checkout_creating', [
+            'user_id' => $user->id,
+            'billing_plan_id' => $plan->id,
+            'plan_code' => $plan->code,
+            'billing_cycle' => $plan->billing_cycle,
+            'access_payment_id' => $payment->id,
+        ]);
 
         $sessionPayload = [
             'mode' => 'subscription',
@@ -197,7 +466,21 @@ class ClientAccessBillingControlador extends ControladorBase
             $sessionPayload['customer_email'] = $data['contact_email'] ?? $user->email;
         }
 
-        $session = Session::create($sessionPayload);
+        $stripeIdempotencyKey = sprintf('client-access-checkout:%d:%d:%d', $user->id, $plan->id, $payment->id);
+        $session = Session::create($sessionPayload, [
+            'idempotency_key' => $stripeIdempotencyKey,
+        ]);
+
+        Log::info('client_access_checkout_created', [
+            'user_id' => $user->id,
+            'billing_plan_id' => $plan->id,
+            'plan_code' => $plan->code,
+            'billing_cycle' => $plan->billing_cycle,
+            'access_payment_id' => $payment->id,
+            'provider_checkout_id' => $session->id,
+            'provider_subscription_id' => (string) ($session->subscription ?? ''),
+            'stripe_idempotency_key' => $stripeIdempotencyKey,
+        ]);
 
         $payment->update([
             'provider_checkout_id' => $session->id,
@@ -205,6 +488,7 @@ class ClientAccessBillingControlador extends ControladorBase
                 'pricing' => $pricing,
                 'source' => 'client_access_subscription_checkout_created',
                 'checkout_url' => $session->url,
+                'stripe_idempotency_key' => $stripeIdempotencyKey,
                 'stripe_payload' => json_decode(json_encode($session), true),
             ],
         ]);
@@ -456,10 +740,13 @@ class ClientAccessBillingControlador extends ControladorBase
         ]);
     }
 
-    private function resolveMonthlyAccessPeriod(): array
+    private function resolveAccessPeriodForPlan($plan): array
     {
         $start = now();
-        $end = $start->copy()->addMonthNoOverflow();
+        $billingCycle = $this->billingPlanServicio->billingCycleForPlan($plan);
+        $end = $billingCycle === 'yearly'
+            ? $start->copy()->addYearNoOverflow()
+            : $start->copy()->addMonthNoOverflow();
 
         return [$start, $end];
     }
@@ -478,6 +765,182 @@ class ClientAccessBillingControlador extends ControladorBase
         ]);
     }
 
+    private function buildSubscriptionPayload(Usuario $user, ?AccessPayment $latestPayment = null): array
+    {
+        $payment = $latestPayment ?? $this->latestPaymentForUser($user);
+        $gatewayResponse = is_array($payment?->gateway_response) ? $payment->gateway_response : [];
+        $snapshot = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+        $subscriptionId = (string) ($snapshot['provider_subscription_id'] ?? $payment?->provider_subscription_id ?? $user->provider_subscription_id ?? '');
+        $currentPeriodStart = $snapshot['current_period_start'] ?? optional($payment?->billing_period_start)->toDateString();
+        $currentPeriodEnd = $snapshot['current_period_end'] ?? optional($payment?->billing_period_end)->toDateString() ?? optional($user->access_expires_at)->toDateString();
+        $status = strtolower((string) ($snapshot['status'] ?? $user->access_status ?? ''));
+        $cancelAtPeriodEnd = (bool) ($snapshot['cancel_at_period_end'] ?? false);
+        $pendingPlanChange = is_array($snapshot['pending_plan_change'] ?? null)
+            ? $snapshot['pending_plan_change']
+            : null;
+        $hasSubscription = $subscriptionId !== '';
+        $canManage = $hasSubscription && ! in_array($status, ['canceled', 'cancelled', 'deleted', 'incomplete_expired'], true);
+
+        return [
+            'provider_subscription_id' => $subscriptionId,
+            'provider_customer_id' => (string) ($snapshot['provider_customer_id'] ?? $payment?->provider_customer_id ?? $user->provider_customer_id ?? ''),
+            'plan' => $payment?->billingPlan ? [
+                'id' => $payment->billingPlan->id,
+                'code' => $payment->billingPlan->code,
+                'name' => $payment->billingPlan->name,
+                'billing_cycle' => $this->billingPlanServicio->billingCycleForPlan($payment->billingPlan),
+            ] : null,
+            'status' => $status ?: ($hasSubscription ? 'unknown' : 'legacy_access'),
+            'cancel_at_period_end' => $cancelAtPeriodEnd,
+            'current_period_start' => $currentPeriodStart,
+            'current_period_end' => $currentPeriodEnd,
+            'next_billing_at' => $cancelAtPeriodEnd ? null : $currentPeriodEnd,
+            'auto_renew' => $hasSubscription && $canManage && ! $cancelAtPeriodEnd,
+            'termination_reason' => $snapshot['termination_reason'] ?? null,
+            'pending_plan_change' => $pendingPlanChange ? [
+                ...$pendingPlanChange,
+                'plan' => $this->serializePlanSummary((int) ($pendingPlanChange['billing_plan_id'] ?? 0)),
+            ] : null,
+            'actions' => [
+                'can_cancel_renewal' => $canManage && ! $cancelAtPeriodEnd,
+                'can_resume_renewal' => $canManage && $cancelAtPeriodEnd && (! $currentPeriodEnd || Carbon::parse($currentPeriodEnd)->isFuture()),
+                'can_change_plan' => $canManage && ! $pendingPlanChange && $payment?->billingPlan,
+                'can_cancel_plan_change' => $canManage && ($pendingPlanChange['status'] ?? '') === 'scheduled',
+            ],
+        ];
+    }
+
+    private function persistSubscriptionSnapshot(
+        Usuario $user,
+        object $subscription,
+        string $source,
+        ?AccessPayment $payment = null,
+        ?array $pendingPlanChange = [],
+        ?string $terminationReason = '',
+    ): ?AccessPayment {
+        $targetPayment = $payment ?? $this->latestPaymentForUser($user);
+        $periodStart = $this->timestampToDate($subscription->current_period_start ?? null);
+        $periodEnd = $this->timestampToDate($subscription->current_period_end ?? null);
+        $subscriptionId = (string) ($subscription->id ?? $user->provider_subscription_id ?? '');
+        $customerId = (string) ($subscription->customer ?? $user->provider_customer_id ?? '');
+        $status = strtolower((string) ($subscription->status ?? ''));
+        $cancelAtPeriodEnd = (bool) ($subscription->cancel_at_period_end ?? false);
+        $snapshot = [
+            'status' => $status,
+            'cancel_at_period_end' => $cancelAtPeriodEnd,
+            'current_period_start' => $periodStart,
+            'current_period_end' => $periodEnd,
+            'provider_subscription_id' => $subscriptionId,
+            'provider_customer_id' => $customerId,
+            'source' => $source,
+            'synced_at' => now()->toIso8601String(),
+        ];
+        if ($terminationReason !== '') {
+            $snapshot['termination_reason'] = $terminationReason;
+        }
+        if ($pendingPlanChange !== []) {
+            $snapshot['pending_plan_change'] = $pendingPlanChange;
+        }
+
+        DB::transaction(function () use ($user, $targetPayment, $snapshot, $subscription, $subscriptionId, $customerId, $periodStart, $periodEnd, $status, $cancelAtPeriodEnd, $source, $pendingPlanChange, $terminationReason) {
+            if ($targetPayment) {
+                $gatewayResponse = is_array($targetPayment->gateway_response) ? $targetPayment->gateway_response : [];
+                $existingSubscription = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+                $gatewayResponse['subscription'] = array_merge($existingSubscription, $snapshot);
+                if ($pendingPlanChange === null) {
+                    unset($gatewayResponse['subscription']['pending_plan_change']);
+                }
+                if ($terminationReason === null) {
+                    unset($gatewayResponse['subscription']['termination_reason']);
+                }
+                $gatewayResponse['subscription_payload'] = json_decode(json_encode($subscription), true);
+
+                $targetPayment->update([
+                    'provider_subscription_id' => $subscriptionId ?: $targetPayment->provider_subscription_id,
+                    'provider_customer_id' => $customerId ?: $targetPayment->provider_customer_id,
+                    'billing_period_start' => $periodStart ?: $targetPayment->billing_period_start,
+                    'billing_period_end' => $periodEnd ?: $targetPayment->billing_period_end,
+                    'gateway_response' => $gatewayResponse,
+                ]);
+            }
+
+            $updates = [
+                'provider_subscription_id' => $subscriptionId ?: DB::raw('provider_subscription_id'),
+                'provider_customer_id' => $customerId ?: DB::raw('provider_customer_id'),
+                'access_expires_at' => $periodEnd ? Carbon::parse($periodEnd)->endOfDay() : DB::raw('access_expires_at'),
+                'updated_at' => now(),
+            ];
+
+            if (in_array($status, ['active', 'trialing'], true)) {
+                $updates['access_status'] = 'active';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            } elseif ($status === 'past_due') {
+                $updates['access_status'] = 'past_due';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = $user->grace_period_ends_at ?: now()->addDays(7);
+            } elseif (in_array($status, ['canceled', 'cancelled', 'deleted', 'incomplete_expired'], true)) {
+                $periodStillActive = $periodEnd && Carbon::parse($periodEnd)->endOfDay()->isFuture();
+                $updates['access_status'] = $periodStillActive ? 'active' : 'expired';
+                $updates['has_paid_access'] = $periodStillActive;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            }
+
+            DB::table('users')->where('id', $user->id)->update($updates);
+        });
+
+        return $targetPayment?->fresh('billingPlan');
+    }
+
+    private function pendingPlanChangeFromPayment(?AccessPayment $payment): ?array
+    {
+        $gatewayResponse = is_array($payment?->gateway_response) ? $payment->gateway_response : [];
+        $subscription = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+        return is_array($subscription['pending_plan_change'] ?? null) ? $subscription['pending_plan_change'] : null;
+    }
+
+    private function resolveSubscriptionPeriodEnd(Usuario $user, ?AccessPayment $payment = null): ?Carbon
+    {
+        $gatewayResponse = is_array($payment?->gateway_response) ? $payment->gateway_response : [];
+        $snapshot = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+        $value = $snapshot['current_period_end'] ?? $payment?->billing_period_end ?? $user->access_expires_at ?? null;
+        return $value ? Carbon::parse($value)->endOfDay() : null;
+    }
+
+    private function serializePlanSummary(int $planId): ?array
+    {
+        $plan = $planId > 0 ? $this->billingPlanServicio->findById($planId) : null;
+        if (! $plan) {
+            return null;
+        }
+
+        return [
+            'id' => $plan->id,
+            'code' => $plan->code,
+            'name' => $plan->name,
+            'amount' => $this->billingPlanServicio->amountForPlan($plan),
+            'currency' => $plan->currency ?: 'USD',
+            'billing_cycle' => $this->billingPlanServicio->billingCycleForPlan($plan),
+            'is_active' => (bool) $plan->is_active && (string) $plan->status === 'active',
+        ];
+    }
+
+    private function timestampToDate(mixed $timestamp): ?string
+    {
+        return ! empty($timestamp)
+            ? Carbon::createFromTimestamp((int) $timestamp)->toDateString()
+            : null;
+    }
+
+    private function timestampToIso(mixed $timestamp): ?string
+    {
+        return ! empty($timestamp)
+            ? Carbon::createFromTimestamp((int) $timestamp)->toIso8601String()
+            : null;
+    }
+
     private function resolveAccessPaymentPreview(): ?array
     {
         $plan = $this->billingPlanServicio->findActiveByCode(BillingPlanServicio::CLIENT_ACCESS_CODE);
@@ -485,7 +948,7 @@ class ClientAccessBillingControlador extends ControladorBase
             return null;
         }
 
-        $baseAmount = (float) ($plan->amount ?: $plan->price ?: 0);
+        $baseAmount = $this->billingPlanServicio->amountForPlan($plan);
         if ($baseAmount <= 0) {
             return null;
         }
@@ -575,6 +1038,7 @@ class ClientAccessBillingControlador extends ControladorBase
                 'name' => $payment->billingPlan->name,
                 'amount' => $payment->billingPlan->amount,
                 'currency' => $payment->billingPlan->currency,
+                'billing_cycle' => $this->billingPlanServicio->billingCycleForPlan($payment->billingPlan),
             ] : null,
             'gateway_response' => $gatewayResponse,
             'created_at' => $payment->created_at,

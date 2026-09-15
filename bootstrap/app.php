@@ -3,6 +3,9 @@
 use App\Consola\Comandos\CrearOperacionSmokeSobrecargoComando;
 use App\Consola\Comandos\EliminarOperacionSmokeSobrecargoComando;
 use App\Consola\Comandos\EnviarRecordatoriosOperativosSobrecargoComando;
+use App\Consola\Comandos\BillingHealthComando;
+use App\Consola\Comandos\BillingReconcileComando;
+use App\Consola\Comandos\ExpirarAccesosClientesComando;
 use App\Consola\Comandos\ExpirarAircraftHoldsComando;
 use App\Consola\Comandos\ExpirarCotizacionesComando;
 use App\Consola\Comandos\ExpirarDemosComando;
@@ -116,6 +119,9 @@ return Application::configure(basePath: dirname(__DIR__))
         CrearOperacionSmokeSobrecargoComando::class,
         EliminarOperacionSmokeSobrecargoComando::class,
         EnviarRecordatoriosOperativosSobrecargoComando::class,
+        ExpirarAccesosClientesComando::class,
+        BillingHealthComando::class,
+        BillingReconcileComando::class,
     ])
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->append(\App\Http\Intermediarios\ApiResponsePrivacy::class);

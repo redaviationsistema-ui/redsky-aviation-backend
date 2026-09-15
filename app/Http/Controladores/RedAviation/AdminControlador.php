@@ -35,6 +35,7 @@ use App\Servicios\Administracion\AdminSettingsServicio;
 use App\Servicios\Administracion\AdminVuelosServicio;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftStateService;
+use App\Servicios\Billing\BillingConsistencyServicio;
 use App\Servicios\Operaciones\ReservationLifecycleService;
 use App\Servicios\RedAviation\KpiSaasServicio;
 use App\Servicios\RedAviation\VisibilidadServicio;
@@ -65,6 +66,7 @@ use Shuchkin\SimpleXLSXGen;
 use Stripe\Checkout\Session;
 use Stripe\PaymentIntent;
 use Stripe\Stripe;
+use Stripe\Subscription as StripeSubscription;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AdminControlador extends ControladorBase
@@ -142,6 +144,7 @@ class AdminControlador extends ControladorBase
         private readonly CrewOperationalNotificationService $crewNotifications,
         private readonly CrewOperationalMetricsService $crewMetrics,
         private readonly CrewOperationWorkflowService $crewOperationWorkflowService,
+        private readonly BillingConsistencyServicio $billingConsistencyServicio,
     ) {}
 
     public function dashboard(Request $request)
@@ -2741,7 +2744,7 @@ class AdminControlador extends ControladorBase
             ->with([
                 'user:id,name,email,phone,access_status,has_paid_access,paid_access_at,access_expires_at,access_payment_id',
                 'user.profile:id,user_id,company_name',
-                'billingPlan:id,name,code,billing_cycle',
+                'billingPlan:id,name,code,billing_cycle,amount,currency',
             ])
             ->latest('id')
             ->paginate(50);
@@ -2758,10 +2761,14 @@ class AdminControlador extends ControladorBase
                 return [
                     'id' => $payment->id,
                     'user_id' => $payment->user_id,
+                    'billing_plan_id' => $payment->billing_plan_id,
+                    'plan_code' => $payment->billingPlan?->code,
+                    'plan_name' => $payment->billingPlan?->name,
+                    'billing_cycle' => $payment->billingPlan?->billing_cycle,
                     'amount' => $payment->amount,
                     'base_amount' => round($baseAmount, 2),
                     'stripe_fee' => round($stripeFee, 2),
-                    'administrative_fee' => 0.0,
+                    'administrative_fee' => round((float) ($storedPricing['administrative_fee'] ?? 0), 2),
                     'total_amount' => round($totalAmount, 2),
                     'currency' => $payment->currency,
                     'status' => $payment->status,
@@ -2790,6 +2797,8 @@ class AdminControlador extends ControladorBase
                         'name' => $payment->billingPlan->name,
                         'code' => $payment->billingPlan->code,
                         'billing_cycle' => $payment->billingPlan->billing_cycle,
+                        'amount' => $payment->billingPlan->amount,
+                        'currency' => $payment->billingPlan->currency,
                     ] : null,
                 ];
             }),
@@ -2858,6 +2867,168 @@ class AdminControlador extends ControladorBase
             'reconciled' => $reconciled,
             'failures' => $failures,
         ]);
+    }
+
+    public function previewClientAccessSubscriptionReconcile(Usuario $user): JsonResponse
+    {
+        $latestPayment = AccessPayment::query()
+            ->with('billingPlan:id,code,name,billing_cycle,status,is_active')
+            ->where('user_id', $user->id)
+            ->latest('id')
+            ->first();
+
+        return $this->ok([
+            'user_id' => $user->id,
+            'payment_id' => $latestPayment?->id,
+            'consistency' => $this->billingConsistencyServicio->checkUser($user, $latestPayment),
+            'differences' => $this->buildClientAccessReconcileDifferences($user, $latestPayment, null),
+            'safe_fixes' => [],
+            'dry_run' => true,
+        ]);
+    }
+
+    public function reconcileClientAccessSubscription(Usuario $user): JsonResponse
+    {
+        if ($response = $this->ensureStripeConfigured()) {
+            return $response;
+        }
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+
+        $latestPayment = AccessPayment::query()
+            ->with('billingPlan:id,code,name,billing_cycle,status,is_active')
+            ->where('user_id', $user->id)
+            ->latest('id')
+            ->first();
+        $subscriptionId = trim((string) ($user->provider_subscription_id ?: $latestPayment?->provider_subscription_id));
+        abort_if($subscriptionId === '', 422, 'El usuario no tiene provider_subscription_id para reconciliar.');
+
+        $subscription = StripeSubscription::retrieve($subscriptionId);
+        $differences = $this->buildClientAccessReconcileDifferences($user, $latestPayment, $subscription);
+        $safeFixes = [];
+
+        DB::transaction(function () use ($user, $latestPayment, $subscription, $subscriptionId, &$safeFixes) {
+            $lockedUser = Usuario::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $lockedPayment = $latestPayment
+                ? AccessPayment::query()->whereKey($latestPayment->id)->lockForUpdate()->first()
+                : null;
+
+            $status = strtolower((string) ($subscription->status ?? ''));
+            $periodStart = ! empty($subscription->current_period_start)
+                ? Carbon::createFromTimestamp((int) $subscription->current_period_start)->toDateString()
+                : $lockedPayment?->billing_period_start?->toDateString();
+            $periodEnd = ! empty($subscription->current_period_end)
+                ? Carbon::createFromTimestamp((int) $subscription->current_period_end)->toDateString()
+                : $lockedPayment?->billing_period_end?->toDateString();
+            $periodStillActive = $periodEnd && Carbon::parse($periodEnd)->endOfDay()->isFuture();
+
+            if ($lockedPayment) {
+                $gatewayResponse = is_array($lockedPayment->gateway_response) ? $lockedPayment->gateway_response : [];
+                $gatewayResponse['subscription'] = array_merge(
+                    is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [],
+                    [
+                        'status' => $status,
+                        'cancel_at_period_end' => (bool) ($subscription->cancel_at_period_end ?? false),
+                        'current_period_start' => $periodStart,
+                        'current_period_end' => $periodEnd,
+                        'provider_subscription_id' => $subscriptionId,
+                        'provider_customer_id' => (string) ($subscription->customer ?? $lockedUser->provider_customer_id ?? ''),
+                        'source' => 'admin_reconcile',
+                        'synced_at' => now()->toIso8601String(),
+                    ],
+                );
+
+                $lockedPayment->update([
+                    'provider_subscription_id' => $subscriptionId,
+                    'provider_customer_id' => (string) ($subscription->customer ?? $lockedPayment->provider_customer_id),
+                    'billing_period_start' => $periodStart ?: $lockedPayment->billing_period_start,
+                    'billing_period_end' => $periodEnd ?: $lockedPayment->billing_period_end,
+                    'gateway_response' => $gatewayResponse,
+                ]);
+                $safeFixes[] = 'subscription_snapshot';
+            }
+
+            $updates = [
+                'provider_subscription_id' => $subscriptionId,
+                'provider_customer_id' => (string) ($subscription->customer ?? $lockedUser->provider_customer_id),
+                'access_expires_at' => $periodEnd ? Carbon::parse($periodEnd)->endOfDay() : $lockedUser->access_expires_at,
+                'updated_at' => now(),
+            ];
+
+            if (in_array($status, ['active', 'trialing'], true)) {
+                $updates['access_status'] = 'active';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            } elseif ($status === 'past_due') {
+                $updates['access_status'] = 'past_due';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = $lockedUser->grace_period_ends_at ?: now()->addDays(7);
+            } elseif (in_array($status, ['unpaid', 'paused', 'incomplete_expired', 'canceled'], true)) {
+                $updates['access_status'] = $periodStillActive ? 'active' : 'expired';
+                $updates['has_paid_access'] = $periodStillActive;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            }
+
+            DB::table('users')->where('id', $lockedUser->id)->update($updates);
+            $safeFixes[] = 'user_access_state';
+        });
+
+        $freshUser = $user->fresh();
+        $freshPayment = $latestPayment?->fresh('billingPlan');
+
+        Log::info('client_access_subscription_admin_reconciled', [
+            'user_id' => $user->id,
+            'access_payment_id' => $freshPayment?->id,
+            'billing_plan_id' => $freshPayment?->billing_plan_id,
+            'provider_invoice_id' => $freshPayment?->provider_invoice_id,
+            'provider_subscription_id' => $subscriptionId,
+            'old_status' => $user->access_status,
+            'new_status' => $freshUser->access_status,
+            'safe_fixes' => $safeFixes,
+        ]);
+
+        return $this->ok([
+            'user_id' => $freshUser->id,
+            'payment_id' => $freshPayment?->id,
+            'differences' => $differences,
+            'safe_fixes' => $safeFixes,
+            'consistency' => $this->billingConsistencyServicio->checkUser($freshUser, $freshPayment),
+        ]);
+    }
+
+    private function buildClientAccessReconcileDifferences(Usuario $user, ?AccessPayment $payment, mixed $subscription): array
+    {
+        if (! $subscription) {
+            return [];
+        }
+
+        $stripeStatus = strtolower((string) ($subscription->status ?? ''));
+        $stripePeriodEnd = ! empty($subscription->current_period_end)
+            ? Carbon::createFromTimestamp((int) $subscription->current_period_end)->endOfDay()->toDateTimeString()
+            : null;
+        $localPeriodEnd = $user->access_expires_at ? Carbon::parse($user->access_expires_at)->endOfDay()->toDateTimeString() : null;
+        $gatewayResponse = is_array($payment?->gateway_response) ? $payment->gateway_response : [];
+        $snapshot = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+
+        return collect([
+            [
+                'field' => 'access_status',
+                'local' => $user->access_status,
+                'stripe' => $stripeStatus,
+            ],
+            [
+                'field' => 'access_expires_at',
+                'local' => $localPeriodEnd,
+                'stripe' => $stripePeriodEnd,
+            ],
+            [
+                'field' => 'subscription.cancel_at_period_end',
+                'local' => $snapshot['cancel_at_period_end'] ?? null,
+                'stripe' => (bool) ($subscription->cancel_at_period_end ?? false),
+            ],
+        ])->filter(fn (array $difference) => $difference['local'] !== $difference['stripe'])->values()->all();
     }
 
     public function subscriptionPayments()

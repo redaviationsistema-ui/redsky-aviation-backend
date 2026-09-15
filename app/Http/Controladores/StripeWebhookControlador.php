@@ -11,6 +11,7 @@ use App\Modelos\Suscripcion;
 use App\Modelos\SuscripcionAeronave;
 use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
+use App\Servicios\Billing\BillingConsistencyServicio;
 use App\Servicios\Billing\FlightMembershipService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
 use Carbon\Carbon;
@@ -32,6 +33,8 @@ class StripeWebhookControlador extends ControladorBase
 
     private readonly ProviderAircraftSubscriptionService $providerAircraftSubscriptionService;
 
+    private readonly BillingConsistencyServicio $billingConsistencyServicio;
+
     private ?string $currentWebhookEventId = null;
 
     private ?string $currentWebhookEventType = null;
@@ -44,10 +47,12 @@ class StripeWebhookControlador extends ControladorBase
         ?AircraftAvailabilityService $aircraftAvailabilityService = null,
         ?FlightMembershipService $flightMembershipService = null,
         ?ProviderAircraftSubscriptionService $providerAircraftSubscriptionService = null,
+        ?BillingConsistencyServicio $billingConsistencyServicio = null,
     ) {
         $this->aircraftAvailabilityService = $aircraftAvailabilityService ?? app(AircraftAvailabilityService::class);
         $this->flightMembershipService = $flightMembershipService ?? app(FlightMembershipService::class);
         $this->providerAircraftSubscriptionService = $providerAircraftSubscriptionService ?? app(ProviderAircraftSubscriptionService::class);
+        $this->billingConsistencyServicio = $billingConsistencyServicio ?? app(BillingConsistencyServicio::class);
     }
 
     public function handle(Request $request)
@@ -428,26 +433,32 @@ class StripeWebhookControlador extends ControladorBase
         $context = $metadata['billing_context'] ?? null;
 
         if ($context === 'client_access_subscription') {
-            $payment = AccessPayment::query()
-                ->where('id', (int) ($metadata['access_payment_id'] ?? 0))
-                ->orWhere('provider_checkout_id', (string) ($session->id ?? ''))
-                ->latest('id')
-                ->first();
+            $payment = $this->findAccessPaymentForSubscription(
+                userId: (int) ($metadata['user_id'] ?? 0),
+                providerSubscriptionId: (string) ($session->subscription ?? ''),
+                providerCheckoutId: (string) ($session->id ?? ''),
+                accessPaymentId: (int) ($metadata['access_payment_id'] ?? 0),
+                billingPlanId: (int) ($metadata['billing_plan_id'] ?? 0),
+                planCode: (string) ($metadata['plan_code'] ?? ''),
+            );
 
-            if ($payment) {
+            if ($payment && $this->accessPaymentStatusPrecedence((string) $payment->status) < $this->accessPaymentStatusPrecedence('paid')) {
+                $gatewayResponse = is_array($payment->gateway_response) ? $payment->gateway_response : [];
+                $gatewayResponse['checkout_expired'] = json_decode(json_encode($session), true);
                 $payment->update([
                     'status' => 'cancelled',
-                    'gateway_response' => json_decode(json_encode($session), true),
+                    'gateway_response' => $gatewayResponse,
                 ]);
 
+                $user = $payment->user;
+                $nextAccessStatus = $user?->has_paid_access
+                    ? $user->access_status
+                    : (((int) ($user?->free_quotes_used ?? 0) >= max((int) ($user?->free_quote_limit ?? 1), 1))
+                        ? 'trial_used'
+                        : 'trial_active');
+
                 DB::table('users')->where('id', $payment->user_id)->update([
-                    'access_status' => DB::raw("
-                        case
-                            when has_paid_access = true then access_status
-                            when coalesce(free_quotes_used, 0) >= greatest(coalesce(free_quote_limit, 1), 1) then 'trial_used'
-                            else 'trial_active'
-                        end
-                    "),
+                    'access_status' => $nextAccessStatus,
                     'updated_at' => now(),
                 ]);
             }
@@ -1068,14 +1079,54 @@ class StripeWebhookControlador extends ControladorBase
             return;
         }
 
-        $payment = $this->findAccessPaymentForSubscription($userId, $providerSubscriptionId, $providerInvoiceId);
-        if (! $payment) {
-            $planId = (int) ($metadata['billing_plan_id'] ?? 0);
-            if ($planId <= 0) {
-                return;
+        $payment = DB::transaction(function () use ($invoice, $metadata, $userId, $providerInvoiceId, $providerSubscriptionId, $providerCustomerId) {
+            Usuario::query()->whereKey($userId)->lockForUpdate()->first();
+
+            $payment = $providerInvoiceId !== ''
+                ? AccessPayment::query()
+                    ->where('user_id', $userId)
+                    ->where('provider_invoice_id', $providerInvoiceId)
+                    ->lockForUpdate()
+                    ->first()
+                : null;
+
+            if (! $payment && (int) ($metadata['access_payment_id'] ?? 0) > 0) {
+                $candidate = AccessPayment::query()
+                    ->where('user_id', $userId)
+                    ->whereKey((int) $metadata['access_payment_id'])
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($candidate && in_array((string) $candidate->status, ['pending', 'processing', 'payment_pending'], true) && trim((string) $candidate->provider_invoice_id) === '') {
+                    $payment = $candidate;
+                }
             }
 
-            $payment = AccessPayment::create([
+            if ($payment) {
+                return $payment;
+            }
+
+            $latestSubscriptionPayment = $providerSubscriptionId !== ''
+                ? AccessPayment::query()
+                    ->where('user_id', $userId)
+                    ->where('provider_subscription_id', $providerSubscriptionId)
+                    ->latest('id')
+                    ->first()
+                : null;
+            $planId = (int) ($metadata['billing_plan_id'] ?? $latestSubscriptionPayment?->billing_plan_id ?? 0);
+            if ($planId <= 0) {
+                Log::warning('client_access_invoice_paid_without_plan', [
+                    'event_id' => $this->currentWebhookEventId,
+                    'event_type' => $this->currentWebhookEventType,
+                    'user_id' => $userId,
+                    'provider_invoice_id' => $providerInvoiceId,
+                    'provider_subscription_id' => $providerSubscriptionId,
+                ]);
+
+                return null;
+            }
+
+            return AccessPayment::create([
                 'user_id' => $userId,
                 'billing_plan_id' => $planId,
                 'amount' => ((int) ($invoice->amount_paid ?? $invoice->amount_due ?? 0)) / 100,
@@ -1084,7 +1135,14 @@ class StripeWebhookControlador extends ControladorBase
                 'billing_period_end' => $this->extractInvoicePeriodDate($invoice, 'end') ?: now()->addMonthNoOverflow()->toDateString(),
                 'status' => 'pending',
                 'provider' => 'stripe',
+                'provider_subscription_id' => $providerSubscriptionId ?: null,
+                'provider_customer_id' => $providerCustomerId ?: null,
+                'provider_invoice_id' => $providerInvoiceId ?: null,
             ]);
+        });
+
+        if (! $payment) {
+            return;
         }
 
         $periodStart = $this->extractInvoicePeriodDate($invoice, 'start') ?: ($payment->billing_period_start?->toDateString() ?: now()->toDateString());
@@ -1114,8 +1172,33 @@ class StripeWebhookControlador extends ControladorBase
             return;
         }
 
-        $payment = $this->findAccessPaymentForSubscription($userId, $providerSubscriptionId, $providerInvoiceId);
+        $payment = $this->findAccessPaymentForSubscription(
+            userId: $userId,
+            providerSubscriptionId: $providerSubscriptionId,
+            providerInvoiceId: $providerInvoiceId,
+            accessPaymentId: (int) ($metadata['access_payment_id'] ?? 0),
+            billingPlanId: (int) ($metadata['billing_plan_id'] ?? 0),
+            periodStart: $this->extractInvoicePeriodDate($invoice, 'start') ?: '',
+            periodEnd: $this->extractInvoicePeriodDate($invoice, 'end') ?: '',
+            planCode: (string) ($metadata['plan_code'] ?? ''),
+        );
         if (! $payment) {
+            return;
+        }
+
+        if ($this->accessPaymentStatusPrecedence((string) $payment->status) >= $this->accessPaymentStatusPrecedence('paid')) {
+            Log::info('client_access_invoice_failed_ignored_terminal_payment', [
+                'event_id' => $this->currentWebhookEventId,
+                'event_type' => $this->currentWebhookEventType,
+                'user_id' => $userId,
+                'access_payment_id' => $payment->id,
+                'billing_plan_id' => $payment->billing_plan_id,
+                'provider_invoice_id' => $providerInvoiceId,
+                'provider_subscription_id' => $providerSubscriptionId,
+                'old_status' => $payment->status,
+                'new_status' => $payment->status,
+            ]);
+
             return;
         }
 
@@ -1130,6 +1213,19 @@ class StripeWebhookControlador extends ControladorBase
         );
 
         DB::transaction(function () use ($payment, $invoice, $providerSubscriptionId, $providerCustomerId, $providerInvoiceId, $retryAt, $graceEndsAt, $reason) {
+            $gatewayResponse = is_array($payment->gateway_response) ? $payment->gateway_response : [];
+            $gatewayResponse['invoice'] = json_decode(json_encode($invoice), true);
+            $gatewayResponse['subscription'] = array_merge(
+                is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [],
+                [
+                    'status' => 'past_due',
+                    'provider_subscription_id' => $providerSubscriptionId,
+                    'provider_customer_id' => $providerCustomerId,
+                    'source' => 'invoice_payment_failed',
+                    'synced_at' => now()->toIso8601String(),
+                ],
+            );
+
             $payment->update([
                 'status' => 'past_due',
                 'provider_subscription_id' => $providerSubscriptionId ?: $payment->provider_subscription_id,
@@ -1139,7 +1235,7 @@ class StripeWebhookControlador extends ControladorBase
                 'failure_reason' => $reason,
                 'retry_count' => (int) $payment->retry_count + 1,
                 'grace_period_ends_at' => $graceEndsAt,
-                'gateway_response' => json_decode(json_encode($invoice), true),
+                'gateway_response' => $gatewayResponse,
             ]);
 
             DB::table('users')
@@ -1313,45 +1409,24 @@ class StripeWebhookControlador extends ControladorBase
                 ? Carbon::createFromTimestamp((int) $subscriptionPayload->canceled_at)
                 : null;
 
-            if (in_array($status, ['active', 'trialing'], true)) {
-                DB::table('users')->where('id', $userId)->update([
-                    'access_status' => 'active',
-                    'has_paid_access' => true,
-                    'grace_period_ends_at' => null,
-                    'next_retry_at' => null,
-                    'provider_subscription_id' => $providerSubscriptionId ?: DB::raw('provider_subscription_id'),
-                    'provider_customer_id' => $providerCustomerId ?: DB::raw('provider_customer_id'),
-                    'access_expires_at' => $periodEnd ?: DB::raw('access_expires_at'),
-                    'updated_at' => now(),
-                ]);
+            $payment = $this->findAccessPaymentForSubscription(
+                userId: $userId,
+                providerSubscriptionId: $providerSubscriptionId,
+                accessPaymentId: (int) ($metadata['access_payment_id'] ?? 0),
+                billingPlanId: (int) ($metadata['billing_plan_id'] ?? 0),
+                planCode: (string) ($metadata['plan_code'] ?? ''),
+            );
 
-                return;
-            }
-
-            if ($status === 'past_due') {
-                DB::table('users')->where('id', $userId)->update([
-                    'access_status' => 'past_due',
-                    'has_paid_access' => true,
-                    'provider_subscription_id' => $providerSubscriptionId ?: DB::raw('provider_subscription_id'),
-                    'provider_customer_id' => $providerCustomerId ?: DB::raw('provider_customer_id'),
-                    'grace_period_ends_at' => DB::raw("coalesce(grace_period_ends_at, '".now()->addDays(7)->toDateTimeString()."')"),
-                    'updated_at' => now(),
-                ]);
-
-                return;
-            }
+            $this->syncClientAccessSubscriptionSnapshot(
+                userId: $userId,
+                providerSubscriptionId: $providerSubscriptionId,
+                providerCustomerId: $providerCustomerId,
+                subscriptionPayload: $subscriptionPayload,
+                payment: $payment,
+                source: 'customer_subscription_updated',
+            );
 
             if (in_array($status, ['unpaid', 'paused', 'incomplete_expired', 'canceled'], true)) {
-                DB::table('users')->where('id', $userId)->update([
-                    'access_status' => in_array($status, ['canceled'], true) ? 'cancelled' : 'suspended',
-                    'has_paid_access' => false,
-                    'grace_period_ends_at' => null,
-                    'next_retry_at' => null,
-                    'provider_subscription_id' => $providerSubscriptionId ?: DB::raw('provider_subscription_id'),
-                    'provider_customer_id' => $providerCustomerId ?: DB::raw('provider_customer_id'),
-                    'access_expires_at' => $periodEnd ?: DB::raw('access_expires_at'),
-                    'updated_at' => now(),
-                ]);
 
                 $this->createAccessNotification(
                     userId: $userId,
@@ -1450,32 +1525,69 @@ class StripeWebhookControlador extends ControladorBase
                 return;
             }
 
-            $endedAt = ! empty($subscriptionPayload->ended_at)
-                ? Carbon::createFromTimestamp((int) $subscriptionPayload->ended_at)->endOfDay()
-                : now();
+            $periodEnd = ! empty($subscriptionPayload->current_period_end)
+                ? Carbon::createFromTimestamp((int) $subscriptionPayload->current_period_end)->endOfDay()
+                : (! empty($subscriptionPayload->ended_at)
+                    ? Carbon::createFromTimestamp((int) $subscriptionPayload->ended_at)->endOfDay()
+                    : now());
+            $periodStillActive = $periodEnd->isFuture();
+
+            $payment = $this->findAccessPaymentForSubscription(
+                userId: $userId,
+                providerSubscriptionId: $providerSubscriptionId,
+                accessPaymentId: (int) ($metadata['access_payment_id'] ?? 0),
+                billingPlanId: (int) ($metadata['billing_plan_id'] ?? 0),
+                planCode: (string) ($metadata['plan_code'] ?? ''),
+            );
+            $this->syncClientAccessSubscriptionSnapshot(
+                userId: $userId,
+                providerSubscriptionId: $providerSubscriptionId,
+                providerCustomerId: $providerCustomerId,
+                subscriptionPayload: $subscriptionPayload,
+                payment: $payment,
+                source: 'customer_subscription_deleted',
+            );
+
+            if ($payment) {
+                $gatewayResponse = is_array($payment->gateway_response) ? $payment->gateway_response : [];
+                $subscriptionSnapshot = is_array($gatewayResponse['subscription'] ?? null) ? $gatewayResponse['subscription'] : [];
+                $pendingChange = is_array($subscriptionSnapshot['pending_plan_change'] ?? null)
+                    ? $subscriptionSnapshot['pending_plan_change']
+                    : null;
+
+                if (($subscriptionSnapshot['termination_reason'] ?? null) === 'plan_change' && $pendingChange) {
+                    $pendingChange['status'] = 'ready_for_checkout';
+                    $pendingChange['ready_at'] = now()->toIso8601String();
+                    $subscriptionSnapshot['pending_plan_change'] = $pendingChange;
+                    $gatewayResponse['subscription'] = $subscriptionSnapshot;
+
+                    Log::info('client_access_plan_change_ready', [
+                        'user_id' => $userId,
+                        'current_plan_id' => $payment->billing_plan_id,
+                        'target_plan_id' => (int) ($pendingChange['billing_plan_id'] ?? 0),
+                        'provider_subscription_id' => $providerSubscriptionId,
+                        'effective_at' => $pendingChange['effective_at'] ?? null,
+                        'status' => 'ready_for_checkout',
+                    ]);
+                }
+
+                $payment->update([
+                    'status' => 'cancelled',
+                    'billing_period_end' => $periodEnd->toDateString(),
+                    'gateway_response' => $gatewayResponse ?: $payment->gateway_response,
+                ]);
+            }
 
             DB::table('users')->where('id', $userId)->update([
-                'access_status' => 'cancelled',
-                'has_paid_access' => false,
+                'access_status' => $periodStillActive ? 'active' : 'expired',
+                'has_paid_access' => $periodStillActive,
                 'grace_period_ends_at' => null,
                 'next_retry_at' => null,
                 'provider_subscription_id' => $providerSubscriptionId ?: DB::raw('provider_subscription_id'),
                 'provider_customer_id' => $providerCustomerId ?: DB::raw('provider_customer_id'),
-                'access_expires_at' => $endedAt,
+                'access_expires_at' => $periodEnd,
                 'updated_at' => now(),
             ]);
-
-            $payment = $this->findAccessPaymentForSubscription($userId, $providerSubscriptionId);
-            if ($payment) {
-                $payment->update([
-                    'status' => 'cancelled',
-                    'billing_period_end' => $endedAt->toDateString(),
-                    'gateway_response' => [
-                        'source' => 'customer_subscription_deleted',
-                        'stripe_payload' => json_decode(json_encode($subscriptionPayload), true),
-                    ],
-                ]);
-            }
 
             $this->createAccessNotification(
                 userId: $userId,
@@ -1485,7 +1597,7 @@ class StripeWebhookControlador extends ControladorBase
                 data: [
                     'provider_subscription_id' => $providerSubscriptionId,
                     'provider_customer_id' => $providerCustomerId,
-                    'ended_at' => $endedAt->toIso8601String(),
+                    'ended_at' => $periodEnd->toIso8601String(),
                 ],
             );
 
@@ -1949,18 +2061,107 @@ class StripeWebhookControlador extends ControladorBase
             ->exists();
     }
 
-    private function findAccessPaymentForSubscription(int $userId, string $providerSubscriptionId = '', string $providerInvoiceId = ''): ?AccessPayment
+    private function findAccessPaymentForSubscription(
+        int $userId,
+        string $providerSubscriptionId = '',
+        string $providerInvoiceId = '',
+        string $providerCheckoutId = '',
+        int $accessPaymentId = 0,
+        int $billingPlanId = 0,
+        string $periodStart = '',
+        string $periodEnd = '',
+        string $planCode = '',
+    ): ?AccessPayment
     {
-        return AccessPayment::query()
-            ->where('user_id', $userId)
-            ->when($providerInvoiceId !== '', fn ($query) => $query->where('provider_invoice_id', $providerInvoiceId))
-            ->when($providerInvoiceId === '' && $providerSubscriptionId !== '', fn ($query) => $query->where('provider_subscription_id', $providerSubscriptionId))
-            ->latest('id')
-            ->first()
-            ?: AccessPayment::query()
+        $exactMatch = $this->uniqueAccessPaymentCandidate(
+            AccessPayment::query()->where('user_id', $userId)->where('provider_invoice_id', $providerInvoiceId),
+            'provider_invoice_id',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'accessPaymentId', 'billingPlanId', 'planCode'),
+            $providerInvoiceId !== '',
+        );
+        if ($exactMatch) {
+            return $exactMatch;
+        }
+
+        $exactMatch = $this->uniqueAccessPaymentCandidate(
+            AccessPayment::query()->where('user_id', $userId)->where('provider_subscription_id', $providerSubscriptionId),
+            'provider_subscription_id',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'accessPaymentId', 'billingPlanId', 'planCode'),
+            $providerSubscriptionId !== '',
+        );
+        if ($exactMatch) {
+            return $exactMatch;
+        }
+
+        $exactMatch = $this->uniqueAccessPaymentCandidate(
+            AccessPayment::query()->where('user_id', $userId)->where('provider_checkout_id', $providerCheckoutId),
+            'provider_checkout_id',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'providerCheckoutId', 'accessPaymentId', 'billingPlanId', 'planCode'),
+            $providerCheckoutId !== '',
+        );
+        if ($exactMatch) {
+            return $exactMatch;
+        }
+
+        $exactMatch = $this->uniqueAccessPaymentCandidate(
+            AccessPayment::query()->where('user_id', $userId)->whereKey($accessPaymentId),
+            'access_payment_id',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'accessPaymentId', 'billingPlanId', 'planCode'),
+            $accessPaymentId > 0,
+        );
+        if ($exactMatch) {
+            return $exactMatch;
+        }
+
+        $exactMatch = $this->uniqueAccessPaymentCandidate(
+            AccessPayment::query()
                 ->where('user_id', $userId)
-                ->latest('id')
-                ->first();
+                ->where('billing_plan_id', $billingPlanId)
+                ->whereDate('billing_period_start', $periodStart)
+                ->whereDate('billing_period_end', $periodEnd),
+            'billing_plan_period',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'accessPaymentId', 'billingPlanId', 'periodStart', 'periodEnd', 'planCode'),
+            $billingPlanId > 0 && $periodStart !== '' && $periodEnd !== '',
+        );
+        if ($exactMatch) {
+            return $exactMatch;
+        }
+
+        $legacyQuery = AccessPayment::query()->where('user_id', $userId);
+        if ($billingPlanId > 0) {
+            $legacyQuery->where('billing_plan_id', $billingPlanId);
+        }
+
+        return $this->uniqueAccessPaymentCandidate(
+            $legacyQuery,
+            'legacy_user_plan',
+            compact('userId', 'providerInvoiceId', 'providerSubscriptionId', 'accessPaymentId', 'billingPlanId', 'planCode'),
+            $providerInvoiceId === '' && $providerSubscriptionId === '' && $providerCheckoutId === '',
+        );
+    }
+
+    private function uniqueAccessPaymentCandidate($query, string $strategy, array $context, bool $enabled = true): ?AccessPayment
+    {
+        if (! $enabled) {
+            return null;
+        }
+
+        $matches = $query->latest('id')->limit(2)->get();
+        if ($matches->count() === 1) {
+            return $matches->first();
+        }
+
+        if ($matches->count() > 1) {
+            Log::warning('Stripe webhook no eligio access_payment por candidatos ambiguos.', [
+                'event_id' => $this->currentWebhookEventId,
+                'event_type' => $this->currentWebhookEventType,
+                'strategy' => $strategy,
+                'candidate_ids' => $matches->pluck('id')->all(),
+                ...$context,
+            ]);
+        }
+
+        return null;
     }
 
     private function resolveAccessSubscriptionUserId(array $metadata, string $providerSubscriptionId = '', string $providerCustomerId = ''): int
@@ -1993,6 +2194,26 @@ class StripeWebhookControlador extends ControladorBase
         array $gatewayPayload,
     ): void {
         DB::transaction(function () use ($payment, $providerSubscriptionId, $providerCustomerId, $providerInvoiceId, $providerPaymentId, $amount, $currency, $periodStart, $periodEnd, $gatewayPayload) {
+            $payment = AccessPayment::query()->whereKey($payment->id)->lockForUpdate()->first() ?? $payment;
+            Usuario::query()->whereKey($payment->user_id)->lockForUpdate()->first();
+            $mergedGatewayPayload = is_array($payment->gateway_response) ? $payment->gateway_response : [];
+            $mergedGatewayPayload = array_merge($mergedGatewayPayload, [
+                'invoice' => $gatewayPayload,
+                'subscription' => array_merge(
+                    is_array($mergedGatewayPayload['subscription'] ?? null) ? $mergedGatewayPayload['subscription'] : [],
+                    [
+                        'status' => 'active',
+                        'cancel_at_period_end' => false,
+                        'current_period_start' => $periodStart,
+                        'current_period_end' => $periodEnd,
+                        'provider_subscription_id' => $providerSubscriptionId,
+                        'provider_customer_id' => $providerCustomerId,
+                        'source' => 'invoice_payment_succeeded',
+                        'synced_at' => now()->toIso8601String(),
+                    ],
+                ),
+            ]);
+
             $payment->update([
                 'status' => 'paid',
                 'provider_subscription_id' => $providerSubscriptionId ?: $payment->provider_subscription_id,
@@ -2006,7 +2227,7 @@ class StripeWebhookControlador extends ControladorBase
                 'failure_reason' => null,
                 'grace_period_ends_at' => null,
                 'paid_at' => now(),
-                'gateway_response' => $gatewayPayload,
+                'gateway_response' => $mergedGatewayPayload,
             ]);
 
             DB::table('users')
@@ -2027,6 +2248,109 @@ class StripeWebhookControlador extends ControladorBase
                     'access_payment_id' => $payment->id,
                     'updated_at' => now(),
                 ]);
+        });
+
+        $freshPayment = $payment->fresh();
+        if ($freshPayment) {
+            $user = Usuario::query()->find($freshPayment->user_id);
+            if ($user && $this->billingConsistencyServicio->markCompletedPendingPlanChangeIfPaid($user, $freshPayment)) {
+                Log::info('client_access_plan_change_completed', [
+                    'event_id' => $this->currentWebhookEventId,
+                    'event_type' => $this->currentWebhookEventType,
+                    'user_id' => $user->id,
+                    'access_payment_id' => $freshPayment->id,
+                    'billing_plan_id' => $freshPayment->billing_plan_id,
+                    'provider_invoice_id' => $freshPayment->provider_invoice_id,
+                    'provider_subscription_id' => $freshPayment->provider_subscription_id,
+                    'old_status' => 'ready_for_checkout',
+                    'new_status' => 'completed',
+                ]);
+            }
+        }
+    }
+
+    private function accessPaymentStatusPrecedence(string $status): int
+    {
+        return match (strtolower($status)) {
+            'pending' => 10,
+            'processing', 'payment_pending' => 20,
+            'failed', 'requires_payment_method', 'requires_confirmation', 'requires_action' => 30,
+            'past_due' => 40,
+            'cancelled', 'canceled', 'expired' => 45,
+            'paid', 'succeeded', 'completed' => 100,
+            default => 0,
+        };
+    }
+
+    private function syncClientAccessSubscriptionSnapshot(
+        int $userId,
+        string $providerSubscriptionId,
+        string $providerCustomerId,
+        object $subscriptionPayload,
+        ?AccessPayment $payment,
+        string $source,
+    ): void {
+        $status = strtolower((string) ($subscriptionPayload->status ?? ''));
+        $cancelAtPeriodEnd = (bool) ($subscriptionPayload->cancel_at_period_end ?? in_array($status, ['canceled', 'cancelled'], true));
+        $periodStart = ! empty($subscriptionPayload->current_period_start)
+            ? Carbon::createFromTimestamp((int) $subscriptionPayload->current_period_start)->toDateString()
+            : $payment?->billing_period_start?->toDateString();
+        $periodEnd = ! empty($subscriptionPayload->current_period_end)
+            ? Carbon::createFromTimestamp((int) $subscriptionPayload->current_period_end)->toDateString()
+            : $payment?->billing_period_end?->toDateString();
+        $periodStillActive = $periodEnd && Carbon::parse($periodEnd)->endOfDay()->isFuture();
+        $snapshot = [
+            'status' => $status,
+            'cancel_at_period_end' => $cancelAtPeriodEnd,
+            'current_period_start' => $periodStart,
+            'current_period_end' => $periodEnd,
+            'provider_subscription_id' => $providerSubscriptionId,
+            'provider_customer_id' => $providerCustomerId,
+            'source' => $source,
+            'synced_at' => now()->toIso8601String(),
+        ];
+
+        DB::transaction(function () use ($userId, $providerSubscriptionId, $providerCustomerId, $subscriptionPayload, $payment, $status, $periodEnd, $periodStillActive, $snapshot) {
+            if ($payment) {
+                $gatewayResponse = is_array($payment->gateway_response) ? $payment->gateway_response : [];
+                $existingSubscription = is_array($gatewayResponse['subscription'] ?? null)
+                    ? $gatewayResponse['subscription']
+                    : [];
+                $gatewayResponse['subscription'] = array_merge($existingSubscription, $snapshot);
+                $gatewayResponse['subscription_payload'] = json_decode(json_encode($subscriptionPayload), true);
+
+                $payment->update([
+                    'provider_subscription_id' => $providerSubscriptionId ?: $payment->provider_subscription_id,
+                    'provider_customer_id' => $providerCustomerId ?: $payment->provider_customer_id,
+                    'billing_period_end' => $periodEnd ?: $payment->billing_period_end,
+                    'gateway_response' => $gatewayResponse,
+                ]);
+            }
+
+            $updates = [
+                'provider_subscription_id' => $providerSubscriptionId ?: DB::raw('provider_subscription_id'),
+                'provider_customer_id' => $providerCustomerId ?: DB::raw('provider_customer_id'),
+                'access_expires_at' => $periodEnd ? Carbon::parse($periodEnd)->endOfDay() : DB::raw('access_expires_at'),
+                'updated_at' => now(),
+            ];
+
+            if (in_array($status, ['active', 'trialing'], true)) {
+                $updates['access_status'] = 'active';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            } elseif ($status === 'past_due') {
+                $updates['access_status'] = 'past_due';
+                $updates['has_paid_access'] = true;
+                $updates['grace_period_ends_at'] = DB::raw('coalesce(grace_period_ends_at, \''.now()->addDays(7)->toDateTimeString().'\')');
+            } elseif (in_array($status, ['canceled', 'cancelled', 'deleted', 'incomplete_expired'], true)) {
+                $updates['access_status'] = $periodStillActive ? 'active' : 'expired';
+                $updates['has_paid_access'] = $periodStillActive;
+                $updates['grace_period_ends_at'] = null;
+                $updates['next_retry_at'] = null;
+            }
+
+            DB::table('users')->where('id', $userId)->update($updates);
         });
     }
 
