@@ -6,6 +6,8 @@ use App\Modelos\Aeronave;
 use App\Modelos\Aeropuerto;
 use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\Proveedor;
+use App\Modelos\TokenApi;
+use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -125,6 +127,88 @@ class QuotePreviewAvailabilityBatchTest extends TestCase
 
         $this->assertSame($queryCounts[1], $queryCounts[10]);
         $this->assertSame($queryCounts[10], $queryCounts[50]);
+    }
+
+    /* TEMPORAL: ACCESO COMERCIAL DESACTIVADO — 2026-10-14
+     * Quote preview remains available after the account has exhausted its trial.
+     */
+    public function test_quote_preview_is_available_without_commercial_access(): void
+    {
+        $origin = $this->airport('MMMX', 'MEX', 19.4361, -99.0719);
+        $destination = $this->airport('MMTO', 'TLC', 19.3371, -99.5660);
+        $provider = $this->provider();
+        $aircraft = $this->aircraft($provider, $origin);
+        $user = Usuario::factory()->create([
+            'access_status' => 'trial_used',
+            'has_paid_access' => false,
+            'free_quote_limit' => 1,
+            'free_quotes_used' => 1,
+            'trial_ends_at' => now()->subDay(),
+        ]);
+        $token = TokenApi::issue($user, 'quote-preview-without-commercial-access');
+
+        $this->withToken($token)
+            ->postJson('/api/v1/client/quotes/preview', [
+                'origin' => $origin->icao,
+                'origin_airport_id' => $origin->id,
+                'destination' => $destination->icao,
+                'destination_airport_id' => $destination->id,
+                'departure_datetime' => now()->addDays(6)->setTime(10, 0)->toISOString(),
+                'trip_type' => 'one_way',
+                'passengers' => 2,
+                'limit' => 12,
+            ])
+            ->assertOk()
+            ->assertJsonPath('preview', true)
+            ->assertJsonPath('access.effective_role', Usuario::ROLE_CLIENT)
+            ->assertJsonCount(1, 'matches')
+            ->assertJsonPath('matches.0.aircraft_id', $aircraft->id);
+
+        $this->assertDatabaseHas('users', [
+            'id' => $user->id,
+            'free_quotes_used' => 1,
+            'access_status' => 'trial_used',
+        ]);
+    }
+
+    /* TEMPORAL: ACCESO COMERCIAL DESACTIVADO — 2026-10-14
+     * Keep consuming allowed trial previews while access denial is bypassed.
+     */
+    public function test_quote_preview_still_counts_an_allowed_trial_quote(): void
+    {
+        $origin = $this->airport('MMMX', 'MEX', 19.4361, -99.0719);
+        $destination = $this->airport('MMTO', 'TLC', 19.3371, -99.5660);
+        $provider = $this->provider();
+        $aircraft = $this->aircraft($provider, $origin);
+        $user = Usuario::factory()->create([
+            'access_status' => 'trial_active',
+            'has_paid_access' => false,
+            'free_quote_limit' => 2,
+            'free_quotes_used' => 0,
+            'trial_ends_at' => now()->addDays(3),
+        ]);
+        $token = TokenApi::issue($user, 'quote-preview-counts-trial-quote');
+
+        $this->withToken($token)
+            ->postJson('/api/v1/client/quotes/preview', [
+                'origin' => $origin->icao,
+                'origin_airport_id' => $origin->id,
+                'destination' => $destination->icao,
+                'destination_airport_id' => $destination->id,
+                'departure_datetime' => now()->addDays(6)->setTime(10, 0)->toISOString(),
+                'trip_type' => 'one_way',
+                'passengers' => 2,
+                'limit' => 12,
+            ])
+            ->assertOk()
+            ->assertJsonPath('preview', true)
+            ->assertJsonPath('matches.0.aircraft_id', $aircraft->id);
+
+        $this->assertDatabaseHas('users', [
+            'id' => $user->id,
+            'free_quotes_used' => 1,
+            'access_status' => 'trial_active',
+        ]);
     }
 
     private function provider(): Proveedor

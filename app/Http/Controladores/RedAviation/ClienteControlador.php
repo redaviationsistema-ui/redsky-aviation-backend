@@ -325,6 +325,7 @@ class ClienteControlador extends ControladorBase
         if ($user && ($user->hasRole(Usuario::ROLE_CLIENT) || $user->hasRole(Usuario::ROLE_ADMIN))) {
             $commercialGate = $this->resolveCommercialAccessGate($user);
 
+            /* TEMPORAL: ACCESO COMERCIAL DESACTIVADO — 2026-10-14
             if (! $commercialGate['allowed']) {
                 return response()->json([
                     'success' => false,
@@ -333,6 +334,7 @@ class ClienteControlador extends ControladorBase
                     'billing_plan' => $commercialGate['plan'],
                 ], 402);
             }
+            */
         }
 
         $data = $request->validate([
@@ -425,7 +427,6 @@ class ClienteControlador extends ControladorBase
                 'free_quotes_used' => $nextUsed,
                 'updated_at' => now(),
             ]);
-
             $user = $user->fresh(['activeSuscripcion', 'demo', 'roles']);
         }
 
