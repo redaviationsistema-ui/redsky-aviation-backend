@@ -7,6 +7,7 @@ use App\Modelos\Aeropuerto;
 use App\Modelos\DisponibilidadAeronave;
 use App\Modelos\DocumentoAeronave;
 use App\Modelos\ImagenAeronave;
+use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftStateService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
@@ -959,7 +960,9 @@ class AeronaveControlador extends ControladorBase
             $data['coverage'] = $this->normalizeNullableString($data['coverage']);
         }
 
-        if (array_key_exists('base_airport', $data)) {
+        if ($aircraft === null) {
+            $data = app(AircraftBaseAirportResolver::class)->normalizeInput($data);
+        } elseif (array_key_exists('base_airport', $data)) {
             $data['base_airport'] = $this->normalizeNullableString($data['base_airport']);
             $data['base_airport_id'] = $this->findAirportByCode($data['base_airport'])?->id;
         }
@@ -1078,7 +1081,10 @@ class AeronaveControlador extends ControladorBase
                 Rule::unique('aircraft', 'registration')->ignore($aircraft?->id),
             ],
             'capacity' => [$required, 'integer', 'min:1'],
-            'base_airport' => [$required, 'string', 'max:20'],
+            'base_airport' => $creating
+                ? ['required_without:base_airport_id', 'nullable', 'string', 'max:20']
+                : [$required, 'string', 'max:20'],
+            ...($creating ? ['base_airport_id' => ['sometimes', 'required', 'integer']] : []),
             'range_km' => ['nullable', 'integer', 'min:0'],
             'speed_kmh' => ['nullable', 'integer', 'min:0'],
             'speed_knots' => ['nullable', 'numeric', 'min:0'],

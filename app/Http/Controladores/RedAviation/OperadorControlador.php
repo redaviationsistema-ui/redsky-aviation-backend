@@ -10,6 +10,7 @@ use App\Modelos\Operacion;
 use App\Modelos\Plan;
 use App\Modelos\SolicitudVuelo;
 use App\Modelos\SuscripcionAeronave;
+use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftStateService;
 use App\Servicios\Billing\BillingPlanServicio;
 use App\Servicios\ReintentoCoincidenciaSolicitudServicio;
@@ -168,7 +169,7 @@ class OperadorControlador extends ControladorBase
                 $user->activeSuscripcion?->plan,
                 Aeronave::where('provider_id', $providerId)->count(),
                 true
-            ),
+            ) + ['base_airport_id' => $aeronave->base_airport_id],
             'message' => 'Aeronave registrada y enviada a revisión administrativa.',
             'review_status' => 'pending_review',
             'status' => 'inactive',
@@ -489,7 +490,10 @@ class OperadorControlador extends ControladorBase
                 Rule::unique('aircraft', 'registration')->ignore($aircraft?->id),
             ],
             'capacity' => [$required, 'integer', 'min:1'],
-            'base_airport' => [$required, 'string', 'max:20'],
+            'base_airport' => $creating
+                ? ['required_without:base_airport_id', 'nullable', 'string', 'max:20']
+                : [$required, 'string', 'max:20'],
+            ...($creating ? ['base_airport_id' => ['sometimes', 'required', 'integer']] : []),
             'range_km' => ['nullable', 'integer', 'min:0'],
             'speed_kmh' => ['nullable', 'integer', 'min:0'],
             'speed_knots' => ['nullable', 'numeric', 'min:0'],
@@ -554,7 +558,9 @@ class OperadorControlador extends ControladorBase
             $data['coverage'] = $this->normalizeNullableString($data['coverage']);
         }
 
-        if (array_key_exists('base_airport', $data)) {
+        if ($aircraft === null) {
+            $data = app(AircraftBaseAirportResolver::class)->normalizeInput($data);
+        } elseif (array_key_exists('base_airport', $data)) {
             $data['base_airport'] = $this->normalizeNullableString($data['base_airport']);
         }
 
