@@ -9,7 +9,6 @@ use App\Servicios\Vuelos\FlightDurationService;
 use App\Servicios\Vuelos\FlightRouteService;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Str;
 
 final class AircraftRepositioningService
 {
@@ -260,44 +259,7 @@ final class AircraftRepositioningService
             }
         }
 
-        $aircraft->loadMissing('baseAirport');
-
-        if ($aircraft->baseAirport instanceof Aeropuerto) {
-            return $aircraft->baseAirport;
-        }
-
-        $legacyReference = trim((string) ($aircraft->base_airport ?? ''));
-
-        return $legacyReference !== ''
-            ? $this->resolveLegacyBaseAirport($legacyReference)
-            : null;
-    }
-
-    private function resolveLegacyBaseAirport(string $reference): ?Aeropuerto
-    {
-        $airport = $this->flightRouteService->resolveAirport($reference);
-        if ($airport instanceof Aeropuerto) {
-            return $airport;
-        }
-
-        $normalized = Str::of($reference)->trim()->lower()->ascii()->squish()->value();
-        if ($normalized === '') {
-            return null;
-        }
-
-        $matches = Aeropuerto::query()
-            ->where('status', 'active')
-            ->whereNotNull('latitude')
-            ->whereNotNull('longitude')
-            ->where(function ($query) use ($normalized) {
-                $query
-                    ->orWhereRaw('LOWER(TRIM(name)) = ?', [$normalized])
-                    ->orWhereRaw('LOWER(TRIM(city)) = ?', [$normalized]);
-            })
-            ->limit(2)
-            ->get();
-
-        return $matches->count() === 1 ? $matches->first() : null;
+        return app(AircraftBaseAirportResolver::class)->forAircraft($aircraft)[0];
     }
 
     private function airportPayload(Aeropuerto $airport): array

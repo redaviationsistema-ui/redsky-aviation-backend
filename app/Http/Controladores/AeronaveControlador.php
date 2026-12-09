@@ -7,6 +7,7 @@ use App\Modelos\Aeropuerto;
 use App\Modelos\DisponibilidadAeronave;
 use App\Modelos\DocumentoAeronave;
 use App\Modelos\ImagenAeronave;
+use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftStateService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
@@ -252,7 +253,7 @@ class AeronaveControlador extends ControladorBase
             ->whereIn('status', ['active', 'trial_active'])
             ->where('capacity', '>=', $data['passengers'])
             ->where(function ($query) use ($data, $originAirport) {
-                $query->where('base_airport', $data['origin']);
+                $query->whereNull('base_airport_id')->where('base_airport', $data['origin']);
 
                 if ($originAirport) {
                     $query->orWhere('base_airport_id', $originAirport->id);
@@ -959,10 +960,7 @@ class AeronaveControlador extends ControladorBase
             $data['coverage'] = $this->normalizeNullableString($data['coverage']);
         }
 
-        if (array_key_exists('base_airport', $data)) {
-            $data['base_airport'] = $this->normalizeNullableString($data['base_airport']);
-            $data['base_airport_id'] = $this->findAirportByCode($data['base_airport'])?->id;
-        }
+        $data = app(AircraftBaseAirportResolver::class)->normalizeInput($data, $aircraft);
 
         if (array_key_exists('registration', $data)) {
             $data['registration'] = $this->normalizeRegistration($data['registration']);
@@ -1078,7 +1076,8 @@ class AeronaveControlador extends ControladorBase
                 Rule::unique('aircraft', 'registration')->ignore($aircraft?->id),
             ],
             'capacity' => [$required, 'integer', 'min:1'],
-            'base_airport' => [$required, 'string', 'max:20'],
+            'base_airport' => [$creating ? 'required_without:base_airport_id' : 'sometimes', 'nullable', 'string', 'max:20'],
+            'base_airport_id' => ['sometimes', 'required', 'integer'],
             'range_km' => ['nullable', 'integer', 'min:0'],
             'speed_kmh' => ['nullable', 'integer', 'min:0'],
             'speed_knots' => ['nullable', 'numeric', 'min:0'],
@@ -1143,6 +1142,7 @@ class AeronaveControlador extends ControladorBase
         return [
             ...$aircraft->attributesToArray(),
             'base_airport' => $aircraft->resolvedBaseAirportCode(),
+            'base_airport_id' => $aircraft->base_airport_id,
             'year' => $aircraft->model_year,
             'climb_descent_minutes' => $this->resolvePersistedAircraftClimbDescentMinutes($aircraft),
             'climb_descent_source' => $aircraft->climb_descent_source ?: Aeronave::CLIMB_DESCENT_SOURCE_LEGACY_UNKNOWN,

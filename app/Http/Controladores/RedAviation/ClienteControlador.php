@@ -16,6 +16,7 @@ use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
+use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use App\Servicios\Aeronaves\AircraftRepositioningService;
 use App\Servicios\Billing\BillingPlanServicio;
@@ -395,7 +396,8 @@ class ClienteControlador extends ControladorBase
                 'close_route' => $request->boolean('close_route'),
             ]);
         }
-        $originAirport = $this->airportFromPayload($legs[0]['origin_airport']);
+        $originAirport = $this->airportFromPayload($legs[0]['origin_airport'])
+            ->forceFill(['id' => $legs[0]['origin_airport']['id']]);
         $destinationAirport = $this->airportFromPayload($legs[0]['destination_airport']);
         $distanceKm = (float) collect($legs)->sum('distance_km');
         $distanceNm = (float) collect($legs)->sum('distance_nm');
@@ -463,17 +465,27 @@ class ClienteControlador extends ControladorBase
             $requestedEnd,
         );
         $candidateAircraft = $aircraftQuery
-            ->when(! empty($data['origin']), function ($query) use ($data) {
-                $origin = strtoupper(trim((string) $data['origin']));
-                $query->orderByRaw(
-                    'case when upper(coalesce(base_airport, \'\')) = ? then 0 else 1 end',
-                    [$origin],
-                );
-            })
+            ->orderByRaw(
+                "case when base_airport_id = ? then 0 when base_airport_id is null and upper(trim(base_airport)) in (?, ?) then 1 else 2 end",
+                [$originAirport->id, strtoupper((string) $originAirport->icao), strtoupper((string) $originAirport->iata)],
+            )
             ->orderByRaw('coalesce(hourly_rate, 0) asc')
             ->limit(max($quotesLimit * 8, 100))
             ->get();
         $loadCandidatesMs = round((microtime(true) - $loadCandidatesStartedAt) * 1000, 2);
+
+        $baseResolver = app(AircraftBaseAirportResolver::class);
+        $baseResolver->prepareLegacyReferences($candidateAircraft);
+        $candidateAircraft = $candidateAircraft->filter(function (Aeronave $aircraft) use ($baseResolver): bool {
+            [$airport] = $baseResolver->forAircraft($aircraft);
+            if (! $airport) {
+                return false;
+            }
+
+            $aircraft->setRelation('baseAirport', $airport);
+
+            return true;
+        });
 
         $exactCandidates = $candidateAircraft
             ->filter(fn (Aeronave $aircraft) => $this->aircraftIsBasedAtOrigin($aircraft, $originAirport))
@@ -3748,14 +3760,7 @@ class ClienteControlador extends ControladorBase
 
     private function aircraftIsBasedAtOrigin(Aeronave $aircraft, Aeropuerto $originAirport): bool
     {
-        if ($aircraft->baseAirport?->is($originAirport)) {
-            return true;
-        }
-
-        $baseReference = trim((string) ($aircraft->resolvedBaseAirportCode() ?? $aircraft->base_airport));
-
-        return $baseReference !== ''
-            && $this->flightRouteService->referencesMatch($baseReference, (string) $originAirport->icao);
+        return $originAirport->id !== null && (int) $aircraft->baseAirport?->id === (int) $originAirport->id;
     }
 
     private function matchReason(bool $basedAtOrigin, ?string $baseAirportCode): string

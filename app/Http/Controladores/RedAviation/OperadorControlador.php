@@ -10,6 +10,7 @@ use App\Modelos\Operacion;
 use App\Modelos\Plan;
 use App\Modelos\SolicitudVuelo;
 use App\Modelos\SuscripcionAeronave;
+use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftStateService;
 use App\Servicios\Billing\BillingPlanServicio;
 use App\Servicios\ReintentoCoincidenciaSolicitudServicio;
@@ -489,7 +490,8 @@ class OperadorControlador extends ControladorBase
                 Rule::unique('aircraft', 'registration')->ignore($aircraft?->id),
             ],
             'capacity' => [$required, 'integer', 'min:1'],
-            'base_airport' => [$required, 'string', 'max:20'],
+            'base_airport' => [$creating ? 'required_without:base_airport_id' : 'sometimes', 'nullable', 'string', 'max:20'],
+            'base_airport_id' => ['sometimes', 'required', 'integer'],
             'range_km' => ['nullable', 'integer', 'min:0'],
             'speed_kmh' => ['nullable', 'integer', 'min:0'],
             'speed_knots' => ['nullable', 'numeric', 'min:0'],
@@ -554,9 +556,7 @@ class OperadorControlador extends ControladorBase
             $data['coverage'] = $this->normalizeNullableString($data['coverage']);
         }
 
-        if (array_key_exists('base_airport', $data)) {
-            $data['base_airport'] = $this->normalizeNullableString($data['base_airport']);
-        }
+        $data = app(AircraftBaseAirportResolver::class)->normalizeInput($data, $aircraft);
 
         if (array_key_exists('registration', $data)) {
             $data['registration'] = $this->normalizeRegistration($data['registration']);
@@ -727,6 +727,7 @@ class OperadorControlador extends ControladorBase
             'range_km' => $aircraft->range_km,
             'speed_kmh' => $aircraft->speed_kmh,
             'base_airport' => $aircraft->base_airport,
+            'base_airport_id' => $aircraft->base_airport_id,
             'coverage' => $aircraft->coverage,
             'airport_expenses_usd' => $aircraft->airport_expenses_usd,
             'hourly_rate' => $aircraft->hourly_rate,

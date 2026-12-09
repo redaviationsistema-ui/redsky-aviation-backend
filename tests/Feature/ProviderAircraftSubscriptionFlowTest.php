@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Http\Controladores\StripeWebhookControlador;
 use App\Modelos\Aeronave;
+use App\Modelos\Aeropuerto;
 use App\Modelos\AircraftBillingPayment;
 use App\Modelos\DocumentoAeronave;
 use App\Modelos\Plan;
@@ -144,6 +145,58 @@ class ProviderAircraftSubscriptionFlowTest extends TestCase
             'billing_status' => 'pending_payment',
             'subscription_status' => 'inactive',
         ]);
+    }
+
+    public function test_aircraft_base_is_validated_saved_and_preserved_on_both_registration_routes(): void
+    {
+        $this->seed();
+        [$user] = $this->createProviderUserContext('approved');
+        $base = Aeropuerto::query()->where('icao', 'MMMX')->firstOrFail();
+        $newBase = Aeropuerto::query()->where('icao', 'MMUN')->firstOrFail();
+        foreach (['MMMY', 'MMAN', 'MMQT'] as $code) {
+            Aeropuerto::query()->create([
+                'icao' => $code,
+                'name' => $code,
+                'city' => $code === 'MMQT' ? 'Querétaro' : 'Monterrey',
+                'status' => $code === 'MMQT' ? 'inactive' : 'active',
+            ]);
+        }
+        $inactive = Aeropuerto::query()->where('icao', 'MMQT')->firstOrFail();
+        $this->withToken(TokenApi::issue($user));
+
+        foreach (['proveedor/aeronaves', 'operator/aircraft'] as $index => $path) {
+            $endpoint = '/api/v1/'.$path;
+            $payload = $this->aircraftPayload();
+            unset($payload['base_airport']);
+            $payload['registration'] = "N45{$index}MB";
+
+            $this->postJson($endpoint, $payload + ['base_airport_id' => 999999])
+                ->assertUnprocessable()->assertJsonValidationErrors('base_airport_id');
+            $this->postJson($endpoint, $payload + ['base_airport_id' => $inactive->id])
+                ->assertUnprocessable()->assertJsonValidationErrors('base_airport_id');
+            $this->postJson($endpoint, $payload + ['base_airport' => '  MONTERREY  '])
+                ->assertUnprocessable()->assertJsonValidationErrors('base_airport');
+
+            $id = $this->postJson($endpoint, $payload + ['base_airport_id' => $base->id])
+                ->assertCreated()
+                ->assertJsonPath('aircraft.base_airport_id', $base->id)
+                ->json('aircraft.id');
+
+            $this->putJson($endpoint.'/'.$id, ['base_airport' => ' cun '])->assertOk()
+                ->assertJsonPath('aircraft.base_airport_id', $newBase->id);
+            $this->putJson($endpoint.'/'.$id, ['model' => 'Hawker editado'])->assertOk();
+            $this->assertDatabaseHas('aircraft', ['id' => $id, 'base_airport_id' => $newBase->id]);
+
+            $this->putJson($endpoint.'/'.$id, ['base_airport_id' => $inactive->id])
+                ->assertUnprocessable()->assertJsonValidationErrors('base_airport_id');
+            $this->assertDatabaseHas('aircraft', ['id' => $id, 'base_airport_id' => $newBase->id]);
+
+            $this->putJson($endpoint.'/'.$id, [
+                'base_airport_id' => $base->id,
+                'base_airport' => 'MONTERREY',
+            ])->assertOk()->assertJsonPath('aircraft.base_airport_id', $base->id);
+            $this->assertTrue(Aeronave::findOrFail($id)->baseAirport->is($base));
+        }
     }
 
     public function test_provider_cannot_force_aircraft_activation_fields_through_provider_or_operator_crud(): void
