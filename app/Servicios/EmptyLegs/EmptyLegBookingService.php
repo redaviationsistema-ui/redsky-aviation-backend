@@ -1,0 +1,151 @@
+<?php
+
+namespace App\Servicios\EmptyLegs;
+
+use App\Enumeraciones\EmptyLegBookingStatus as Status;
+use App\Modelos\EmptyLeg;
+use App\Modelos\EmptyLegBooking;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class EmptyLegBookingService
+{
+    public function __construct(
+        private readonly EmptyLegService $legs,
+        private readonly EmptyLegInventory $inventory,
+        private readonly EmptyLegAircraftProtection $protection,
+        private readonly EmptyLegBookingPrice $prices,
+    ) {}
+
+    public function query(): Builder
+    {
+        return EmptyLegBooking::query()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport']);
+    }
+
+    public function create(int $clientId, int $legId, int $quantity): array
+    {
+        // Idempotency owns the outer transaction. Inventory locks use the same
+        // order everywhere: leg, aircraft, booking (when needed), protection.
+        return DB::transaction(function () use ($clientId, $legId, $quantity) {
+            abort_unless($this->protection->ready(), 503, 'La protección operativa de apartados no está habilitada o disponible.');
+            $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($legId);
+            $publication = $leg->publication;
+            $leg->setRelation('aircraft', $this->protection->lockAircraft($leg));
+
+            $now = now('UTC')->toImmutable();
+            $stock = $this->inventory->snapshot($publication, $now);
+
+            abort_unless($this->legs->isVisible($leg), 409, 'El vuelo no está disponible para nuevos apartados.');
+            abort_unless(min($leg->departure_at, $publication->booking_deadline_at)->isAfter($now), 409, 'El plazo para apartar ha terminado.');
+
+            if ($quantity > $stock['available_seats']) {
+                throw new HttpResponseException(response()->json([
+                    'success' => false, 'code' => 'EMPTY_LEG_INSUFFICIENT_SEATS',
+                    'message' => 'No hay suficientes lugares para este apartado.',
+                    'inventory' => $stock, 'server_time' => $now->toISOString(),
+                ], 409));
+            }
+
+            $numberOfHolds = $publication->bookings()->where('client_id', $clientId)
+                ->where('status', Status::Held->value)->where('expires_at', '>', $now->format('Y-m-d H:i:sP'))->count();
+            abort_if($numberOfHolds >= max(1, config('empty_legs.max_active_holds_per_publication')), 409, 'Alcanzaste el límite de apartados vigentes para este vuelo.');
+
+            $expires = min(
+                $now->addMinutes(max(1, min(60, config('empty_legs.hold_minutes'))))->startOfSecond(),
+                $publication->booking_deadline_at,
+                $leg->departure_at,
+            );
+
+            $booking = $publication->bookings()->create([
+                'folio' => (string) Str::uuid(),
+                'client_id' => $clientId,
+                'quantity' => $quantity,
+                'status' => Status::Held,
+                'expires_at' => $expires,
+                ...$this->prices->snapshot($publication, $quantity),
+            ]);
+            $this->protection->synchronize($leg, $now);
+
+            return [
+                'booking' => $this->query()->with('passengers')->findOrFail($booking->id),
+                'inventory' => $this->inventory->snapshot($publication, $now),
+                'server_time' => $now,
+            ];
+        }, 3);
+    }
+
+    public function replacePassengers(int $clientId, int $bookingId, array $passengers): EmptyLegBooking
+    {
+        return $this->mutateOwned($clientId, $bookingId, function (EmptyLegBooking $booking, EmptyLeg $leg, CarbonImmutable $now) use ($passengers) {
+            abort_unless($booking->effectiveStatus($now) === Status::Held, 409, 'El apartado ya no permite editar pasajeros.');
+            abort_if(count($passengers) > $booking->quantity, 422, 'La cantidad de pasajeros supera los lugares apartados.');
+
+            $booking->passengers()->delete();
+            foreach (array_values($passengers) as $index => $passenger) {
+                $booking->passengers()->create([
+                    'position' => $index + 1,
+                    'full_name' => $passenger['full_name'],
+                ]);
+            }
+        });
+    }
+
+    public function cancel(int $clientId, int $bookingId, ?string $reason): EmptyLegBooking
+    {
+        return $this->mutateOwned($clientId, $bookingId, function (EmptyLegBooking $booking, EmptyLeg $leg, CarbonImmutable $now) use ($reason) {
+            if ($booking->status === Status::Cancelled) {
+                return;
+            }
+
+            abort_unless($booking->effectiveStatus($now) === Status::Held, 409, 'El apartado ya no se puede cancelar.');
+            $booking->status = Status::Cancelled;
+            $booking->cancelled_at = $now;
+            $booking->cancellation_reason = $reason;
+            $booking->save();
+            $this->protection->synchronize($leg, $now);
+        });
+    }
+
+    public function expire(): int
+    {
+        $count = 0;
+        $scanTime = now('UTC')->toImmutable();
+
+        EmptyLeg::query()->whereHas('publication.bookings', fn (Builder $query) => $query->expiring($scanTime))
+            ->select('id')->chunkById(100, function ($legs) use (&$count) {
+                foreach ($legs as $candidate) {
+                    $count += DB::transaction(function () use ($candidate) {
+                        $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($candidate->id);
+                        $this->protection->lockAircraft($leg);
+                        $now = now('UTC')->toImmutable();
+                        $expired = $leg->publication->bookings()->expiring($now)->update([
+                            'status' => Status::Expired->value,
+                            'updated_at' => $now->format('Y-m-d H:i:sP'),
+                        ]);
+                        $this->protection->synchronize($leg, $now);
+
+                        return $expired;
+                    }, 3);
+                }
+            });
+
+        return $count;
+    }
+
+    private function mutateOwned(int $clientId, int $bookingId, callable $mutation): EmptyLegBooking
+    {
+        $existing = EmptyLegBooking::query()->with('publication')->where('client_id', $clientId)->findOrFail($bookingId);
+
+        return DB::transaction(function () use ($clientId, $bookingId, $existing, $mutation) {
+            $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($existing->publication->empty_leg_id);
+            $this->protection->lockAircraft($leg);
+            $booking = EmptyLegBooking::query()->where('client_id', $clientId)->lockForUpdate()->findOrFail($bookingId);
+            $mutation($booking, $leg, now('UTC')->toImmutable());
+
+            return $this->query()->with('passengers')->findOrFail($bookingId);
+        }, 3);
+    }
+}

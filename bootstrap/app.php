@@ -7,6 +7,7 @@ use App\Consola\Comandos\BillingHealthComando;
 use App\Consola\Comandos\BillingReconcileComando;
 use App\Consola\Comandos\ExpirarAccesosClientesComando;
 use App\Consola\Comandos\ExpirarAircraftHoldsComando;
+use App\Consola\Comandos\ExpirarEmptyLegBookingsComando;
 use App\Consola\Comandos\ExpirarCotizacionesComando;
 use App\Consola\Comandos\ExpirarDemosComando;
 use App\Consola\Comandos\ExpirarSuscripcionesAeronavesComando;
@@ -27,6 +28,7 @@ use App\Http\Intermediarios\VerificarDemo;
 use App\Http\Intermediarios\VerificarLimitePlanIntermediario;
 use App\Http\Intermediarios\VerificarProveedorAprobado;
 use App\Http\Intermediarios\VerificarSuscripcion;
+use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Foundation\Application;
@@ -110,6 +112,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ExpirarCotizacionesComando::class,
         ExpirarDemosComando::class,
         ExpirarAircraftHoldsComando::class,
+        ExpirarEmptyLegBookingsComando::class,
         ExpirarSuscripcionesAeronavesComando::class,
         ExpirarSuscripcionesComando::class,
         LiberarPagosProveedorComando::class,
@@ -146,6 +149,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->dontReportWhen(EmptyLegAircraftProtection::isConflict(...));
         $exceptions->render(function (AuthenticationException $exception, Request $request) {
             if ($request->is('api/*')) {
                 return agregarCabecerasCorsApi($request, response()->json([
@@ -160,6 +164,14 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->render(function (Throwable $exception, Request $request) {
             if (! $request->is('api/*')) {
                 return null;
+            }
+
+            if (EmptyLegAircraftProtection::isConflict($exception)) {
+                return agregarCabecerasCorsApi($request, response()->json([
+                    'success' => false,
+                    'code' => EmptyLegAircraftProtection::CONFLICT,
+                    'message' => 'La aeronave tiene una ventana protegida incompatible.',
+                ], 409));
             }
 
             if ($exception instanceof ValidationException) {

@@ -700,18 +700,19 @@ class AircraftAvailabilityService
         throw new RuntimeException('Esta aeronave ya no está disponible para el horario seleccionado.');
     }
 
-    public function excludeConflictingAircraft(Builder $query, $requestedStart, $requestedEnd): Builder
+    public function excludeConflictingAircraft(Builder $query, $requestedStart, $requestedEnd, ?int $ignoreBlockId = null): Builder
     {
         [$start, $end] = $this->normalizeWindow($requestedStart, $requestedEnd);
 
-        return $query->whereDoesntHave('availabilityBlocks', function (Builder $builder) use ($start, $end) {
+        return $query->whereDoesntHave('availabilityBlocks', function (Builder $builder) use ($start, $end, $ignoreBlockId) {
             $this->applyBlockingStatusScope($builder)
+                ->when($ignoreBlockId, fn (Builder $blocks) => $blocks->whereKeyNot($ignoreBlockId))
                 ->where('start_datetime', '<', $end)
                 ->where('end_datetime', '>', $start);
         });
     }
 
-    public function applyAvailabilityConstraints(Builder $query, $requestedStart, $requestedEnd): Builder
+    public function applyAvailabilityConstraints(Builder $query, $requestedStart, $requestedEnd, ?int $ignoreBlockId = null): Builder
     {
         [$start, $end] = $this->normalizeWindow($requestedStart, $requestedEnd);
         $blockingStatuses = [
@@ -724,7 +725,7 @@ class AircraftAvailabilityService
             'held',
         ];
 
-        return $this->excludeConflictingAircraft($query, $start, $end)
+        return $this->excludeConflictingAircraft($query, $start, $end, $ignoreBlockId)
             ->whereDoesntHave('availability', function (Builder $builder) use ($start, $end, $blockingStatuses) {
                 $builder->whereIn(DB::raw('lower(status)'), $blockingStatuses)
                     ->where('start_datetime', '<', $end)
@@ -775,6 +776,8 @@ class AircraftAvailabilityService
 
     public function releaseBlock(AircraftAvailabilityBlock $block, string $reason = 'Bloqueo liberado manualmente.'): AircraftAvailabilityBlock
     {
+        abort_if($block->empty_leg_id !== null, 409, 'Libera la protección mediante la cancelación o expiración del apartado Empty Leg.');
+
         $releasePayload = [
             'status' => self::STATUS_RELEASED,
             'reason' => $reason,
@@ -947,6 +950,7 @@ class AircraftAvailabilityService
 
         AircraftAvailabilityBlock::query()
             ->where('status', self::STATUS_HELD)
+            ->whereNull('empty_leg_id')
             ->whereNotNull('hold_expires_at')
             ->where('hold_expires_at', '<=', now())
             ->orderBy('id')
@@ -955,6 +959,7 @@ class AircraftAvailabilityService
                     $updated = AircraftAvailabilityBlock::query()
                         ->whereKey($block->id)
                         ->where('status', self::STATUS_HELD)
+                        ->whereNull('empty_leg_id')
                         ->whereNotNull('hold_expires_at')
                         ->where('hold_expires_at', '<=', now())
                         ->update([
@@ -988,6 +993,7 @@ class AircraftAvailabilityService
         AircraftAvailabilityBlock::query()
             ->where('aircraft_id', $aircraftId)
             ->where('status', self::STATUS_HELD)
+            ->whereNull('empty_leg_id')
             ->whereNotNull('hold_expires_at')
             ->where('hold_expires_at', '<=', now())
             ->update([

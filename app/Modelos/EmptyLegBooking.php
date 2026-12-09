@@ -1,0 +1,54 @@
+<?php
+
+namespace App\Modelos;
+
+use App\Enumeraciones\EmptyLegBookingStatus as Status;
+use DateTimeInterface;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class EmptyLegBooking extends Model
+{
+    protected $fillable = [
+        'folio', 'client_id', 'quantity', 'status', 'unit_price_minor', 'currency',
+        'total_minor', 'deposit_percent', 'deposit_minor', 'balance_minor', 'expires_at',
+    ];
+
+    protected $dateFormat = 'Y-m-d H:i:sP';
+
+    protected function casts(): array
+    {
+        return [
+            'status' => Status::class,
+            'expires_at' => 'immutable_datetime',
+            'cancelled_at' => 'immutable_datetime',
+        ];
+    }
+
+    public function publication(): BelongsTo
+    {
+        return $this->belongsTo(EmptyLegPublication::class);
+    }
+
+    public function client(): BelongsTo
+    {
+        return $this->belongsTo(Usuario::class);
+    }
+
+    public function passengers(): HasMany
+    {
+        return $this->hasMany(EmptyLegPassenger::class, 'booking_id')->orderBy('position');
+    }
+
+    public function effectiveStatus(DateTimeInterface $now): Status
+    {
+        return $this->status === Status::Held && $this->expires_at <= $now ? Status::Expired : $this->status;
+    }
+
+    public function scopeExpiring(Builder $query, DateTimeInterface $now): Builder
+    {
+        return $query->where('status', Status::Held->value)->where('expires_at', '<=', $now->format('Y-m-d H:i:sP'));
+    }
+}

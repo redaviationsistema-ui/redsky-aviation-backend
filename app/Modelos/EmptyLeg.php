@@ -1,0 +1,52 @@
+<?php
+
+namespace App\Modelos;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+
+class EmptyLeg extends Model
+{
+    protected $fillable = ['aircraft_id', 'origin_airport_id', 'destination_airport_id', 'departure_at', 'arrival_at'];
+
+    protected $dateFormat = 'Y-m-d H:i:sP';
+
+    protected function casts(): array
+    {
+        return [
+            'departure_at' => 'immutable_datetime',
+            'arrival_at' => 'immutable_datetime',
+        ];
+    }
+
+    public function provider(): BelongsTo
+    {
+        return $this->belongsTo(Proveedor::class);
+    }
+
+    public function aircraft(): BelongsTo
+    {
+        return $this->belongsTo(Aeronave::class);
+    }
+
+    public function originAirport(): BelongsTo
+    {
+        return $this->belongsTo(Aeropuerto::class);
+    }
+
+    public function destinationAirport(): BelongsTo
+    {
+        return $this->belongsTo(Aeropuerto::class);
+    }
+
+    public function protection(): HasOne
+    {
+        return $this->hasOne(AircraftAvailabilityBlock::class);
+    }
+
+    public function publication(): HasOne
+    {
+        return $this->hasOne(EmptyLegPublication::class);
+    }
+}

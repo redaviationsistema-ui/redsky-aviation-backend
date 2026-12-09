@@ -1,0 +1,53 @@
+<?php
+
+namespace App\Http\Resources;
+
+use App\Enumeraciones\EmptyLegBookingStatus as Status;
+use App\Modelos\Aeropuerto;
+use App\Modelos\EmptyLegBooking;
+use DateTimeInterface;
+
+class EmptyLegBookingResource
+{
+    public static function make(EmptyLegBooking $booking, DateTimeInterface $now, bool $owner = false): array
+    {
+        $leg = $booking->publication->emptyLeg;
+        $status = $booking->effectiveStatus($now);
+
+        return [
+            'id' => $booking->id,
+            'folio' => $booking->folio,
+            'publication_id' => $booking->publication_id,
+            'status' => $status->value,
+            'quantity' => $booking->quantity,
+            'unit_price_minor' => $booking->unit_price_minor,
+            'currency' => $booking->currency,
+            'total_minor' => $booking->total_minor,
+            'deposit_percent' => $booking->deposit_percent,
+            'deposit_minor' => $booking->deposit_minor,
+            'balance_minor' => $booking->balance_minor,
+            'held_at' => $booking->created_at->toISOString(),
+            'expires_at' => $booking->expires_at->toISOString(),
+            'cancelled_at' => $booking->cancelled_at?->toISOString(),
+            'cancellation_reason' => $owner ? $booking->cancellation_reason : null,
+            'passengers' => $owner
+                ? $booking->passengers->map->only(['position', 'full_name'])->values()
+                : [],
+            'actions' => $owner && $status === Status::Held ? ['replace_passengers', 'cancel'] : [],
+            'empty_leg' => [
+                'id' => $leg->id,
+                ...($owner ? [] : ['provider_id' => $leg->provider_id]),
+                'aircraft' => $leg->aircraft->only(['id', 'model', 'category', 'capacity']),
+                'origin_airport' => self::airport($leg->originAirport),
+                'destination_airport' => self::airport($leg->destinationAirport),
+                'departure_at' => $leg->departure_at->toISOString(),
+                'arrival_at' => $leg->arrival_at->toISOString(),
+            ],
+        ];
+    }
+
+    private static function airport(Aeropuerto $airport): array
+    {
+        return $airport->only(['id', 'iata', 'icao', 'name', 'city', 'country', 'timezone']);
+    }
+}

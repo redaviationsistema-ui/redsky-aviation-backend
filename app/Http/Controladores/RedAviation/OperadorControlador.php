@@ -17,6 +17,7 @@ use App\Servicios\ReintentoCoincidenciaSolicitudServicio;
 use App\Servicios\RedAviation\VisibilidadServicio;
 use App\Servicios\Vuelos\ClimbDescentCategoryResolver;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -288,7 +289,7 @@ class OperadorControlador extends ControladorBase
         $aircraft = Aeronave::findOrFail($data['aircraft_id']);
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403);
 
-        $availability = DisponibilidadAeronave::create($data);
+        $availability = DB::transaction(fn () => DisponibilidadAeronave::create($data), 3);
 
         return $this->ok(['availability' => $availability], 201);
     }
