@@ -78,6 +78,9 @@ Route::prefix('cliente')->middleware(['auth.token', 'role:client,admin'])->group
     Route::get('/pagos', [PagoControlador::class, 'index']);
     Route::get('/historial', [SolicitudVueloControlador::class, 'history']);
     Route::get('/notificaciones', [NotificacionControlador::class, 'index']);
+    Route::get('/notificaciones/unread-count', [NotificacionControlador::class, 'unreadCount']);
+    Route::patch('/notificaciones/read-all', [NotificacionControlador::class, 'markAllAsRead']);
+    Route::post('/notificaciones/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
     Route::put('/notificaciones/{notification}/leer', [NotificacionControlador::class, 'markAsRead']);
 
     Route::apiResource('metodos-pago', MetodoPagoControlador::class)

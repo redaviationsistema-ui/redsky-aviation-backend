@@ -55,6 +55,13 @@ return [
         'bank_swift' => env('WIRE_BANK_SWIFT', ''),
     ],
 
+    'firebase' => [
+        'project_id' => env('FIREBASE_PROJECT_ID'),
+        'credentials' => env('FIREBASE_CREDENTIALS'),
+        'connect_timeout' => (int) env('FIREBASE_CONNECT_TIMEOUT', 4),
+        'timeout' => (int) env('FIREBASE_TIMEOUT', 8),
+    ],
+
     'docusign' => [
         'integration_key' => env('DOCUSIGN_INTEGRATION_KEY'),
         'user_id' => env('DOCUSIGN_USER_ID'),

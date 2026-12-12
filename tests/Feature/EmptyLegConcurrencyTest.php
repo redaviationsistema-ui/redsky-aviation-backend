@@ -6,14 +6,21 @@ use App\Enumeraciones\EmptyLegPublicationStatus;
 use App\Modelos\Aeronave;
 use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\EmptyLeg;
+use App\Modelos\EmptyLegBooking;
+use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\EmptyLegRefund;
 use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
+use App\Modelos\Usuario;
+use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
+use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
+use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\TestCase;
 
@@ -27,6 +34,7 @@ class EmptyLegConcurrencyTest extends TestCase
         if (getenv('EMPTY_LEG_CONCURRENCY_TEST') !== '1' || DB::getDriverName() !== 'pgsql') {
             $this->markTestSkipped('Opt in with a dedicated, already migrated PostgreSQL test database.');
         }
+        config(['empty_legs.bookings_enabled' => true]);
 
         $target = DB::selectOne('select current_database() as name, inet_server_addr() is null as socket');
         $this->assertSame('empty_legs_5a_concurrency', $target->name);
@@ -61,6 +69,215 @@ class EmptyLegConcurrencyTest extends TestCase
             $this->assertSame('EMPTY_LEG_INSUFFICIENT_SEATS', $right['code']);
             $this->assertSame($seats - $quantity, $right['inventory']['available_seats']);
         }
+    }
+
+    public function test_parallel_payment_intents_are_idempotent_and_only_one_attempt_is_active(): void
+    {
+        $leg = $this->published(4);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+
+        [$sameLeft, $sameRight] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'payment-race-same-key', 'deposit'),
+            $this->paymentPayload($bookingId, $token, 'payment-race-same-key', 'deposit'));
+        $this->assertSame(201, $sameLeft['status']);
+        $this->assertSame(201, $sameRight['status']);
+        $this->assertSame($sameLeft['payment_id'], $sameRight['payment_id']);
+        $this->assertSame(1, DB::table('empty_leg_payment_attempts')->where('booking_id', $bookingId)
+            ->whereIn('status', ['creating', 'pending', 'requires_action', 'processing'])->count());
+
+        [$secondBookingId, $secondToken] = $this->heldPaymentBooking($leg);
+        [$differentLeft, $differentRight] = $this->race($leg,
+            $this->paymentPayload($secondBookingId, $secondToken, 'payment-race-deposit-key', 'deposit'),
+            $this->paymentPayload($secondBookingId, $secondToken, 'payment-race-full-key', 'full'));
+        $this->assertEqualsCanonicalizing([201, 409], [$differentLeft['status'], $differentRight['status']]);
+        $this->assertSame('PAYMENT_ATTEMPT_IN_PROGRESS', ($differentLeft['status'] === 409 ? $differentLeft : $differentRight)['code']);
+        $this->assertSame(1, DB::table('empty_leg_payment_attempts')->where('booking_id', $secondBookingId)
+            ->whereIn('status', ['creating', 'pending', 'requires_action', 'processing'])->count());
+    }
+
+    public function test_balance_payment_race_confirms_once_and_keeps_the_shared_aircraft_block(): void
+    {
+        config(['empty_legs.balance_due_days' => 30]);
+        $leg = $this->published(2);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'balance-race-deposit', 'deposit'),
+            $this->paymentPayload($bookingId, $token, 'balance-race-deposit', 'deposit'));
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['payment_id'])->firstOrFail();
+        $this->assertSame('deposit', $attempt->purpose->value);
+        $eventId = 'evt_payment_balance_race_'.Str::uuid();
+        $intent = (object) [
+            'id' => $attempt->stripe_payment_intent_id, 'status' => 'succeeded',
+            'amount' => (int) $attempt->amount_requested_minor, 'amount_received' => (int) $attempt->amount_requested_minor,
+            'currency' => strtolower((string) $attempt->currency), 'livemode' => false, 'created' => now('UTC')->timestamp,
+            'metadata' => (object) [
+                'domain' => 'empty_leg', 'booking_id' => (string) $bookingId,
+                'payment_attempt_id' => (string) $attempt->uuid, 'purpose' => 'deposit',
+            ],
+        ];
+        app(EmptyLegPaymentWebhookService::class)->applyIntent(
+            $intent, 'payment_intent.succeeded', $eventId, now('UTC')->timestamp, 'concurrency_test',
+        );
+        $this->assertDatabaseHas('empty_leg_payment_reconciliations', [
+            'stripe_event_id' => $eventId, 'outcome_code' => 'payment_verified',
+        ]);
+        $booking = EmptyLegBooking::query()->with('publication.emptyLeg.protection')->findOrFail($bookingId);
+        $this->assertSame('confirmed', $booking->status->value);
+        $this->assertSame('booked', $booking->publication->emptyLeg->protection->status);
+
+        [$left, $right] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'balance-race-key-a', 'balance'),
+            $this->paymentPayload($bookingId, $token, 'balance-race-key-b', 'balance'));
+        $this->assertEqualsCanonicalizing([201, 409], [$left['status'], $right['status']]);
+        $this->assertSame('PAYMENT_ATTEMPT_IN_PROGRESS', ($left['status'] === 409 ? $left : $right)['code']);
+        $this->assertSame(1, $booking->paymentAttempts()->whereIn('status', ['creating', 'pending', 'requires_action', 'processing'])->count());
+        $this->assertSame('confirmed', $booking->fresh()->status->value);
+        $this->assertSame('booked', $leg->protection()->firstOrFail()->status);
+    }
+
+    public function test_success_webhook_and_client_reconciliation_can_race_without_double_confirmation(): void
+    {
+        config(['empty_legs.balance_due_days' => 30]);
+        $leg = $this->published(2);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'webhook-reconcile-seed', 'full'),
+            $this->paymentPayload($bookingId, $token, 'webhook-reconcile-seed', 'full'));
+        $attemptUuid = $created['payment_id'];
+        $eventId = 'evt_parallel_webhook_reconcile_'.Str::uuid();
+
+        [$webhook, $reconcile] = $this->race($leg,
+            $this->eventPayload($attemptUuid, $eventId),
+            [
+                'leg_id' => $leg->id,
+                'reconcile_booking_id' => $bookingId,
+                'attempt_uuid' => $attemptUuid,
+                'token' => $token,
+                'remote_succeeded' => true,
+            ]);
+
+        $this->assertSame(200, $webhook['status']);
+        $this->assertSame(200, $reconcile['status']);
+        $booking = EmptyLegBooking::query()->with('publication.emptyLeg.protection')->findOrFail($bookingId);
+        $this->assertSame('confirmed', $booking->status->value);
+        $this->assertSame((int) $booking->total_minor, (int) $booking->paid_minor);
+        $this->assertSame('booked', $booking->publication->emptyLeg->protection->status);
+        $this->assertSame(1, DB::table('empty_leg_payment_reconciliations')->where('stripe_event_id', $eventId)->count());
+        $this->assertSame(2, (int) $booking->publication->bookings()->where('status', 'confirmed')->sum('quantity'));
+    }
+
+    public function test_success_webhook_and_expiration_race_never_reacquire_expired_inventory(): void
+    {
+        $leg = $this->published(2);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'expiry-race-seed-'.Str::uuid(), 'full'),
+            $this->paymentPayload($bookingId, $token, 'expiry-race-seed-'.Str::uuid(), 'full'));
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['payment_id'])->firstOrFail();
+        $expiringBooking = EmptyLegBooking::query()->findOrFail($bookingId);
+        $expiringBooking->expires_at = now('UTC')->subMinute();
+        $expiringBooking->save();
+        $this->assertTrue($expiringBooking->fresh()->expires_at->isPast());
+        $eventId = 'evt_expiry_race_'.Str::uuid();
+        [$event, $expiration] = $this->race($leg,
+            $this->eventPayload((string) $attempt->uuid, $eventId),
+            ['leg_id' => $leg->id, 'expire_booking_id' => $bookingId]);
+        $this->assertSame(200, $event['status']);
+        $this->assertSame(200, $expiration['status']);
+        $booking = EmptyLegBooking::query()->with('publication.emptyLeg.protection')->findOrFail($bookingId);
+        $this->assertSame('expired', $booking->status->value);
+        $this->assertSame(0, (int) $booking->publication->bookings()->where('status', 'confirmed')->sum('quantity'));
+        $this->assertDatabaseHas('empty_leg_refunds', ['booking_id' => $bookingId, 'reason' => 'late_payment']);
+    }
+
+    public function test_success_webhook_and_cancellation_race_preserve_one_terminal_booking_outcome(): void
+    {
+        $leg = $this->published(2);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'cancel-race-seed-'.Str::uuid(), 'full'),
+            $this->paymentPayload($bookingId, $token, 'cancel-race-seed-'.Str::uuid(), 'full'));
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['payment_id'])->firstOrFail();
+        $eventId = 'evt_cancel_race_'.Str::uuid();
+        [$event, $cancellation] = $this->race($leg,
+            $this->eventPayload((string) $attempt->uuid, $eventId),
+            ['leg_id' => $leg->id, 'cancel_booking_id' => $bookingId]);
+        $this->assertSame(200, $event['status']);
+        $this->assertContains($cancellation['status'], [200, 409]);
+        $booking = EmptyLegBooking::query()->with('publication.emptyLeg.protection')->findOrFail($bookingId);
+        $this->assertContains($booking->status->value, ['confirmed', 'cancelled']);
+        if ($booking->status->value === 'confirmed') {
+            $this->assertSame('booked', $booking->publication->emptyLeg->protection->status);
+        } else {
+            $this->assertNotSame('booked', $booking->publication->emptyLeg->protection->status);
+            $this->assertDatabaseHas('empty_leg_refunds', ['booking_id' => $bookingId, 'reason' => 'late_payment']);
+        }
+    }
+
+    public function test_two_workers_retrying_the_same_refund_create_one_logical_refund(): void
+    {
+        config(['empty_legs.balance_due_days' => 30]);
+        $leg = $this->published(2);
+        [$bookingId, $token] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $token, 'refund-race-payment-'.Str::uuid(), 'full'),
+            $this->paymentPayload($bookingId, $token, 'refund-race-payment-'.Str::uuid(), 'full'));
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['payment_id'])->firstOrFail();
+        $gateway = new ConcurrentFakeEmptyLegPaymentGateway;
+        $this->app->instance(EmptyLegPaymentGateway::class, $gateway);
+        $intent = $gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id);
+        $intent->status = 'succeeded';
+        $intent->amount_received = (int) $attempt->amount_requested_minor;
+        $eventId = 'evt_refund_seed_'.Str::uuid();
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', $eventId,
+            now('UTC')->timestamp, 'concurrency_test');
+
+        $attempt->refresh();
+        $refund = EmptyLegRefund::query()->create([
+            'uuid' => (string) Str::uuid(), 'payment_attempt_id' => $attempt->id, 'booking_id' => $bookingId,
+            'amount_minor' => (int) $attempt->amount_received_minor, 'currency' => $attempt->currency,
+            'status' => 'pending', 'reason' => 'invalid_payment', 'stripe_idempotency_key' => 'refund-race-'.Str::uuid(),
+            'requested_at' => now('UTC'),
+        ]);
+
+        [$left, $right] = $this->race($leg, ['refund_id' => $refund->id], ['refund_id' => $refund->id]);
+        $this->assertSame(200, $left['status']);
+        $this->assertSame(200, $right['status']);
+        $refund->refresh();
+        $booking = EmptyLegBooking::query()->findOrFail($bookingId);
+        $this->assertSame('succeeded', $refund->status->value);
+        $this->assertSame(2, (int) $refund->retry_count);
+        $this->assertNotNull($refund->stripe_refund_id);
+        $this->assertSame((int) $attempt->amount_received_minor, (int) $booking->refunded_minor);
+        $this->assertSame('refunded', $booking->financial_status->value);
+    }
+
+    public function test_two_independent_admin_refund_requests_cannot_overbook_received_amount(): void
+    {
+        config(['empty_legs.balance_due_days' => 30]);
+        $leg = $this->published(2);
+        [$bookingId, $clientToken] = $this->heldPaymentBooking($leg);
+        [$created] = $this->race($leg,
+            $this->paymentPayload($bookingId, $clientToken, 'refund-cap-seed-'.Str::uuid(), 'full'),
+            $this->paymentPayload($bookingId, $clientToken, 'refund-cap-seed-'.Str::uuid(), 'full'));
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['payment_id'])->firstOrFail();
+        $attempt->update(['status' => 'succeeded', 'stripe_status' => 'succeeded',
+            'amount_received_minor' => (int) $attempt->amount_requested_minor, 'amount_received_currency' => $attempt->currency,
+            'paid_at' => now('UTC')]);
+        EmptyLegBooking::query()->whereKey($bookingId)->update(['paid_minor' => (int) $attempt->amount_requested_minor,
+            'financial_status' => 'paid', 'status' => 'confirmed']);
+
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $adminToken = TokenApi::issue($admin);
+        $payload = fn (string $key) => ['refund_payment_uuid' => $attempt->uuid, 'booking_id' => $bookingId,
+            'amount_minor' => 300000, 'financial_admin_user_id' => $admin->id, 'token' => $adminToken, 'key' => $key];
+        [$left, $right] = $this->race($leg, $payload('concurrent-refund-a-'.Str::uuid()), $payload('concurrent-refund-b-'.Str::uuid()));
+
+        $this->assertEqualsCanonicalizing([202, 422], [$left['status'], $right['status']], json_encode([$left, $right]));
+        $this->assertSame(300000, (int) EmptyLegRefund::query()->where('payment_attempt_id', $attempt->id)->sum('amount_minor'));
+        $this->assertSame(1, EmptyLegRefund::query()->where('payment_attempt_id', $attempt->id)->count());
+        $this->assertLessThanOrEqual((int) $attempt->amount_received_minor,
+            (int) EmptyLegRefund::query()->where('payment_attempt_id', $attempt->id)->sum('amount_minor'));
     }
 
     public static function charterRaces(): array
@@ -131,11 +348,27 @@ class EmptyLegConcurrencyTest extends TestCase
         $workers = [];
         DB::beginTransaction();
         try {
-            Aeronave::query()->lockForUpdate()->findOrFail($leg->aircraft_id);
+            if (isset($first['refund_payment_uuid']) || isset($second['refund_payment_uuid'])) {
+                $bookingId = (int) ($first['booking_id'] ?? $second['booking_id']);
+                EmptyLegBooking::query()->lockForUpdate()->findOrFail($bookingId);
+            } else {
+                Aeronave::query()->lockForUpdate()->findOrFail($leg->aircraft_id);
+            }
 
             foreach ([$first, $second] as $input) {
                 $name = 'empty-leg-race-'.Str::random(12);
                 $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_concurrency_worker.php')], base_path());
+                $workerEnv = [
+                    'APP_ENV' => 'testing',
+                    'EMPTY_LEG_BOOKINGS_ENABLED' => 'true',
+                    'EMPTY_LEG_PAYMENTS_ENABLED' => 'true',
+                    'EMPTY_LEG_PAYMENT_RACE_FAKE' => 'true',
+                    'EMPTY_LEG_FINANCIAL_ADMIN_USER_IDS' => (string) ($input['financial_admin_user_id'] ?? ''),
+                ];
+                if (($input['remote_succeeded'] ?? false) === true) {
+                    $workerEnv['EMPTY_LEG_RACE_INTENT_SUCCEEDED'] = 'true';
+                }
+                $process->setEnv($workerEnv);
                 $process->setInput(json_encode($input + ['name' => $name], JSON_THROW_ON_ERROR));
                 $workers[] = $process;
                 $process->start();
@@ -146,8 +379,11 @@ class EmptyLegConcurrencyTest extends TestCase
 
             return array_map(function (Process $process) {
                 $this->assertSame(0, $process->wait(), $process->getErrorOutput());
-
-                return json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+                try {
+                    return json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+                } catch (\JsonException $exception) {
+                    $this->fail('Worker returned invalid JSON: '.$process->getOutput().' STDERR: '.$process->getErrorOutput());
+                }
             }, $workers);
         } finally {
             if (DB::transactionLevel()) {
@@ -159,6 +395,38 @@ class EmptyLegConcurrencyTest extends TestCase
                 }
             }
         }
+    }
+
+    private function heldPaymentBooking(EmptyLeg $leg): array
+    {
+        $client = $this->client();
+        $token = TokenApi::issue($client);
+        $response = $this->postJson('/api/v1/client/empty-legs/'.$leg->id.'/bookings', ['quantity' => 2], [
+            'Authorization' => 'Bearer '.$token,
+            'Idempotency-Key' => 'payment-race-hold-'.Str::uuid(),
+        ])->assertCreated();
+        $bookingId = (int) $response->json('booking.id');
+        $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers', [
+            'passengers' => [['full_name' => 'Prueba Uno'], ['full_name' => 'Prueba Dos']],
+        ], ['Authorization' => 'Bearer '.$token])->assertOk();
+
+        return [$bookingId, $token];
+    }
+
+    private function paymentPayload(int $bookingId, string $token, string $key, string $purpose): array
+    {
+        return ['payment_booking_id' => $bookingId, 'purpose' => $purpose, 'token' => $token, 'key' => $key];
+    }
+
+    private function eventPayload(string $attemptUuid, string $eventId): array
+    {
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $attemptUuid)->firstOrFail();
+
+        return [
+            'leg_id' => $attempt->booking->publication->empty_leg_id,
+            'payment_event_attempt_uuid' => $attemptUuid,
+            'event_id' => $eventId,
+        ];
     }
 
     private function awaitLock(string $name, Process $process): void

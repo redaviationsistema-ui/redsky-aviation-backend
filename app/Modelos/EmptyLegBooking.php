@@ -3,6 +3,7 @@
 namespace App\Modelos;
 
 use App\Enumeraciones\EmptyLegBookingStatus as Status;
+use App\Enumeraciones\EmptyLegFinancialStatus as FinancialStatus;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -14,6 +15,7 @@ class EmptyLegBooking extends Model
     protected $fillable = [
         'folio', 'client_id', 'quantity', 'status', 'unit_price_minor', 'currency',
         'total_minor', 'deposit_percent', 'deposit_minor', 'balance_minor', 'expires_at',
+        'paid_minor', 'refunded_minor', 'financial_status', 'balance_due_at',
     ];
 
     protected $dateFormat = 'Y-m-d H:i:sP';
@@ -24,6 +26,10 @@ class EmptyLegBooking extends Model
             'status' => Status::class,
             'expires_at' => 'immutable_datetime',
             'cancelled_at' => 'immutable_datetime',
+            'financial_status' => FinancialStatus::class,
+            'paid_minor' => 'integer',
+            'refunded_minor' => 'integer',
+            'balance_due_at' => 'immutable_datetime',
         ];
     }
 
@@ -40,6 +46,21 @@ class EmptyLegBooking extends Model
     public function passengers(): HasMany
     {
         return $this->hasMany(EmptyLegPassenger::class, 'booking_id')->orderBy('position');
+    }
+
+    public function paymentAttempts(): HasMany
+    {
+        return $this->hasMany(EmptyLegPaymentAttempt::class, 'booking_id');
+    }
+
+    public function financialExceptions(): HasMany
+    {
+        return $this->hasMany(EmptyLegFinancialException::class, 'booking_id');
+    }
+
+    public function refunds(): HasMany
+    {
+        return $this->hasMany(EmptyLegRefund::class, 'booking_id');
     }
 
     public function effectiveStatus(DateTimeInterface $now): Status

@@ -2,6 +2,11 @@
 
 use App\Http\Controladores\EmptyLegBookingControlador;
 use App\Http\Controladores\EmptyLegControlador;
+use App\Http\Controladores\EmptyLegFinancialControlador;
+use App\Http\Controladores\EmptyLegPaymentControlador;
+use App\Http\Controladores\NotificacionControlador;
+use App\Http\Controladores\EmptyLegCapabilitiesControlador;
+use App\Http\Controladores\EmptyLegOperationalControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
@@ -14,6 +19,11 @@ Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider',
         ->whereNumber('leg')->whereIn('action', ['publish', 'pause', 'cancel']);
 });
 
+Route::post('/operator/empty-legs/{leg}/complete', [EmptyLegOperationalControlador::class, 'completeProvider'])
+    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('leg');
+Route::get('/operator/empty-leg-completions', [EmptyLegOperationalControlador::class, 'providerCompletions'])
+    ->middleware(['auth.token', 'role:provider', 'operator.verified']);
+
 Route::prefix('client/empty-legs')->middleware(['auth.token', 'role:client'])->group(function () {
     Route::get('/', [EmptyLegControlador::class, 'clientIndex']);
     Route::get('/{leg}', [EmptyLegControlador::class, 'clientShow'])->whereNumber('leg');
@@ -22,8 +32,28 @@ Route::prefix('client/empty-legs')->middleware(['auth.token', 'role:client'])->g
 });
 
 Route::prefix('admin/empty-legs')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/financial-capabilities', [EmptyLegCapabilitiesControlador::class, 'show']);
+    Route::post('/{leg}/complete', [EmptyLegOperationalControlador::class, 'completeAdmin'])->whereNumber('leg');
     Route::get('/', [EmptyLegControlador::class, 'adminIndex']);
     Route::get('/{leg}', [EmptyLegControlador::class, 'adminShow'])->whereNumber('leg');
+});
+
+Route::prefix('client/empty-leg-notifications')->middleware(['auth.token', 'role:client'])->group(function () {
+    Route::get('/', [NotificacionControlador::class, 'index'])->defaults('domain', 'empty_legs');
+    Route::get('/unread-count', [NotificacionControlador::class, 'unreadCount'])->defaults('domain', 'empty_legs');
+    Route::post('/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
+});
+
+Route::prefix('operator/empty-leg-notifications')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
+    Route::get('/', [NotificacionControlador::class, 'index'])->defaults('domain', 'empty_legs');
+    Route::get('/unread-count', [NotificacionControlador::class, 'unreadCount'])->defaults('domain', 'empty_legs');
+    Route::post('/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
+});
+
+Route::prefix('admin/empty-leg-notifications')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/', [NotificacionControlador::class, 'index'])->defaults('domain', 'empty_legs');
+    Route::get('/unread-count', [NotificacionControlador::class, 'unreadCount'])->defaults('domain', 'empty_legs');
+    Route::post('/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
 });
 
 Route::prefix('client/empty-leg-bookings')->middleware(['auth.token', 'role:client'])->group(function () {
@@ -31,12 +61,57 @@ Route::prefix('client/empty-leg-bookings')->middleware(['auth.token', 'role:clie
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'clientShow'])->whereNumber('booking');
     Route::put('/{booking}/passengers', [EmptyLegBookingControlador::class, 'passengers'])->whereNumber('booking');
     Route::post('/{booking}/cancel', [EmptyLegBookingControlador::class, 'cancel'])->whereNumber('booking');
+    Route::get('/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'clientProposals'])->whereNumber('booking');
+    Route::post('/{booking}/reschedule-proposals/{proposal}/accept', [EmptyLegOperationalControlador::class, 'decideRescheduleProposal'])
+        ->defaults('decision', 'accept')->whereNumber('booking');
+    Route::post('/{booking}/reschedule-proposals/{proposal}/reject', [EmptyLegOperationalControlador::class, 'decideRescheduleProposal'])
+        ->defaults('decision', 'reject')->whereNumber('booking');
+    Route::get('/{booking}/payment-availability', [EmptyLegPaymentControlador::class, 'availability'])->whereNumber('booking');
+    Route::post('/{booking}/payment-intents', [EmptyLegPaymentControlador::class, 'createIntent'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
+    Route::get('/{booking}/payments', [EmptyLegPaymentControlador::class, 'index'])->whereNumber('booking');
+    Route::get('/{booking}/payments/{payment}', [EmptyLegPaymentControlador::class, 'show'])->whereNumber('booking');
+    Route::post('/{booking}/payments/{payment}/reconcile', [EmptyLegPaymentControlador::class, 'reconcile'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
+    Route::post('/{booking}/payments/{payment}/recover', [EmptyLegPaymentControlador::class, 'recover'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
 });
 
 Route::get('/operator/empty-leg-bookings/{booking}', [EmptyLegBookingControlador::class, 'providerShow'])
+    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+Route::post('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'createRescheduleProposal'])
+    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+Route::get('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'providerProposals'])
     ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
 
 Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/', [EmptyLegBookingControlador::class, 'adminIndex']);
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'adminShow'])->whereNumber('booking');
+});
+
+Route::prefix('operator')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
+    Route::get('/empty-legs/financial-summary', [EmptyLegFinancialControlador::class, 'providerSummary']);
+    Route::get('/empty-legs/{leg}/financial-summary', [EmptyLegFinancialControlador::class, 'providerLegSummary'])->whereNumber('leg');
+    Route::get('/empty-leg-bookings/{booking}/payments', [EmptyLegFinancialControlador::class, 'providerPayments'])->whereNumber('booking');
+    Route::get('/empty-leg-bookings/{booking}/refunds', [EmptyLegFinancialControlador::class, 'providerRefunds'])->whereNumber('booking');
+});
+
+Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/empty-leg-reschedule-proposals', [EmptyLegOperationalControlador::class, 'adminProposals']);
+    Route::get('/empty-leg-completions', [EmptyLegOperationalControlador::class, 'adminCompletions']);
+    Route::get('/empty-legs/financial-summary', [EmptyLegFinancialControlador::class, 'adminSummary']);
+    Route::get('/empty-leg-payments', [EmptyLegFinancialControlador::class, 'adminPayments']);
+    Route::get('/empty-leg-payments/{payment}', [EmptyLegFinancialControlador::class, 'adminPayment']);
+    Route::get('/empty-leg-refunds', [EmptyLegFinancialControlador::class, 'adminRefunds']);
+    Route::get('/empty-leg-refunds/{refund}', [EmptyLegFinancialControlador::class, 'adminRefund']);
+    Route::get('/empty-leg-financial-exceptions', [EmptyLegFinancialControlador::class, 'adminExceptions']);
+    Route::get('/empty-leg-financial-exceptions/{exception}', [EmptyLegFinancialControlador::class, 'adminException']);
+    Route::get('/charter-payment-exceptions', [EmptyLegFinancialControlador::class, 'charterExceptions']);
+    Route::middleware('empty-leg.financial-admin')->group(function () {
+        Route::post('/charter-payment-exceptions/{exception}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileCharterException'])->whereNumber('exception')->middleware('throttle:12,1');
+        Route::post('/empty-leg-payments/{payment}/refunds', [EmptyLegFinancialControlador::class, 'createRefund'])->middleware('throttle:6,1');
+        Route::post('/empty-leg-payments/{payment}/reconcile', [EmptyLegFinancialControlador::class, 'reconcilePayment'])->middleware('throttle:12,1');
+        Route::post('/empty-leg-refunds/{refund}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileRefund'])->middleware('throttle:12,1');
+        Route::post('/empty-leg-financial-exceptions/{exception}/resolve', [EmptyLegFinancialControlador::class, 'resolveException'])->middleware('throttle:6,1');
+    });
 });

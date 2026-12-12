@@ -9,6 +9,8 @@ class Notificacion extends Model
 {
     protected $table = 'notifications';
 
+    protected $hidden = ['idempotency_key'];
+
     protected $fillable = ['user_id', 'provider_id', 'type', 'title', 'message', 'payload', 'data', 'read_at', 'idempotency_key'];
 
     protected function casts(): array

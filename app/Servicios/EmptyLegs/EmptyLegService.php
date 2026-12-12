@@ -26,6 +26,7 @@ class EmptyLegService
         private readonly FlightRouteService $routes,
         private readonly EmptyLegInventory $inventory,
         private readonly EmptyLegAircraftProtection $protection,
+        private readonly EmptyLegEventOutbox $events,
     ) {}
 
     public function query(): Builder
@@ -36,10 +37,11 @@ class EmptyLegService
     public function catalog(): Builder
     {
         $now = now('UTC')->toImmutable();
+
         return $this->query()->with(['publication' => fn ($query) => $this->inventory->withCounts($query->getQuery(), $now)])
             ->whereHas('publication', fn (Builder $query) => $query
-            ->where('status', Status::Published->value)
-            ->where('booking_deadline_at', '>', now('UTC')->format('Y-m-d H:i:sP')));
+                ->where('status', Status::Published->value)
+                ->where('booking_deadline_at', '>', now('UTC')->format('Y-m-d H:i:sP')));
     }
 
     public function isVisible(EmptyLeg $leg): bool
@@ -132,11 +134,35 @@ class EmptyLegService
                 abort_if($publication->bookings()->where('status', BookingStatus::Confirmed->value)->exists(), 409, 'El vuelo tiene reservas confirmadas y requiere un proceso de cancelación comercial.');
                 $publication->cancelled_at = $now;
                 $publication->cancellation_reason = $reason;
+                foreach ($publication->bookings()->expiring($now)->get() as $expired) {
+                    $this->events->record('empty_legs.booking.expired', 'booking', (int) $expired->id,
+                        'booking-expired:'.$expired->id.':'.$expired->expires_at->getTimestamp(),
+                        ['booking_id' => (int) $expired->id, 'publication_id' => (int) $publication->id]);
+                }
+                foreach ($publication->bookings()->where('status', BookingStatus::Held->value)
+                    ->where('expires_at', '>', $now->format('Y-m-d H:i:sP'))->get() as $held) {
+                    $this->events->record('empty_legs.booking.cancelled', 'booking', (int) $held->id,
+                        'publication-cancelled:'.$publication->id.':booking:'.$held->id,
+                        ['booking_id' => (int) $held->id, 'publication_id' => (int) $publication->id]);
+                }
                 $this->cancelHeldBookings($leg, $publication, $now, $reason);
             }
 
+            $previous = $publication->status;
             $publication->status = $target;
             $publication->save();
+
+            $eventType = match ($target) {
+                Status::Published => $previous === Status::Paused ? 'empty_legs.publication.resumed' : 'empty_legs.publication.published',
+                Status::Paused => 'empty_legs.publication.paused',
+                Status::Cancelled => 'empty_legs.publication.cancelled',
+                default => null,
+            };
+            if ($eventType) {
+                $this->events->record($eventType, 'publication', (int) $publication->id,
+                    'publication-transition:'.$publication->id.':'.$previous->value.':'.$target->value.':'.($publication->updated_at?->timestamp ?? time()),
+                    ['publication_id' => (int) $publication->id, 'empty_leg_id' => (int) $leg->id]);
+            }
 
             return $this->query()->findOrFail($id);
         }, 3);

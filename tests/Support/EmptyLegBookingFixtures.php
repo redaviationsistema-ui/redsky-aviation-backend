@@ -36,6 +36,7 @@ trait EmptyLegBookingFixtures
         });
         $aircraft = Aeronave::factory()->create([
             'provider_id' => $provider->id, 'capacity' => 6, 'range_km' => 4000,
+            'registration' => 'XA-'.Str::upper(Str::random(8)),
             'base_airport_id' => $origin->id, 'base_airport' => $origin->icao,
             'approved_at' => now(), 'status' => 'active',
         ]);

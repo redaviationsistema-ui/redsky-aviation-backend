@@ -18,6 +18,7 @@ class EmptyLegBookingService
         private readonly EmptyLegInventory $inventory,
         private readonly EmptyLegAircraftProtection $protection,
         private readonly EmptyLegBookingPrice $prices,
+        private readonly EmptyLegEventOutbox $events,
     ) {}
 
     public function query(): Builder
@@ -67,6 +68,8 @@ class EmptyLegBookingService
                 'expires_at' => $expires,
                 ...$this->prices->snapshot($publication, $quantity),
             ]);
+            $this->events->record('empty_legs.booking.held', 'booking', (int) $booking->id,
+                'booking-held:'.$booking->id, ['booking_id' => (int) $booking->id, 'publication_id' => (int) $publication->id]);
             $this->protection->synchronize($leg, $now);
 
             return [
@@ -83,6 +86,9 @@ class EmptyLegBookingService
             abort_unless($booking->effectiveStatus($now) === Status::Held, 409, 'El apartado ya no permite editar pasajeros.');
             abort_if(count($passengers) > $booking->quantity, 422, 'La cantidad de pasajeros supera los lugares apartados.');
 
+            $existing = $booking->passengers()->orderBy('position')->get(['full_name'])->pluck('full_name')->all();
+            $incoming = array_values(array_map(fn ($p) => trim((string) ($p['full_name'] ?? '')), $passengers));
+            if ($existing === $incoming) return;
             $booking->passengers()->delete();
             foreach (array_values($passengers) as $index => $passenger) {
                 $booking->passengers()->create([
@@ -90,6 +96,9 @@ class EmptyLegBookingService
                     'full_name' => $passenger['full_name'],
                 ]);
             }
+            $this->events->record('empty_legs.booking.passengers_updated', 'booking', (int) $booking->id,
+                'booking-passengers:'.$booking->id.':'.hash('sha256', json_encode($incoming)),
+                ['booking_id' => (int) $booking->id, 'publication_id' => (int) $booking->publication_id, 'passenger_count' => count($incoming)]);
         });
     }
 
@@ -105,6 +114,8 @@ class EmptyLegBookingService
             $booking->cancelled_at = $now;
             $booking->cancellation_reason = $reason;
             $booking->save();
+            $this->events->record('empty_legs.booking.cancelled', 'booking', (int) $booking->id,
+                'booking-cancelled:'.$booking->id, ['booking_id' => (int) $booking->id, 'publication_id' => (int) $booking->publication_id]);
             $this->protection->synchronize($leg, $now);
         });
     }
@@ -121,6 +132,12 @@ class EmptyLegBookingService
                         $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($candidate->id);
                         $this->protection->lockAircraft($leg);
                         $now = now('UTC')->toImmutable();
+                        $expiring = $leg->publication->bookings()->expiring($now)->get();
+                        foreach ($expiring as $booking) {
+                            $this->events->record('empty_legs.booking.expired', 'booking', (int) $booking->id,
+                                'booking-expired:'.$booking->id.':'.$booking->expires_at->getTimestamp(),
+                                ['booking_id' => (int) $booking->id, 'publication_id' => (int) $booking->publication_id]);
+                        }
                         $expired = $leg->publication->bookings()->expiring($now)->update([
                             'status' => Status::Expired->value,
                             'updated_at' => $now->format('Y-m-d H:i:sP'),

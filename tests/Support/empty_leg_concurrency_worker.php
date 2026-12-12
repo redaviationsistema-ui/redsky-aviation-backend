@@ -1,12 +1,22 @@
 <?php
 
+use App\Modelos\EmptyLegBooking;
+use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\EmptyLegRefund;
 use App\Modelos\Reserva;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
+use App\Servicios\EmptyLegs\EmptyLegBookingService;
+use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
+use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
+use App\Servicios\EmptyLegs\EmptyLegRefundService;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
@@ -19,6 +29,117 @@ if (! $app->environment('testing') || $target->name !== 'empty_legs_5a_concurren
 
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 DB::selectOne("select set_config('application_name', ?, false)", [$input['name']]);
+
+if (getenv('EMPTY_LEG_PAYMENT_RACE_FAKE') === 'true') {
+    config([
+        'app.env' => 'testing',
+        'empty_legs.bookings_enabled' => true,
+        'empty_legs.payments_enabled' => true,
+        'empty_legs.balance_due_days' => 30,
+        'services.stripe.secret' => 'sk_test_concurrency_fake',
+        'services.stripe.webhook_secret' => 'whsec_concurrency_fake',
+    ]);
+    app()->instance(EmptyLegPaymentGateway::class, new ConcurrentFakeEmptyLegPaymentGateway);
+    if (isset($input['financial_admin_user_id'])) {
+        config(['empty_legs.financial_admin_user_ids' => [(int) $input['financial_admin_user_id']]]);
+    }
+}
+
+if (isset($input['refund_payment_uuid'])) {
+    $request = Request::create('/api/v1/admin/empty-leg-payments/'.$input['refund_payment_uuid'].'/refunds', 'POST',
+        ['amount_minor' => $input['amount_minor'], 'reason' => 'Concurrent finance refund request'], server: [
+            'HTTP_ACCEPT' => 'application/json', 'HTTP_AUTHORIZATION' => 'Bearer '.$input['token'],
+            'HTTP_IDEMPOTENCY_KEY' => $input['key'],
+        ]);
+    $response = $app->make(HttpKernel::class)->handle($request);
+    $body = json_decode($response->getContent(), true);
+    echo json_encode(['status' => $response->getStatusCode(), 'refund_id' => $body['refund']['id'] ?? null,
+        'code' => $body['code'] ?? null, 'message' => $body['message'] ?? null]);
+    exit;
+}
+
+if (isset($input['payment_booking_id'])) {
+    $request = Request::create('/api/v1/client/empty-leg-bookings/'.$input['payment_booking_id'].'/payment-intents', 'POST', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$input['token'],
+        'HTTP_IDEMPOTENCY_KEY' => $input['key'],
+    ], content: json_encode(['purpose' => $input['purpose']]));
+    $response = $app->make(HttpKernel::class)->handle($request);
+    $body = json_decode($response->getContent(), true);
+    echo json_encode([
+        'status' => $response->getStatusCode(),
+        'payment_id' => $body['payment']['id'] ?? null,
+        'code' => $body['code'] ?? null,
+        'message' => $body['message'] ?? null,
+    ]);
+
+    exit;
+}
+
+if (isset($input['payment_event_attempt_uuid'])) {
+    $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $input['payment_event_attempt_uuid'])->firstOrFail();
+    $intent = (object) [
+        'id' => $attempt->stripe_payment_intent_id,
+        'status' => 'succeeded',
+        'amount' => (int) $attempt->amount_requested_minor,
+        'amount_received' => (int) $attempt->amount_requested_minor,
+        'currency' => strtolower((string) $attempt->currency),
+        'livemode' => false,
+        'created' => now('UTC')->timestamp,
+        'metadata' => (object) [
+            'domain' => 'empty_leg', 'booking_id' => (string) $attempt->booking_id,
+            'payment_attempt_id' => (string) $attempt->uuid, 'purpose' => $attempt->purpose->value,
+        ],
+    ];
+    app(EmptyLegPaymentWebhookService::class)->applyIntent(
+        $intent, 'payment_intent.succeeded', $input['event_id'], now('UTC')->timestamp, 'concurrency_test',
+    );
+    echo json_encode(['status' => 200]);
+
+    exit;
+}
+
+if (isset($input['reconcile_booking_id'])) {
+    $request = Request::create('/api/v1/client/empty-leg-bookings/'.$input['reconcile_booking_id'].'/payments/'.$input['attempt_uuid'].'/reconcile', 'POST', server: [
+        'HTTP_ACCEPT' => 'application/json', 'HTTP_AUTHORIZATION' => 'Bearer '.$input['token'],
+    ]);
+    $response = $app->make(HttpKernel::class)->handle($request);
+    $body = json_decode($response->getContent(), true);
+    echo json_encode(['status' => $response->getStatusCode(), 'code' => $body['code'] ?? null]);
+
+    exit;
+}
+
+if (isset($input['expire_booking_id'])) {
+    app(EmptyLegBookingService::class)->expire();
+    echo json_encode(['status' => 200, 'booking_status' => EmptyLegBooking::query()->findOrFail($input['expire_booking_id'])->status->value]);
+
+    exit;
+}
+
+if (isset($input['cancel_booking_id'])) {
+    $booking = EmptyLegBooking::query()->findOrFail($input['cancel_booking_id']);
+    try {
+        app(EmptyLegBookingService::class)->cancel((int) $booking->client_id, (int) $booking->id, 'concurrency test');
+        echo json_encode(['status' => 200, 'booking_status' => $booking->fresh()->status->value]);
+    } catch (HttpResponseException|HttpExceptionInterface $exception) {
+        $status = $exception instanceof HttpResponseException
+            ? $exception->getResponse()->getStatusCode()
+            : $exception->getStatusCode();
+        echo json_encode(['status' => $status, 'booking_status' => $booking->fresh()->status->value]);
+    }
+
+    exit;
+}
+
+if (isset($input['refund_id'])) {
+    app(EmptyLegRefundService::class)->process((int) $input['refund_id']);
+    $refund = EmptyLegRefund::query()->findOrFail($input['refund_id']);
+    echo json_encode(['status' => 200, 'refund_status' => $refund->status->value]);
+
+    exit;
+}
 
 if (isset($input['reservation_id'])) {
     try {
@@ -50,4 +171,5 @@ echo json_encode([
     'booking_id' => $body['booking']['id'] ?? null,
     'inventory' => $body['inventory'] ?? null,
     'code' => $body['code'] ?? null,
+    'message' => $body['message'] ?? null,
 ]);

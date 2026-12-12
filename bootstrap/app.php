@@ -1,26 +1,31 @@
 <?php
 
-use App\Consola\Comandos\CrearOperacionSmokeSobrecargoComando;
-use App\Consola\Comandos\EliminarOperacionSmokeSobrecargoComando;
-use App\Consola\Comandos\EnviarRecordatoriosOperativosSobrecargoComando;
 use App\Consola\Comandos\BillingHealthComando;
 use App\Consola\Comandos\BillingReconcileComando;
+use App\Consola\Comandos\CrearOperacionSmokeSobrecargoComando;
+use App\Consola\Comandos\DetectarRecordatoriosEmptyLegComando;
+use App\Consola\Comandos\EliminarOperacionSmokeSobrecargoComando;
+use App\Consola\Comandos\EnviarRecordatoriosOperativosSobrecargoComando;
 use App\Consola\Comandos\ExpirarAccesosClientesComando;
 use App\Consola\Comandos\ExpirarAircraftHoldsComando;
-use App\Consola\Comandos\ExpirarEmptyLegBookingsComando;
 use App\Consola\Comandos\ExpirarCotizacionesComando;
 use App\Consola\Comandos\ExpirarDemosComando;
+use App\Consola\Comandos\ExpirarEmptyLegBookingsComando;
 use App\Consola\Comandos\ExpirarSuscripcionesAeronavesComando;
 use App\Consola\Comandos\ExpirarSuscripcionesComando;
 use App\Consola\Comandos\LiberarPagosProveedorComando;
-use App\Consola\Comandos\NormalizarDatosLegacySobrecargoComando;
 use App\Consola\Comandos\MigrarAlmacenamientoIdentidadComando;
+use App\Consola\Comandos\NormalizarDatosLegacySobrecargoComando;
 use App\Consola\Comandos\PerfilarFlotaAeronavesAdminComando;
+use App\Consola\Comandos\ProcesarEventosEmptyLegComando;
+use App\Consola\Comandos\ReintentarDevolucionesEmptyLegComando;
+use App\Http\Intermediarios\ApiResponsePrivacy;
 use App\Http\Intermediarios\AsegurarAccesoPremium;
 use App\Http\Intermediarios\AuditoriaIntermediario;
 use App\Http\Intermediarios\CorsIntermediario;
 use App\Http\Intermediarios\FiltroAntiBrokerIntermediario;
 use App\Http\Intermediarios\ForzarRespuestaJson;
+use App\Http\Intermediarios\RequireEmptyLegFinancialPermission;
 use App\Http\Intermediarios\RolIntermediario;
 use App\Http\Intermediarios\TokenApiIntermediario;
 use App\Http\Intermediarios\VerificarAccesoActivo;
@@ -113,6 +118,9 @@ return Application::configure(basePath: dirname(__DIR__))
         ExpirarDemosComando::class,
         ExpirarAircraftHoldsComando::class,
         ExpirarEmptyLegBookingsComando::class,
+        ReintentarDevolucionesEmptyLegComando::class,
+        ProcesarEventosEmptyLegComando::class,
+        DetectarRecordatoriosEmptyLegComando::class,
         ExpirarSuscripcionesAeronavesComando::class,
         ExpirarSuscripcionesComando::class,
         LiberarPagosProveedorComando::class,
@@ -127,11 +135,12 @@ return Application::configure(basePath: dirname(__DIR__))
         BillingReconcileComando::class,
     ])
     ->withMiddleware(function (Middleware $middleware): void {
-        $middleware->append(\App\Http\Intermediarios\ApiResponsePrivacy::class);
+        $middleware->append(ApiResponsePrivacy::class);
         $middleware->append(CorsIntermediario::class);
         $middleware->append(HandleCors::class);
 
         $middleware->alias([
+            'empty-leg.financial-admin' => RequireEmptyLegFinancialPermission::class,
             'auth.token' => TokenApiIntermediario::class,
             'audit.log' => AuditoriaIntermediario::class,
             'check.active.access' => VerificarAccesoActivo::class,

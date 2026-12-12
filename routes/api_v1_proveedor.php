@@ -64,6 +64,9 @@ Route::prefix('proveedor')->middleware(['auth.token', 'role:provider,admin'])->g
     Route::get('/comisiones', [ProveedorControlador::class, 'commissions']);
     Route::get('/historial', [ProveedorControlador::class, 'history']);
     Route::get('/notificaciones', [NotificacionControlador::class, 'index']);
+    Route::get('/notificaciones/unread-count', [NotificacionControlador::class, 'unreadCount']);
+    Route::patch('/notificaciones/read-all', [NotificacionControlador::class, 'markAllAsRead']);
+    Route::post('/notificaciones/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
 });
 
 Route::prefix('provider')->middleware(['auth.token', 'role:provider,admin'])->group(function () {

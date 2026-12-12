@@ -14,6 +14,8 @@ use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Billing\BillingConsistencyServicio;
 use App\Servicios\Billing\FlightMembershipService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
+use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
+use App\Servicios\RedAviation\ProviderFlightNotificationService;
 use Carbon\Carbon;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -42,6 +44,10 @@ class StripeWebhookControlador extends ControladorBase
     private ?string $currentWebhookIpAddress = null;
 
     private ?string $currentWebhookUserAgent = null;
+
+    private int $currentWebhookEventCreatedAt = 0;
+
+    private ?string $currentWebhookPayloadHash = null;
 
     public function __construct(
         ?AircraftAvailabilityService $aircraftAvailabilityService = null,
@@ -105,6 +111,8 @@ class StripeWebhookControlador extends ControladorBase
         $this->currentWebhookEventType = (string) $event->type;
         $this->currentWebhookIpAddress = $request->ip();
         $this->currentWebhookUserAgent = $request->userAgent();
+        $this->currentWebhookEventCreatedAt = (int) $event->created;
+        $this->currentWebhookPayloadHash = hash('sha256', $payload);
 
         $stripeCreatedAtUtc = Carbon::createFromTimestamp((int) $event->created)->utc();
         $stripeCreatedAtLocal = $stripeCreatedAtUtc->copy()->setTimezone(config('app.timezone', 'UTC'));
@@ -153,7 +161,9 @@ class StripeWebhookControlador extends ControladorBase
                     'payment_intent.succeeded' => $this->handlePaymentIntentSucceeded($event->data->object),
                     'payment_intent.payment_failed' => $this->handlePaymentFailed($event->data->object),
                     'payment_intent.canceled' => $this->handlePaymentCanceled($event->data->object),
+                    'payment_intent.processing', 'payment_intent.requires_action' => $this->handleEmptyLegPaymentIntentState($event->data->object, $event->type),
                     'charge.refunded' => $this->handleChargeRefunded($event->data->object),
+                    'refund.updated', 'refund.failed' => $this->handleRefundUpdated($event->data->object, $event->type),
                     'invoice.payment_succeeded', 'invoice.paid' => $this->handleInvoicePaid($event->data->object),
                     'invoice.payment_failed' => $this->handleInvoicePaymentFailed($event->data->object),
                     'customer.subscription.updated' => $this->handleCustomerSubscriptionUpdated($event->data->object),
@@ -356,17 +366,58 @@ class StripeWebhookControlador extends ControladorBase
             return;
         }
 
-        DB::transaction(function () use ($flightRequest, $reservation, $session) {
+        $paymentResult = DB::transaction(function () use ($flightRequest, $reservation, $session) {
+            if ($reservation) {
+                try {
+                    $this->aircraftAvailabilityService->blockAircraftForPaidReservation(
+                        $reservation->fresh(['flightRequest.legs', 'legs']),
+                    );
+                } catch (Throwable $availabilityException) {
+                    $amountMinor = max(0, (int) ($session->amount_total ?? 0));
+                    $currency = strtoupper((string) ($session->currency ?? $reservation->currency ?? 'USD'));
+                    $externalReference = (string) ($session->payment_intent ?? $session->id);
+                    Pago::updateOrCreate(
+                        ['reservation_id' => $reservation->id, 'flight_request_id' => $flightRequest->id,
+                            'provider' => 'stripe', 'payment_type' => 'reservation'],
+                        ['user_id' => $flightRequest->client_id, 'amount' => $amountMinor / 100, 'currency' => $currency,
+                            'transaction_reference' => $externalReference, 'stripe_checkout_session_id' => $session->id,
+                            'stripe_payment_intent_id' => $session->payment_intent ?? null, 'status' => 'paid', 'paid_at' => now(),
+                            'failure_reason' => 'charter_payment_received_availability_conflict',
+                            'gateway_response' => json_decode(json_encode($session), true)],
+                    );
+                    $reservation->update(['status' => 'payment_review_required']);
+                    $flightRequest->update(['payment_method' => 'stripe_checkout', 'payment_status' => 'paid',
+                        'stripe_checkout_session_id' => $session->id, 'stripe_payment_intent_id' => $session->payment_intent ?? null,
+                        'workflow_status' => 'payment_review_required', 'status' => 'payment_review_required']);
+                    DB::table('charter_payment_exceptions')->updateOrInsert(
+                        ['stripe_payment_intent_id' => $externalReference],
+                        ['reservation_id' => $reservation->id, 'flight_request_id' => $flightRequest->id,
+                            'amount_minor' => $amountMinor, 'currency' => $currency, 'status' => 'open',
+                            'code' => 'aircraft_availability_conflict_after_external_payment',
+                            'details' => json_encode(['checkout_session_id' => (string) $session->id,
+                                'exception_class' => get_class($availabilityException),
+                                'message' => mb_substr($availabilityException->getMessage(), 0, 500),
+                                'result' => 'payment_recorded_without_operational_confirmation']),
+                            'updated_at' => now(), 'created_at' => now()],
+                    );
+                    Log::critical('Charter Checkout payment received but aircraft availability could not be confirmed.', [
+                        'checkout_session_id' => (string) $session->id, 'payment_intent_id' => $session->payment_intent ?? null,
+                        'reservation_id' => $reservation->id, 'flight_request_id' => $flightRequest->id,
+                    ]);
 
-            app(\App\Servicios\RedAviation\ProviderFlightNotificationService::class)
+                    return 'availability_review_required';
+                }
+            }
+
+            app(ProviderFlightNotificationService::class)
                 ->updateConfirmedPayment($flightRequest, [
-                'payment_method' => 'stripe_checkout',
-                'payment_status' => 'paid',
-                'stripe_checkout_session_id' => $session->id,
-                'stripe_payment_intent_id' => $session->payment_intent ?? null,
-                'workflow_status' => 'pago confirmado',
-                'status' => 'payment_confirmed',
-            ], $reservation);
+                    'payment_method' => 'stripe_checkout',
+                    'payment_status' => 'paid',
+                    'stripe_checkout_session_id' => $session->id,
+                    'stripe_payment_intent_id' => $session->payment_intent ?? null,
+                    'workflow_status' => 'pago confirmado',
+                    'status' => 'payment_confirmed',
+                ], $reservation);
 
             if ($reservation) {
                 $reservation->update([
@@ -396,10 +447,22 @@ class StripeWebhookControlador extends ControladorBase
             );
 
             if ($reservation) {
-                $this->aircraftAvailabilityService->blockAircraftForPaidReservation($reservation->fresh(['flightRequest.legs', 'legs']));
                 $this->flightMembershipService->consumeBenefitsForReservation($reservation->fresh(['quote.flightRequest', 'quote.aircraft', 'client']));
             }
+
+            return 'confirmed';
         });
+
+        if ($paymentResult === 'availability_review_required') {
+            $this->auditWebhookAction((int) $flightRequest->client_id, 'charter_payment_availability_conflict',
+                'El pago Charter de Checkout se conservó; la aeronave perdió disponibilidad y la excepción queda abierta.',
+                ['flight_request_id' => $flightRequest->id, 'reservation_id' => $reservation->id,
+                    'checkout_session_id' => (string) $session->id, 'payment_intent_id' => (string) ($session->payment_intent ?? ''),
+                    'amount_minor' => (int) ($session->amount_total ?? 0), 'currency' => strtoupper((string) ($session->currency ?? 'USD')),
+                    'result' => 'recorded_review_required']);
+
+            return;
+        }
 
         Log::info('Stripe checkout.session.completed actualizo reserva.', [
             'checkout_session_id' => (string) ($session->id ?? ''),
@@ -510,6 +573,14 @@ class StripeWebhookControlador extends ControladorBase
     private function handlePaymentIntentSucceeded(object $paymentIntent): void
     {
         $metadata = $this->extractMetadata($paymentIntent);
+        if (($metadata['domain'] ?? null) === 'empty_leg') {
+            app(EmptyLegPaymentWebhookService::class)->applyIntent(
+                $paymentIntent, 'payment_intent.succeeded', $this->currentWebhookEventId,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+            );
+
+            return;
+        }
         $context = $metadata['billing_context'] ?? $metadata['context'] ?? null;
 
         if ($context === 'client_access') {
@@ -642,22 +713,61 @@ class StripeWebhookControlador extends ControladorBase
             return;
         }
 
-        DB::transaction(function () use ($flightRequest, $reservation, $paymentIntent) {
+        $paymentResult = DB::transaction(function () use ($flightRequest, $reservation, $paymentIntent) {
+            if ($reservation) {
+                try {
+                    $this->aircraftAvailabilityService->blockAircraftForPaidReservation(
+                        $reservation->fresh(['flightRequest.legs', 'legs']),
+                    );
+                } catch (Throwable $availabilityException) {
+                    // Stripe has already received the money: preserve it and create a durable manual-review obligation.
+                    $amountMinor = max(0, (int) ($paymentIntent->amount_received ?? $paymentIntent->amount ?? 0));
+                    $currency = strtoupper((string) ($paymentIntent->currency ?? $reservation->currency ?? 'USD'));
+                    Pago::updateOrCreate(
+                        ['reservation_id' => $reservation->id, 'flight_request_id' => $flightRequest->id,
+                            'provider' => 'stripe', 'payment_type' => 'reservation'],
+                        ['user_id' => $flightRequest->client_id, 'amount' => $amountMinor / 100, 'currency' => $currency,
+                            'transaction_reference' => $paymentIntent->id, 'stripe_payment_intent_id' => $paymentIntent->id,
+                            'status' => 'paid', 'paid_at' => now(), 'failure_reason' => 'charter_payment_received_availability_conflict',
+                            'gateway_response' => json_decode(json_encode($paymentIntent), true)],
+                    );
+                    $reservation->update(['status' => 'payment_review_required']);
+                    $flightRequest->update(['payment_method' => 'card', 'payment_status' => 'paid',
+                        'stripe_payment_intent_id' => $paymentIntent->id, 'workflow_status' => 'payment_review_required',
+                        'status' => 'payment_review_required']);
+                    DB::table('charter_payment_exceptions')->updateOrInsert(
+                        ['stripe_payment_intent_id' => (string) $paymentIntent->id],
+                        ['reservation_id' => $reservation->id, 'flight_request_id' => $flightRequest->id,
+                            'amount_minor' => $amountMinor, 'currency' => $currency, 'status' => 'open',
+                            'code' => 'aircraft_availability_conflict_after_external_payment',
+                            'details' => json_encode(['exception_class' => get_class($availabilityException),
+                                'message' => mb_substr($availabilityException->getMessage(), 0, 500),
+                                'result' => 'payment_recorded_without_operational_confirmation']),
+                            'updated_at' => now(), 'created_at' => now()],
+                    );
+                    Log::critical('Charter payment received but aircraft availability could not be confirmed.', [
+                        'payment_intent_id' => (string) $paymentIntent->id, 'reservation_id' => $reservation->id,
+                        'flight_request_id' => $flightRequest->id, 'exception' => get_class($availabilityException),
+                    ]);
+
+                    return 'availability_review_required';
+                }
+            }
             $checkoutSessionId = $this->resolveCheckoutSessionIdFromGatewayPayload(
                 $paymentIntent,
                 $flightRequest,
                 $reservation,
             );
 
-            app(\App\Servicios\RedAviation\ProviderFlightNotificationService::class)
+            app(ProviderFlightNotificationService::class)
                 ->updateConfirmedPayment($flightRequest, [
-                'payment_method' => 'card',
-                'payment_status' => 'paid',
-                'stripe_checkout_session_id' => $checkoutSessionId ?: $flightRequest->stripe_checkout_session_id,
-                'stripe_payment_intent_id' => $paymentIntent->id,
-                'workflow_status' => 'pago confirmado',
-                'status' => 'payment_confirmed',
-            ], $reservation);
+                    'payment_method' => 'card',
+                    'payment_status' => 'paid',
+                    'stripe_checkout_session_id' => $checkoutSessionId ?: $flightRequest->stripe_checkout_session_id,
+                    'stripe_payment_intent_id' => $paymentIntent->id,
+                    'workflow_status' => 'pago confirmado',
+                    'status' => 'payment_confirmed',
+                ], $reservation);
 
             if ($reservation) {
                 $reservation->update([
@@ -687,10 +797,21 @@ class StripeWebhookControlador extends ControladorBase
             );
 
             if ($reservation) {
-                $this->aircraftAvailabilityService->blockAircraftForPaidReservation($reservation->fresh(['flightRequest.legs', 'legs']));
                 $this->flightMembershipService->consumeBenefitsForReservation($reservation->fresh(['quote.flightRequest', 'quote.aircraft', 'client']));
             }
+
+            return 'confirmed';
         });
+
+        if ($paymentResult === 'availability_review_required') {
+            $this->auditWebhookAction((int) $flightRequest->client_id, 'charter_payment_availability_conflict',
+                'El pago Charter se conservó, pero la aeronave perdió disponibilidad; requiere conciliación manual sin política de devolución automática.',
+                ['flight_request_id' => $flightRequest->id, 'reservation_id' => $reservation->id,
+                    'payment_intent_id' => (string) $paymentIntent->id, 'amount_minor' => (int) ($paymentIntent->amount_received ?? $paymentIntent->amount ?? 0),
+                    'currency' => strtoupper((string) ($paymentIntent->currency ?? 'USD')), 'result' => 'recorded_review_required']);
+
+            return;
+        }
 
         Log::info('Stripe payment_intent.succeeded actualizo reserva.', [
             'payment_intent_id' => (string) ($paymentIntent->id ?? ''),
@@ -720,6 +841,14 @@ class StripeWebhookControlador extends ControladorBase
     private function handlePaymentFailed(object $paymentIntent): void
     {
         $metadata = $this->extractMetadata($paymentIntent);
+        if (($metadata['domain'] ?? null) === 'empty_leg') {
+            app(EmptyLegPaymentWebhookService::class)->applyIntent(
+                $paymentIntent, 'payment_intent.payment_failed', $this->currentWebhookEventId,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+            );
+
+            return;
+        }
         $context = $metadata['billing_context'] ?? null;
         $message = $paymentIntent->last_payment_error->message ?? 'Pago rechazado por Stripe.';
         Log::warning('Stripe payment_intent.payment_failed recibido.', [
@@ -780,6 +909,14 @@ class StripeWebhookControlador extends ControladorBase
     private function handlePaymentCanceled(object $paymentIntent): void
     {
         $metadata = $this->extractMetadata($paymentIntent);
+        if (($metadata['domain'] ?? null) === 'empty_leg') {
+            app(EmptyLegPaymentWebhookService::class)->applyIntent(
+                $paymentIntent, 'payment_intent.canceled', $this->currentWebhookEventId,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+            );
+
+            return;
+        }
         if (($metadata['billing_context'] ?? null) === 'client_access') {
             $this->markAccessPaymentFailed((int) ($metadata['access_payment_id'] ?? 0), 'PaymentIntent cancelado.');
 
@@ -798,6 +935,12 @@ class StripeWebhookControlador extends ControladorBase
 
     private function handleChargeRefunded(object $charge): void
     {
+        if (app(EmptyLegPaymentWebhookService::class)->applyChargeRefunded(
+            $charge, $this->currentWebhookEventId, $this->currentWebhookEventType ?? 'charge.refunded',
+            $this->currentWebhookPayloadHash,
+        )) {
+            return;
+        }
         $metadata = $this->extractMetadata($charge);
         if (($metadata['billing_context'] ?? null) === 'client_access') {
             return;
@@ -836,6 +979,25 @@ class StripeWebhookControlador extends ControladorBase
             status: 'refunded',
             paymentStatus: 'refunded',
             reason: 'Pago reembolsado en Stripe.',
+        );
+    }
+
+    private function handleEmptyLegPaymentIntentState(object $paymentIntent, string $eventType): void
+    {
+        if (($this->extractMetadata($paymentIntent)['domain'] ?? null) !== 'empty_leg') {
+            return;
+        }
+
+        app(EmptyLegPaymentWebhookService::class)->applyIntent(
+            $paymentIntent, $eventType, $this->currentWebhookEventId,
+            $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+        );
+    }
+
+    private function handleRefundUpdated(object $refund, string $eventType): void
+    {
+        app(EmptyLegPaymentWebhookService::class)->applyRefund(
+            $refund, $this->currentWebhookEventId, $eventType, 'webhook', $this->currentWebhookPayloadHash,
         );
     }
 
@@ -2071,8 +2233,7 @@ class StripeWebhookControlador extends ControladorBase
         string $periodStart = '',
         string $periodEnd = '',
         string $planCode = '',
-    ): ?AccessPayment
-    {
+    ): ?AccessPayment {
         $exactMatch = $this->uniqueAccessPaymentCandidate(
             AccessPayment::query()->where('user_id', $userId)->where('provider_invoice_id', $providerInvoiceId),
             'provider_invoice_id',
