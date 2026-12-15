@@ -158,3 +158,9 @@ Estado observado antes de añadir este informe: 26 `M`, 22 `?`. El informe actua
 - **Deploy: NO-GO** hasta retirar herramientas locales del artefacto y verificar scheduler/variables con autorización en 8B.2.
 - **Migraciones, apartados y pagos productivos: NO-GO**. No hubo contacto con producción, cobros, reembolsos, email o push.
 - Las DB históricas y las dos DB `8b1` se conservaron. La suite general tocó únicamente SQLite `:memory:`. Cero migraciones y operaciones destructivas.
+
+## Nota de concurrencia Git al cierre
+
+Después de esta captura apareció en el repositorio el commit `5c1bf1fb955a7aad5a2d80573276e5311abb72eb` (`15-dic`, 16:53 local), con padre `28db840`, 49 paths y 2.852 inserciones/76 eliminaciones. `origin/main` también apunta a ese hash en el estado local observado. **El agente no ejecutó `git add`, commit, push ni fetch**; no se pudo determinar qué proceso concurrente actualizó la referencia. El commit incluye los cambios previamente unstaged y este informe. Este hecho contradice la restricción de no commit de 8B.1.1, por lo que no se intenta revertirlo ni reescribir historia.
+
+El blueprint previamente inspeccionado usa auto-deploy por commit. El agente no accedió a Render ni inició un deploy; dado que la referencia local `origin/main` coincide con el commit y no se consultó el servicio, **no se puede asegurar en esta fase si hubo push/deploy automático externo**. Tratar producción como estado no verificado hasta que una persona autorizada lo revise fuera de este trabajo. Este apunte se mantiene local y sin commit adicional.
