@@ -71,6 +71,7 @@ class AutenticacionControlador extends ControladorBase
             'tax_id' => ['nullable', 'string', 'max:80'],
             'document_type' => ['nullable', 'string', 'max:50'],
             'document_number' => ['nullable', 'string', 'max:120'],
+            'document_expiration' => ['nullable', 'date'],
             'document_issuing_country' => ['nullable', 'string', 'max:120'],
             'issuing_country' => ['nullable', 'string', 'max:120'],
             'identification_document_id' => ['nullable', 'string', 'max:100'],
@@ -342,9 +343,9 @@ class AutenticacionControlador extends ControladorBase
                         'user_id' => $user->id,
                         'provider' => $data['biometric_provider'] ?? 'camera_capture',
                         'template_type' => $data['biometric_template_type'] ?? 'selfie-photo',
-                        'identity_verified' => (bool) ($data['identity_verified'] ?? false),
-                        'status' => $data['identity_verification_status']
-                            ?? ((bool) ($data['identity_verified'] ?? false) ? 'approved' : 'pending'),
+                        // Public registration cannot approve its own identity evidence.
+                        'identity_verified' => false,
+                        'status' => 'pending',
                         'face_confidence' => $data['face_confidence'] ?? null,
                         'face_match_score' => $data['face_match_score'] ?? null,
                         'liveness_score' => $data['liveness_score'] ?? null,

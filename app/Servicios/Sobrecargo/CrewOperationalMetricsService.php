@@ -15,22 +15,25 @@ class CrewOperationalMetricsService
     {
         [$from, $to] = $this->period($filters);
         $crewId = isset($filters['crew_member_id']) ? (int) $filters['crew_member_id'] : null;
+        $sqlite = DB::connection()->getDriverName() === 'sqlite';
         $assignments = (array) $this->assignmentMetricsQuery($filters, $from, $to, $crewId)
-            ->selectRaw('COUNT(*)::int as created')
+            ->selectRaw($sqlite ? 'COUNT(*) as created' : 'COUNT(*)::int as created')
             ->selectRaw(
-                'COUNT(*) FILTER (WHERE status = ?)::int as pending',
+                $sqlite ? 'COUNT(CASE WHEN status = ? THEN 1 END) as pending' : 'COUNT(*) FILTER (WHERE status = ?)::int as pending',
                 [CrewAssignmentStatus::PENDING_CONFIRMATION]
             )
             ->selectRaw(
-                'COUNT(*) FILTER (WHERE status = ?)::int as accepted',
+                $sqlite ? 'COUNT(CASE WHEN status = ? THEN 1 END) as accepted' : 'COUNT(*) FILTER (WHERE status = ?)::int as accepted',
                 [CrewAssignmentStatus::CONFIRMED]
             )
             ->selectRaw(
-                'COUNT(*) FILTER (WHERE status = ?)::int as rejected',
+                $sqlite ? 'COUNT(CASE WHEN status = ? THEN 1 END) as rejected' : 'COUNT(*) FILTER (WHERE status = ?)::int as rejected',
                 [CrewAssignmentStatus::REJECTED]
             )
             ->selectRaw(
-                'AVG(EXTRACT(EPOCH FROM (COALESCE(accepted_at, rejected_at) - assigned_at)) / 60.0) FILTER (WHERE assigned_at IS NOT NULL AND (accepted_at IS NOT NULL OR rejected_at IS NOT NULL)) as average_response_time_minutes'
+                $sqlite
+                    ? 'AVG((julianday(COALESCE(accepted_at, rejected_at)) - julianday(assigned_at)) * 1440.0) as average_response_time_minutes'
+                    : 'AVG(EXTRACT(EPOCH FROM (COALESCE(accepted_at, rejected_at) - assigned_at)) / 60.0) FILTER (WHERE assigned_at IS NOT NULL AND (accepted_at IS NOT NULL OR rejected_at IS NOT NULL)) as average_response_time_minutes'
             )
             ->first();
         $created = (int) ($assignments['created'] ?? 0);
@@ -43,13 +46,15 @@ class CrewOperationalMetricsService
             : null;
 
         $operations = (array) $this->operationsMetricsQuery($filters, $from, $to, $crewId)
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_checkin_status = 'on_time')::int as on_time")
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_checkin_status IN ('late', 'very_late'))::int as late")
-            ->selectRaw('COUNT(*) FILTER (WHERE crew_status = ?)::int as no_shows', [CrewAssignmentStatus::NO_SHOW])
-            ->selectRaw('COUNT(*) FILTER (WHERE crew_status = ?)::int as pending_reports', [CrewAssignmentStatus::REPORT_PENDING])
-            ->selectRaw('COUNT(*) FILTER (WHERE crew_administratively_closed_at IS NOT NULL)::int as completed')
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_checkin_status = 'on_time' THEN 1 END) as on_time" : "COUNT(*) FILTER (WHERE crew_checkin_status = 'on_time')::int as on_time")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_checkin_status IN ('late', 'very_late') THEN 1 END) as late" : "COUNT(*) FILTER (WHERE crew_checkin_status IN ('late', 'very_late'))::int as late")
+            ->selectRaw($sqlite ? 'COUNT(CASE WHEN crew_status = ? THEN 1 END) as no_shows' : 'COUNT(*) FILTER (WHERE crew_status = ?)::int as no_shows', [CrewAssignmentStatus::NO_SHOW])
+            ->selectRaw($sqlite ? 'COUNT(CASE WHEN crew_status = ? THEN 1 END) as pending_reports' : 'COUNT(*) FILTER (WHERE crew_status = ?)::int as pending_reports', [CrewAssignmentStatus::REPORT_PENDING])
+            ->selectRaw($sqlite ? 'COUNT(CASE WHEN crew_administratively_closed_at IS NOT NULL THEN 1 END) as completed' : 'COUNT(*) FILTER (WHERE crew_administratively_closed_at IS NOT NULL)::int as completed')
             ->selectRaw(
-                'AVG(EXTRACT(EPOCH FROM (crew_administratively_closed_at - created_at)) / 60.0) as average_closure_time_minutes'
+                $sqlite
+                    ? 'AVG((julianday(crew_administratively_closed_at) - julianday(created_at)) * 1440.0) as average_closure_time_minutes'
+                    : 'AVG(EXTRACT(EPOCH FROM (crew_administratively_closed_at - created_at)) / 60.0) as average_closure_time_minutes'
             )
             ->first();
         $onTime = (int) ($operations['on_time'] ?? 0);
@@ -63,11 +68,11 @@ class CrewOperationalMetricsService
             : null;
 
         $incidents = (array) $this->incidentsMetricsQuery($filters, $from, $to, $crewId)
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'baja')::int as low")
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'media')::int as medium")
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'alta')::int as high")
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'critica')::int as critical")
-            ->selectRaw("COUNT(*) FILTER (WHERE crew_operation_incidents.status = 'open')::int as open")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_operation_incidents.priority = 'baja' THEN 1 END) as low" : "COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'baja')::int as low")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_operation_incidents.priority = 'media' THEN 1 END) as medium" : "COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'media')::int as medium")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_operation_incidents.priority = 'alta' THEN 1 END) as high" : "COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'alta')::int as high")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_operation_incidents.priority = 'critica' THEN 1 END) as critical" : "COUNT(*) FILTER (WHERE crew_operation_incidents.priority = 'critica')::int as critical")
+            ->selectRaw($sqlite ? "COUNT(CASE WHEN crew_operation_incidents.status = 'open' THEN 1 END) as open" : "COUNT(*) FILTER (WHERE crew_operation_incidents.status = 'open')::int as open")
             ->first();
 
         return [

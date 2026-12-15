@@ -3,12 +3,17 @@
 use App\Http\Controladores\AutenticacionControlador;
 use App\Http\Controladores\DispositivoUsuarioControlador;
 use App\Http\Controladores\OcrDocumentoControlador;
+use App\Http\Intermediarios\EmptyLegLocalTraceIntermediario;
 use Illuminate\Support\Facades\Route;
 
-Route::prefix('auth')->group(function () {
+$emptyLegTrace = app()->environment('testing') && filter_var(env('EMPTY_LEG_8A3_TRACE', false), FILTER_VALIDATE_BOOL)
+    ? [EmptyLegLocalTraceIntermediario::class]
+    : [];
+
+Route::prefix('auth')->group(function () use ($emptyLegTrace) {
     Route::post('/register', [AutenticacionControlador::class, 'register']);
     Route::post('/registration/identification', [AutenticacionControlador::class, 'storeRegistrationIdentification']);
-    Route::post('/login', [AutenticacionControlador::class, 'login'])->middleware('throttle:auth.login');
+    Route::post('/login', [AutenticacionControlador::class, 'login'])->middleware(array_merge(['throttle:auth.login'], $emptyLegTrace));
     Route::post('/ocr/scan-document', [OcrDocumentoControlador::class, 'scanDocument']);
     Route::post('/forgot-password', [AutenticacionControlador::class, 'forgotPassword'])->middleware('throttle:auth.password-reset');
     Route::post('/reset-password', [AutenticacionControlador::class, 'resetPassword'])->middleware('throttle:auth.password-reset-confirm');
@@ -18,7 +23,7 @@ Route::prefix('auth')->group(function () {
         ->middleware(['signed', 'throttle:auth.email-verification'])
         ->name('verification.verify');
 
-    Route::middleware('auth.token')->group(function () {
+    Route::middleware(array_merge(['auth.token'], $emptyLegTrace))->group(function () {
         Route::post('/devices', [DispositivoUsuarioControlador::class, 'store']);
         Route::put('/devices/{deviceUuid}', [DispositivoUsuarioControlador::class, 'update']);
         Route::delete('/devices/{deviceUuid}', [DispositivoUsuarioControlador::class, 'destroy']);

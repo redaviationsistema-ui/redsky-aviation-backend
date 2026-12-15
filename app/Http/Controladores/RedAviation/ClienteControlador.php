@@ -1779,6 +1779,8 @@ class ClienteControlador extends ControladorBase
     {
         abort_if($flightRequest->client_id !== $request->user()->id, 403);
 
+        // FlightBriefService owns this graph and its selected columns. Do not pass a
+        // partially eager-loaded latestOperation from a broader flight endpoint.
         return $this->ok([
             'flight_brief' => $this->flightBriefService->buildForFlightRequest($flightRequest),
         ]);

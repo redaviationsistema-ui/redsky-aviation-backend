@@ -16,6 +16,10 @@ class ProviderCompanyDocumentMetadataTest extends TestCase
     public function test_company_document_metadata_is_persisted_and_visible_for_admin_review(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-docs.s3.us-east-1.amazonaws.com');
 
         $this->seed();

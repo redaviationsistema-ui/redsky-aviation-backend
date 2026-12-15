@@ -32,7 +32,7 @@ class ModeloRelacionesYNormalizacionTest extends TestCase
     {
         $this->seed();
 
-        $response = $this->postJson('/api/v1/auth/register', [
+        $response = $this->postJson('/api/v1/provider/register', [
             'name' => 'Proveedor Normalizado',
             'email' => 'proveedor.normalizado@test.dev',
             'password' => 'password123',

@@ -18,6 +18,10 @@ class AeronaveDocumentoS3Test extends TestCase
     public function test_provider_can_upload_aircraft_document_to_s3_and_persist_public_url(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-docs.s3.us-east-1.amazonaws.com');
 
         $this->seed();
@@ -72,6 +76,10 @@ class AeronaveDocumentoS3Test extends TestCase
     public function test_pending_provider_can_upload_aircraft_document_while_aircraft_remains_blocked(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-docs.s3.us-east-1.amazonaws.com');
 
         $this->seed();
@@ -124,6 +132,10 @@ class AeronaveDocumentoS3Test extends TestCase
     public function test_provider_can_delete_aircraft_document_and_remove_file_from_s3(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-docs.s3.us-east-1.amazonaws.com');
 
         $this->seed();
@@ -171,6 +183,10 @@ class AeronaveDocumentoS3Test extends TestCase
     public function test_replacing_an_approved_aircraft_document_resets_it_to_pending_on_the_same_record(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-docs.s3.us-east-1.amazonaws.com');
 
         $this->seed();

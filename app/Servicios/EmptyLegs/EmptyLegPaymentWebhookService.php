@@ -411,11 +411,21 @@ class EmptyLegPaymentWebhookService
         }
 
         $block = $leg->protection()->lockForUpdate()->first();
-        if (! $block || $block->status !== 'held' || ! $block->hold_expires_at) {
+        if (! $block) {
             return false;
         }
-        $blockExpiry = CarbonImmutable::parse($block->hold_expires_at, config('app.timezone'))->utc();
-        if (! $blockExpiry->isAfter($now)) {
+        // The aircraft block is shared per Empty Leg. Once one booking is confirmed it
+        // stays booked while other still-valid seat holds on the same publication settle.
+        if ($block->status === 'held') {
+            if (! $block->hold_expires_at) {
+                return false;
+            }
+            $blockExpiry = CarbonImmutable::parse($block->hold_expires_at, config('app.timezone'))->utc();
+            if (! $blockExpiry->isAfter($now)) {
+                return false;
+            }
+        } elseif ($block->status !== 'booked'
+            || ! $booking->publication->bookings()->where('status', BookingStatus::Confirmed->value)->exists()) {
             return false;
         }
 

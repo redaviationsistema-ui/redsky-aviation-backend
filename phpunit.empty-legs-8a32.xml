@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="Empty Legs PostgreSQL safe subset">
+            <file>tests/Feature/EmptyLegBookingTest.php</file>
+            <file>tests/Feature/EmptyLegPaymentTest.php</file>
+            <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>
+            <file>tests/Feature/EmptyLegOutboxNotificationsTest.php</file>
+            <file>tests/Feature/EmptyLegOperationalE2ETest.php</file>
+            <file>tests/Unit/EmptyLegPaymentGatewayBindingTest.php</file>
+        </testsuite>
+    </testsuites>
+    <source>
+        <include><directory>app</directory></include>
+    </source>
+    <php>
+        <env name="APP_ENV" value="testing" force="true"/>
+        <env name="BCRYPT_ROUNDS" value="4" force="true"/>
+        <env name="CACHE_STORE" value="array" force="true"/>
+        <env name="DB_CONNECTION" value="pgsql" force="true"/>
+        <env name="DB_HOST" value="127.0.0.1" force="true"/>
+        <env name="DB_PORT" value="5432" force="true"/>
+        <env name="DB_DATABASE" value="empty_legs_8a32_phpunit" force="true"/>
+        <env name="DB_USERNAME" value="sky_legs_7a_local" force="true"/>
+        <env name="DB_URL" value="" force="true"/>
+        <env name="DATABASE_URL" value="" force="true"/>
+        <env name="QUEUE_CONNECTION" value="sync" force="true"/>
+        <env name="MAIL_MAILER" value="array" force="true"/>
+        <env name="FILESYSTEM_DISK" value="local" force="true"/>
+    </php>
+</phpunit>

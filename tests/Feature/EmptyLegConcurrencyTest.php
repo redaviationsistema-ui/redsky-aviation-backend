@@ -37,7 +37,8 @@ class EmptyLegConcurrencyTest extends TestCase
         config(['empty_legs.bookings_enabled' => true]);
 
         $target = DB::selectOne('select current_database() as name, inet_server_addr() is null as socket');
-        $this->assertSame('empty_legs_5a_concurrency', $target->name);
+        $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
+        $this->assertSame($expectedDatabase, $target->name);
         $this->assertTrue($target->socket);
         $this->assertTrue(app()->environment('testing'));
     }
@@ -360,6 +361,15 @@ class EmptyLegConcurrencyTest extends TestCase
                 $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_concurrency_worker.php')], base_path());
                 $workerEnv = [
                     'APP_ENV' => 'testing',
+                    'DB_CONNECTION' => 'pgsql',
+                    'DB_HOST' => explode(';', (string) config('database.connections.pgsql.host'))[0],
+                    'DB_PORT' => (string) config('database.connections.pgsql.port'),
+                    'DB_DATABASE' => getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency',
+                    'DB_USERNAME' => (string) config('database.connections.pgsql.username'),
+                    'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
+                    'DB_URL' => '',
+                    'DATABASE_URL' => '',
+                    'EMPTY_LEG_CONCURRENCY_DATABASE' => getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency',
                     'EMPTY_LEG_BOOKINGS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENTS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENT_RACE_FAKE' => 'true',

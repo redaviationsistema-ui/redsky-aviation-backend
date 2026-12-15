@@ -23,7 +23,8 @@ $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
 
 $target = DB::selectOne('select current_database() as name, inet_server_addr() is null as socket');
-if (! $app->environment('testing') || $target->name !== 'empty_legs_5a_concurrency' || ! $target->socket) {
+$expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
+if (! $app->environment('testing') || $target->name !== $expectedDatabase || ! $target->socket) {
     exit(2);
 }
 

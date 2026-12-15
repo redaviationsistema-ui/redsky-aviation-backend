@@ -44,11 +44,10 @@ class PlataformaVuelosApiTest extends TestCase
             ->assertJsonPath('success', true);
 
         $this->withToken($sessionToken)
-            ->postJson('/api/v1/cliente/solicitudes', [
+            ->postJson('/api/v1/client/flight-requests', [
                 'origin' => 'MMMX',
                 'destination' => 'MMUN',
-                'departure_date' => now()->addDays(2)->format('Y-m-d'),
-                'departure_time' => '10:30',
+                'departure_datetime' => now()->addDays(2)->setTime(10, 30)->toIso8601String(),
                 'passengers' => 4,
                 'trip_type' => 'one_way',
             ])
@@ -726,8 +725,8 @@ class PlataformaVuelosApiTest extends TestCase
             $record = collect($response->json($collectionPath))->firstWhere('id', $clientId);
 
             $this->assertNotNull($record, "El usuario biometrico no fue devuelto por {$endpoint}.");
-            $this->assertSame('approved', $record['identity_verification_status']);
-            $this->assertTrue($record['identity_verified']);
+            $this->assertSame('pending', $record['identity_verification_status']);
+            $this->assertFalse($record['identity_verified']);
             $this->assertTrue($record['biometric_image_saved']);
             $this->assertTrue($record['has_biometric_selfie']);
             $this->assertNotEmpty($record['biometric_selfie_path']);
@@ -2005,6 +2004,14 @@ class PlataformaVuelosApiTest extends TestCase
             'sobrecargo_user_id' => $crew->id,
             'status' => 'confirmada',
             'crew_status' => 'crew_confirmed',
+        ]);
+
+        \App\Modelos\AsignacionSobrecargo::create([
+            'operation_id' => $operation->id,
+            'sobrecargo_user_id' => $crew->id,
+            'status' => \App\Dominio\Sobrecargo\CrewAssignmentStatus::CONFIRMED,
+            'assigned_at' => now()->subHour(),
+            'accepted_at' => now()->subMinutes(30),
         ]);
 
         $crewToken = $this->postJson('/api/v1/auth/login', [

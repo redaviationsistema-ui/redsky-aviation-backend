@@ -19,11 +19,18 @@ final class ClientPublicRepresentation
         if (! array_is_list($value)) {
             if (in_array($key, ['provider', 'proveedor', 'operator', 'operador', 'assigned_provider'], true)
                 || (isset($value['commercial_name'], $value['user_id'], $value['approval_status']))) {
-                $value = array_intersect_key($value, array_flip(self::PROVIDER_FIELDS));
+                $allowedFields = in_array($key, ['provider', 'assigned_provider'], true)
+                    && array_key_exists('assigned', $value)
+                    ? [...self::PROVIDER_FIELDS, 'assigned', 'visible_name', 'status']
+                    : self::PROVIDER_FIELDS;
+                $value = array_intersect_key($value, array_flip($allowedFields));
             } elseif (isset($value['model'], $value['registration']) && (isset($value['capacity']) || isset($value['provider_id']))) {
                 $value = array_intersect_key($value, array_flip(self::AIRCRAFT_FIELDS));
             } elseif (in_array($key, ['sobrecargo', 'crew', 'captain', 'provider_user', 'operator_user', 'internal_user'], true)) {
-                $value = array_intersect_key($value, array_flip(['id', 'name', 'avatar_url']));
+                $allowedFields = $key === 'crew'
+                    ? ['id', 'name', 'avatar_url', 'required', 'assigned', 'confirmed', 'status', 'visible_name']
+                    : ['id', 'name', 'avatar_url'];
+                $value = array_intersect_key($value, array_flip($allowedFields));
             }
         }
         foreach ($value as $field => $item) {

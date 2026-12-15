@@ -3,10 +3,13 @@
 namespace App\Proveedores;
 
 use App\Modelos\Reserva;
-use JsonException;
+use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
+use App\Servicios\EmptyLegs\LocalFileEmptyLegPaymentGateway;
+use App\Servicios\EmptyLegs\StripeEmptyLegPaymentGateway;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
+use JsonException;
 
 class ProveedorServicioAplicacion extends ServiceProvider
 {
@@ -15,7 +18,13 @@ class ProveedorServicioAplicacion extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(EmptyLegPaymentGateway::class, function ($app): EmptyLegPaymentGateway {
+            if (LocalFileEmptyLegPaymentGateway::enabledForCurrentTarget()) {
+                return new LocalFileEmptyLegPaymentGateway(storage_path('app/private/empty-legs-8a1-payment-gateway.json'));
+            }
+
+            return $app->make(StripeEmptyLegPaymentGateway::class);
+        });
     }
 
     /**
@@ -36,7 +45,7 @@ class ProveedorServicioAplicacion extends ServiceProvider
                 return $reservation;
             }
 
-            throw (new ModelNotFoundException())->setModel(Reserva::class, [$normalizedValue]);
+            throw (new ModelNotFoundException)->setModel(Reserva::class, [$normalizedValue]);
         });
     }
 

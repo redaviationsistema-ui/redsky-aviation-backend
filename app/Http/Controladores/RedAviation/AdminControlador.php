@@ -2169,6 +2169,7 @@ class AdminControlador extends ControladorBase
             'note' => ['nullable', 'string', 'max:1000'],
             'briefing_time' => ['nullable', 'string', 'max:120'],
             'presentation_time' => ['nullable', 'string', 'max:120'],
+            'presentation_place' => ['nullable', 'string', 'max:255'],
             'presentation_address' => ['nullable', 'string', 'max:500'],
             'presentation_instructions' => ['nullable', 'string', 'max:2000'],
             'presentation_maps_url' => ['nullable', 'url', 'max:2048'],
@@ -2326,6 +2327,7 @@ class AdminControlador extends ControladorBase
         $resolvedPresentationTime = $hasAssignedCrew
             ? (trim((string) ($data['presentation_time'] ?? $data['briefing_time'] ?? '')) ?: null)
             : null;
+        $resolvedPresentationPlace = trim((string) ($data['presentation_place'] ?? '')) ?: null;
         $resolvedBriefingDeparture = $flightRequest->departure_datetime;
         $reservation = Reserva::query()
             ->where('flight_request_id', $flightRequest->id)
@@ -2367,6 +2369,8 @@ class AdminControlador extends ControladorBase
                 'operational_status' => $nextWorkflowStatus,
                 'operational_ready' => (bool) ($visibilityPayload['operational_ready'] ?? false),
                 'presentation_time' => $hasAssignedCrew ? $resolvedPresentationTime : ($visibilityPayload['presentation_time'] ?? null),
+                'presentation_place' => $resolvedPresentationPlace ?? ($visibilityPayload['presentation_place'] ?? null),
+                'presentation_location' => $resolvedPresentationPlace ?? ($visibilityPayload['presentation_location'] ?? null),
                 'presentation_address' => trim((string) ($data['presentation_address'] ?? '')) ?: ($visibilityPayload['presentation_address'] ?? null),
                 'presentation_instructions' => trim((string) ($data['presentation_instructions'] ?? '')) ?: ($visibilityPayload['presentation_instructions'] ?? null),
                 'presentation_maps_url' => trim((string) ($data['presentation_maps_url'] ?? '')) ?: ($visibilityPayload['presentation_maps_url'] ?? null),
@@ -2380,6 +2384,7 @@ class AdminControlador extends ControladorBase
                     'salida' => $hasAssignedCrew ? $resolvedBriefingDeparture : $flightRequest->departure_datetime,
                     'pasajeros_autorizados' => $flightRequest->passengers,
                     'hora_presentacion' => $hasAssignedCrew ? $resolvedPresentationTime : ($existingBriefing['hora_presentacion'] ?? null),
+                    'lugar_presentacion' => $resolvedPresentationPlace ?? ($existingBriefing['lugar_presentacion'] ?? null),
                 ],
             ],
         ]);

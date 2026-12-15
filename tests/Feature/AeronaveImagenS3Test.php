@@ -18,6 +18,10 @@ class AeronaveImagenS3Test extends TestCase
     public function test_provider_can_upload_aircraft_image_to_s3_and_persist_public_url(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-images.s3.us-east-1.amazonaws.com');
 
         $this->seed();
@@ -75,6 +79,10 @@ class AeronaveImagenS3Test extends TestCase
     public function test_provider_can_delete_aircraft_image_and_remove_file_from_s3(): void
     {
         Storage::fake('s3');
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
         config()->set('filesystems.disks.s3.url', 'https://red-aviation-images.s3.us-east-1.amazonaws.com');
 
         $this->seed();

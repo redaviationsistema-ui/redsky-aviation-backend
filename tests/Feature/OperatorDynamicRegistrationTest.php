@@ -103,7 +103,7 @@ class OperatorDynamicRegistrationTest extends TestCase
             ->assertJsonPath('company.representative_name', 'JUAN OPERADOR')
             ->assertJsonPath('company.representative_phone', '+525522222222')
             ->assertJsonPath('company.curp', 'OPEJ850721HDFRRR02')
-            ->assertJsonPath('company.document_type', 'Pasaporte')
+            ->assertJsonPath('company.document_type', 'PASSPORT')
             ->assertJsonPath('company.document_number', 'DOC-DOS-002')
             ->assertJsonPath('company.document_expiration', '2032-01-30')
             ->assertJsonPath('company.status', 'pending');

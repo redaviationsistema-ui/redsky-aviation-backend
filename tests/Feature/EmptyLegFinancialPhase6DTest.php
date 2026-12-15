@@ -110,12 +110,15 @@ class EmptyLegFinancialPhase6DTest extends TestCase
 
     public function test_admin_summary_separates_currency_and_reconcile_does_not_create_or_expose_secret(): void
     {
+        $before = DB::table('empty_leg_bookings')->selectRaw('currency, count(*) as booking_count, coalesce(sum(paid_minor), 0) as received_minor')
+            ->groupBy('currency')->get()->keyBy('currency');
         [$booking, $attempt] = $this->paidBooking();
         $admin = Usuario::factory()->create(['role' => 'admin']);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-summary')->assertOk()
-            ->assertJsonPath('currencies.MXN.booking_count', 1)->assertJsonPath('currencies.USD.booking_count', 0)
-            ->assertJsonPath('currencies.MXN.received_minor', 122500);
+            ->assertJsonPath('currencies.MXN.booking_count', (int) ($before->get('MXN')->booking_count ?? 0) + 1)
+            ->assertJsonPath('currencies.USD.booking_count', (int) ($before->get('USD')->booking_count ?? 0))
+            ->assertJsonPath('currencies.MXN.received_minor', (int) ($before->get('MXN')->received_minor ?? 0) + 122500);
         $intentCount = count($this->gateway->intents);
         $this->postJson('/api/v1/admin/empty-leg-payments/'.$attempt->uuid.'/reconcile')->assertOk()
             ->assertJsonMissingPath('payment.client_secret')->assertJsonMissingPath('payment.stripe_payment_intent_id');

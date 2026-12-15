@@ -247,8 +247,9 @@ class AircraftHoldFlowTest extends TestCase
         $session = (object) [
             'id' => 'cs_hold_paid',
             'payment_intent' => 'pi_hold_paid',
-            'amount_total' => 1210000,
+            'amount_total' => (int) round((float) $reservation->total_amount * 100),
             'currency' => 'usd',
+            'payment_status' => 'paid',
             'metadata' => (object) [
                 'flight_request_id' => (string) $flightRequest->id,
             ],

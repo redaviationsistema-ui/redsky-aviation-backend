@@ -69,6 +69,10 @@ class CrewWorkflowHardeningTest extends TestCase
     public function test_incident_does_not_replace_operational_state(): void
     {
         [$operation, $crew, $token] = $this->crewOperation(CrewAssignmentStatus::IN_FLIGHT);
+        AsignacionSobrecargo::create([
+            'operation_id' => $operation->id, 'sobrecargo_user_id' => $crew->id,
+            'status' => CrewAssignmentStatus::CONFIRMED, 'assigned_at' => now()->subHour(), 'accepted_at' => now()->subMinutes(30),
+        ]);
         $this->withToken($token)->postJson('/api/v1/crew-operation-incidents', [
             'crew_operation_id' => $operation->id, 'crew_id' => $crew->id,
             'category' => 'cabina', 'priority' => 'media', 'phase' => 'En vuelo', 'description' => 'Prueba de estado',
@@ -79,7 +83,11 @@ class CrewWorkflowHardeningTest extends TestCase
     public function test_crew_can_upload_checklist_evidence_to_s3_without_creating_incident(): void
     {
         Storage::fake('s3');
-        [$operation, $crew, $token] = $this->crewOperation(CrewAssignmentStatus::PREFLIGHT_IN_PROGRESS);
+        config()->set('filesystems.disks.s3.key', 'test-access-key');
+        config()->set('filesystems.disks.s3.secret', 'test-secret-key');
+        config()->set('filesystems.disks.s3.bucket', 'test-bucket');
+        config()->set('filesystems.disks.s3.region', 'us-east-1');
+        [$operation, $crew, $token] = $this->crewOperation(CrewAssignmentStatus::CONFIRMED);
 
         AsignacionSobrecargo::create([
             'operation_id' => $operation->id,
@@ -89,15 +97,34 @@ class CrewWorkflowHardeningTest extends TestCase
             'accepted_at' => now()->subMinutes(30),
         ]);
 
-        $checklist = ChecklistOperacion::create([
-            'operation_id' => $operation->id,
-            'sobrecargo_user_id' => $crew->id,
-            'type' => 'preflight',
-            'status' => 'pending',
+        $operation->update(['crew_status' => CrewAssignmentStatus::READY_FOR_OPERATION]);
+        $preparation = ChecklistOperacion::create([
+            'operation_id' => $operation->id, 'sobrecargo_user_id' => $crew->id,
+            'type' => 'preparation', 'status' => 'completed',
         ]);
+        ChecklistItem::create([
+            'checklist_id' => $preparation->id, 'code' => 'documents_verified',
+            'label' => 'Documentos verificados', 'status' => 'completed',
+            'is_required' => true, 'is_critical' => false, 'is_completed' => true,
+        ]);
+
+        $this->withToken($token)->postJson("/api/v1/sobrecargo/operations/{$operation->id}/checkin", [
+            'fit_to_operate' => true,
+            'base' => 'FBO de prueba',
+        ])->assertOk();
+        $this->withToken($token)->postJson("/api/v1/sobrecargo/operations/{$operation->id}/transition", [
+            'status' => CrewAssignmentStatus::PREFLIGHT_IN_PROGRESS,
+        ])->assertOk();
+
+        $checklist = ChecklistOperacion::query()
+            ->where('operation_id', $operation->id)
+            ->where('sobrecargo_user_id', $crew->id)
+            ->where('type', 'preflight')
+            ->latest('id')
+            ->firstOrFail();
         $item = ChecklistItem::create([
             'checklist_id' => $checklist->id,
-            'code' => 'catering_received',
+            'code' => 'custom_catering_evidence',
             'category' => 'service',
             'label' => 'Catering recibido',
             'status' => 'pending',

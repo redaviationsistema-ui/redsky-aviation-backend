@@ -17,6 +17,8 @@ use App\Consola\Comandos\LiberarPagosProveedorComando;
 use App\Consola\Comandos\MigrarAlmacenamientoIdentidadComando;
 use App\Consola\Comandos\NormalizarDatosLegacySobrecargoComando;
 use App\Consola\Comandos\PerfilarFlotaAeronavesAdminComando;
+use App\Consola\Comandos\PrepararEmptyLegs8a1FixturesComando;
+use App\Consola\Comandos\PrepararIntegracionEmptyLegsComando;
 use App\Consola\Comandos\ProcesarEventosEmptyLegComando;
 use App\Consola\Comandos\ReintentarDevolucionesEmptyLegComando;
 use App\Http\Intermediarios\ApiResponsePrivacy;
@@ -40,7 +42,6 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Middleware\HandleCors;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
@@ -118,6 +119,8 @@ return Application::configure(basePath: dirname(__DIR__))
         ExpirarDemosComando::class,
         ExpirarAircraftHoldsComando::class,
         ExpirarEmptyLegBookingsComando::class,
+        PrepararIntegracionEmptyLegsComando::class,
+        PrepararEmptyLegs8a1FixturesComando::class,
         ReintentarDevolucionesEmptyLegComando::class,
         ProcesarEventosEmptyLegComando::class,
         DetectarRecordatoriosEmptyLegComando::class,
@@ -137,7 +140,9 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->append(ApiResponsePrivacy::class);
         $middleware->append(CorsIntermediario::class);
-        $middleware->append(HandleCors::class);
+        // CorsIntermediario is the single CORS policy for API responses. Laravel's
+        // default HandleCors otherwise short-circuits OPTIONS before our allowlist.
+        $middleware->remove(\Illuminate\Http\Middleware\HandleCors::class);
 
         $middleware->alias([
             'empty-leg.financial-admin' => RequireEmptyLegFinancialPermission::class,

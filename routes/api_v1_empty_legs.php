@@ -7,7 +7,13 @@ use App\Http\Controladores\EmptyLegPaymentControlador;
 use App\Http\Controladores\NotificacionControlador;
 use App\Http\Controladores\EmptyLegCapabilitiesControlador;
 use App\Http\Controladores\EmptyLegOperationalControlador;
+use App\Http\Intermediarios\EmptyLegLocalTraceIntermediario;
 use Illuminate\Support\Facades\Route;
+
+$clientTrace = app()->environment('testing') && filter_var(env('EMPTY_LEG_8A3_TRACE', false), FILTER_VALIDATE_BOOL)
+    ? [EmptyLegLocalTraceIntermediario::class]
+    : [];
+$clientEmptyLegMiddleware = array_merge(['auth.token', 'role:client'], $clientTrace);
 
 Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
     Route::get('/', [EmptyLegControlador::class, 'providerIndex']);
@@ -24,7 +30,7 @@ Route::post('/operator/empty-legs/{leg}/complete', [EmptyLegOperationalControlad
 Route::get('/operator/empty-leg-completions', [EmptyLegOperationalControlador::class, 'providerCompletions'])
     ->middleware(['auth.token', 'role:provider', 'operator.verified']);
 
-Route::prefix('client/empty-legs')->middleware(['auth.token', 'role:client'])->group(function () {
+Route::prefix('client/empty-legs')->middleware($clientEmptyLegMiddleware)->group(function () use ($clientEmptyLegMiddleware) {
     Route::get('/', [EmptyLegControlador::class, 'clientIndex']);
     Route::get('/{leg}', [EmptyLegControlador::class, 'clientShow'])->whereNumber('leg');
     Route::post('/{leg}/bookings', [EmptyLegBookingControlador::class, 'store'])
@@ -56,7 +62,7 @@ Route::prefix('admin/empty-leg-notifications')->middleware(['auth.token', 'role:
     Route::post('/{notification}/read', [NotificacionControlador::class, 'markAsRead']);
 });
 
-Route::prefix('client/empty-leg-bookings')->middleware(['auth.token', 'role:client'])->group(function () {
+Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware)->group(function () use ($clientEmptyLegMiddleware) {
     Route::get('/', [EmptyLegBookingControlador::class, 'clientIndex']);
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'clientShow'])->whereNumber('booking');
     Route::put('/{booking}/passengers', [EmptyLegBookingControlador::class, 'passengers'])->whereNumber('booking');

@@ -129,7 +129,7 @@ class AircraftRepositioningServiceTest extends TestCase
 
         $this->assertTrue((bool) data_get($context, 'requires_repositioning'));
         $this->assertEqualsWithDelta(
-            (float) data_get($context, 'repositioning.flight_hours'),
+            (float) data_get($context, 'repositioning.operational_hours'),
             (float) data_get($context, 'repositioning.billable_hours'),
             0.0001,
         );

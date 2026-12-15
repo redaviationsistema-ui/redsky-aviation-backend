@@ -14,6 +14,10 @@ class CorsIntermediario
         $allowOrigin = $this->resolveAllowedOrigin($origin);
 
         if ($origin && ! $allowOrigin) {
+            if ($request->getMethod() === 'OPTIONS') {
+                return response('', 204, ['Vary' => 'Origin']);
+            }
+
             return response()->json(['success' => false, 'message' => 'Origin not allowed.'], 403);
         }
 

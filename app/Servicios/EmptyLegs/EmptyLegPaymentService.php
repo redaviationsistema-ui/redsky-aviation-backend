@@ -377,11 +377,16 @@ class EmptyLegPaymentService
             || ! Schema::hasColumns('empty_leg_bookings', ['paid_minor', 'refunded_minor', 'financial_status', 'balance_due_at'])) {
             $reasons[] = 'payment_migrations_missing';
         }
-        if (! preg_match('/^(sk|rk)_test_/', (string) config('services.stripe.secret'))) {
-            $reasons[] = 'stripe_test_key_required';
-        }
-        if (! filled(config('services.stripe.webhook_secret'))) {
-            $reasons[] = 'stripe_webhook_secret_required';
+        $localSimulator = app()->environment('testing')
+            && LocalFileEmptyLegPaymentGateway::enabledForCurrentTarget()
+            && $this->gateway instanceof LocalFileEmptyLegPaymentGateway;
+        if (! $localSimulator) {
+            if (! preg_match('/^(sk|rk)_test_/', (string) config('services.stripe.secret'))) {
+                $reasons[] = 'stripe_test_key_required';
+            }
+            if (! filled(config('services.stripe.webhook_secret'))) {
+                $reasons[] = 'stripe_webhook_secret_required';
+            }
         }
 
         $days = config('empty_legs.balance_due_days');
