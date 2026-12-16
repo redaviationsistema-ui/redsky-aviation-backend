@@ -22,10 +22,55 @@ class EmptyLegControlador extends ControladorBase
 
     public function providerIndex(Request $request): JsonResponse
     {
-        $legs = $this->emptyLegs->query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403))
+        $filters = $request->validate(['status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived']]);
+        $status = $filters['status'] ?? 'all';
+        $query = $this->emptyLegs->query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403));
+        if ($status === 'archived') {
+            $query->whereHas('publication', fn ($publication) => $publication->whereNotNull('archived_at'));
+        } else {
+            $query->whereHas('publication', fn ($publication) => $publication->whereNull('archived_at'));
+            if (in_array($status, ['draft', 'cancelled'], true)) {
+                $query->whereHas('publication', fn ($publication) => $publication->where('status', $status));
+            } elseif (in_array($status, ['published', 'paused'], true)) {
+                $now = now('UTC')->format('Y-m-d H:i:sP');
+                $query->whereHas('publication', fn ($publication) => $publication->where('status', $status)->where('booking_deadline_at', '>', $now))
+                    ->where('departure_at', '>', $now)
+                    ->whereNotExists(fn ($completion) => $completion->selectRaw('1')->from('empty_leg_operational_completions')
+                        ->whereColumn('empty_leg_operational_completions.empty_leg_id', 'empty_legs.id'));
+            } elseif ($status === 'expired') {
+                $now = now('UTC')->format('Y-m-d H:i:sP');
+                $query->whereHas('publication', fn ($publication) => $publication->whereIn('status', ['published', 'paused'])
+                    ->where(fn ($dates) => $dates->where('booking_deadline_at', '<=', $now)->orWhereHas('emptyLeg', fn ($leg) => $leg->where('departure_at', '<=', $now))));
+            } elseif ($status === 'completed') {
+                $query->whereExists(fn ($completion) => $completion->selectRaw('1')->from('empty_leg_operational_completions')
+                    ->whereColumn('empty_leg_operational_completions.empty_leg_id', 'empty_legs.id'));
+            }
+        }
+        $legs = $query
             ->latest('id')->paginate(20)->through(fn (EmptyLeg $leg) => $this->represent($leg));
 
         return $this->ok(['empty_legs' => $legs]);
+    }
+
+    public function archive(Request $request, int $leg): JsonResponse
+    {
+        $result = $this->emptyLegs->archive($this->resolvedProviderIdOrAbort($request, 403), $leg);
+
+        return $this->ok(['empty_leg' => $this->represent($result)]);
+    }
+
+    public function restore(Request $request, int $leg): JsonResponse
+    {
+        $result = $this->emptyLegs->restore($this->resolvedProviderIdOrAbort($request, 403), $leg);
+
+        return $this->ok(['empty_leg' => $this->represent($result)]);
+    }
+
+    public function destroyDraft(Request $request, int $leg): JsonResponse
+    {
+        $this->emptyLegs->deleteDraft($this->resolvedProviderIdOrAbort($request, 403), $leg);
+
+        return $this->ok(['deleted' => true]);
     }
 
     public function providerShow(Request $request, int $leg): JsonResponse
@@ -101,7 +146,7 @@ class EmptyLegControlador extends ControladorBase
 
     public function adminIndex(): JsonResponse
     {
-        $legs = $this->emptyLegs->query()->latest('id')->paginate(20)
+        $legs = $this->emptyLegs->query()->withTrashed()->latest('id')->paginate(20)
             ->through(fn (EmptyLeg $leg) => $this->represent($leg));
 
         return $this->ok(['empty_legs' => $legs]);
@@ -109,7 +154,7 @@ class EmptyLegControlador extends ControladorBase
 
     public function adminShow(int $leg): JsonResponse
     {
-        return $this->ok(['empty_leg' => $this->represent($this->emptyLegs->query()->findOrFail($leg))]);
+        return $this->ok(['empty_leg' => $this->represent($this->emptyLegs->query()->withTrashed()->findOrFail($leg))]);
     }
 
     private function represent(EmptyLeg $leg, bool $client = false, bool $canBook = false): array
@@ -122,8 +167,11 @@ class EmptyLegControlador extends ControladorBase
             'destination_airport' => $this->airport($leg->destinationAirport),
             'departure_at' => $leg->departure_at->toISOString(),
             'arrival_at' => $leg->arrival_at->toISOString(),
+            'deleted_at' => $leg->deleted_at?->toISOString(),
             'publication' => [
                 'status' => $publication->status->value,
+                'display_status' => $this->displayStatus($leg),
+                'archived_at' => $publication->archived_at?->toISOString(),
                 'offered_seats' => $publication->offered_seats,
                 'price_per_seat_minor' => $publication->price_per_seat_minor,
                 'currency' => $publication->currency,
@@ -133,20 +181,31 @@ class EmptyLegControlador extends ControladorBase
             ],
         ];
 
+        $stock = $this->inventory->fromCounts($publication);
+        $data['publication'] += $stock;
+
         if ($client) {
-            $stock = $this->inventory->fromCounts($publication);
-            $data['publication'] += $stock + [
-                'can_book' => $canBook
-                    && $stock['available_seats'] > 0
-                    && in_array($publication->currency, config('empty_legs.currencies'), true),
-            ];
+            $data['publication']['can_book'] = $canBook
+                && $stock['available_seats'] > 0
+                && in_array($publication->currency, config('empty_legs.currencies'), true);
         } else {
             $data['provider_id'] = $leg->provider_id;
+            $data['publication']['allowed_actions'] = $this->emptyLegs->allowedActions($leg);
             $data['publication']['cancelled_at'] = $publication->cancelled_at?->toISOString();
             $data['publication']['cancellation_reason'] = $publication->cancellation_reason;
         }
 
         return $data;
+    }
+
+    private function displayStatus(EmptyLeg $leg): string
+    {
+        if ($leg->publication->archived_at) return 'archived';
+        if ($leg->publication->status === Status::Cancelled) return 'cancelled';
+        if (\App\Modelos\EmptyLegOperationalCompletion::query()->where('empty_leg_id', $leg->id)->exists()) return 'completed';
+        if ($leg->publication->status !== Status::Draft && ($leg->publication->booking_deadline_at->isPast() || $leg->departure_at->isPast())) return 'expired';
+
+        return $leg->publication->status->value;
     }
 
     private function airport(Aeropuerto $airport): array

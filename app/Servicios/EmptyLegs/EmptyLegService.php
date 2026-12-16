@@ -7,6 +7,10 @@ use App\Enumeraciones\EmptyLegPublicationStatus as Status;
 use App\Modelos\Aeronave;
 use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegPublication;
+use App\Modelos\EmptyLegOperationalCompletion;
+use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\EmptyLegRefund;
+use App\Modelos\EmptyLegFinancialException;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use App\Servicios\Vuelos\FlightRouteService;
@@ -31,16 +35,27 @@ class EmptyLegService
 
     public function query(): Builder
     {
-        return EmptyLeg::query()->with(['aircraft.provider', 'aircraft.documents', 'aircraft.baseAirport', 'originAirport', 'destinationAirport', 'publication', 'protection']);
+        $now = now('UTC')->toImmutable();
+
+        return EmptyLeg::query()->with([
+            'aircraft.provider',
+            'aircraft.documents',
+            'aircraft.baseAirport',
+            'originAirport',
+            'destinationAirport',
+            'publication' => fn ($query) => $this->inventory->withCounts($query->getQuery(), $now),
+            'protection',
+        ]);
     }
 
     public function catalog(): Builder
     {
         $now = now('UTC')->toImmutable();
 
-        return $this->query()->with(['publication' => fn ($query) => $this->inventory->withCounts($query->getQuery(), $now)])
+        return $this->query()
             ->whereHas('publication', fn (Builder $query) => $query
                 ->where('status', Status::Published->value)
+                ->whereNull('archived_at')
                 ->where('booking_deadline_at', '>', now('UTC')->format('Y-m-d H:i:sP')));
     }
 
@@ -74,6 +89,9 @@ class EmptyLegService
                 : EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
             $publication = $leg->exists ? $leg->publication : new EmptyLegPublication;
 
+            abort_if($publication->archived_at, 409, 'Una publicación archivada no se puede editar.');
+            abort_if($leg->exists && $this->isTerminal($leg, $publication) && $publication->status !== Status::Cancelled,
+                409, 'Una publicación vencida o completada no se puede editar.');
             abort_unless($publication->status->isEditable(), 409, 'Solo se pueden editar borradores o publicaciones pausadas.');
 
             foreach (['departure_at', 'arrival_at', 'booking_deadline_at'] as $field) {
@@ -111,10 +129,13 @@ class EmptyLegService
             $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
             $publication = $leg->publication;
 
+            abort_if($publication->archived_at, 409, 'Restaura la publicación antes de cambiar su estado.');
+
             if ($publication->status === $target) {
                 return $this->query()->findOrFail($id);
             }
 
+            abort_if($this->isTerminal($leg, $publication), 409, 'Una publicación cancelada, vencida o completada solo puede archivarse.');
             abort_unless($publication->status->canTransitionTo($target), 409, 'Transición de publicación no permitida.');
 
             if ($target === Status::Published) {
@@ -166,6 +187,105 @@ class EmptyLegService
 
             return $this->query()->findOrFail($id);
         }, 3);
+    }
+
+    public function archive(int $providerId, int $id): EmptyLeg
+    {
+        return DB::transaction(function () use ($providerId, $id) {
+            $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $publication = $leg->publication()->lockForUpdate()->firstOrFail();
+            $bookingIds = $publication->bookings()->orderBy('id')->lockForUpdate()->pluck('id');
+            if ($bookingIds->isNotEmpty()) {
+                EmptyLegPaymentAttempt::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+                EmptyLegRefund::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+                EmptyLegFinancialException::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+            }
+            abort_if($publication->archived_at, 409, 'La publicación ya está archivada.');
+            abort_unless($this->isTerminal($leg, $publication), 409, 'Solo se pueden archivar publicaciones canceladas, vencidas o completadas.');
+            abort_if($this->hasPendingObligations($publication), 409, 'La publicación tiene reservaciones u obligaciones financieras pendientes.');
+
+            $publication->archived_at = now('UTC');
+            $publication->save();
+
+            return $this->query()->findOrFail($id);
+        }, 3);
+    }
+
+    public function restore(int $providerId, int $id): EmptyLeg
+    {
+        return DB::transaction(function () use ($providerId, $id) {
+            $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $publication = $leg->publication()->lockForUpdate()->firstOrFail();
+            abort_unless($publication->archived_at, 409, 'La publicación no está archivada.');
+            $publication->archived_at = null;
+            $publication->save();
+
+            return $this->query()->findOrFail($id);
+        }, 3);
+    }
+
+    public function deleteDraft(int $providerId, int $id): void
+    {
+        DB::transaction(function () use ($providerId, $id) {
+            $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $publication = $leg->publication;
+            abort_unless($publication->status === Status::Draft && ! $publication->archived_at, 409, 'Solo se pueden eliminar borradores no archivados.');
+            abort_if($publication->bookings()->exists(), 409, 'El borrador conserva reservaciones históricas y no se puede eliminar.');
+            abort_if($leg->protection()->exists() || EmptyLegOperationalCompletion::query()->where('empty_leg_id', $leg->id)->exists(), 409, 'El borrador tiene compromisos operativos.');
+
+            $leg->delete();
+        }, 3);
+    }
+
+    public function allowedActions(EmptyLeg $leg): array
+    {
+        $publication = $leg->publication;
+        if ($leg->trashed() || ! $publication || $publication->archived_at) {
+            return $publication?->archived_at ? ['restore'] : [];
+        }
+
+        if ($this->isTerminal($leg, $publication)) {
+            return $this->hasPendingObligations($publication) ? [] : ['archive'];
+        }
+
+        $actions = [];
+        if ($publication->status->isEditable()) {
+            $actions[] = 'edit';
+        }
+        if ($publication->status->canTransitionTo(Status::Published)) $actions[] = 'publish';
+        if ($publication->status->canTransitionTo(Status::Paused)) $actions[] = 'pause';
+        if ($publication->status->canTransitionTo(Status::Cancelled)) $actions[] = 'cancel';
+        if ($publication->status === Status::Draft && ! $publication->bookings()->exists()
+            && ! $leg->protection()->exists()
+            && ! EmptyLegOperationalCompletion::query()->where('empty_leg_id', $leg->id)->exists()) {
+            $actions[] = 'delete';
+        }
+        if ($this->isTerminal($leg, $publication) && ! $this->hasPendingObligations($publication)) {
+            $actions[] = 'archive';
+        }
+
+        return $actions;
+    }
+
+    private function isTerminal(EmptyLeg $leg, EmptyLegPublication $publication): bool
+    {
+        return $publication->status === Status::Cancelled
+            || EmptyLegOperationalCompletion::query()->where('empty_leg_id', $leg->id)->exists()
+            || ($publication->status !== Status::Draft && ($publication->booking_deadline_at->isPast() || $leg->departure_at->isPast()));
+    }
+
+    private function hasPendingObligations(EmptyLegPublication $publication): bool
+    {
+        $now = now('UTC')->format('Y-m-d H:i:sP');
+
+        return $publication->bookings()->where(function ($query) use ($now) {
+            $query->where('status', BookingStatus::Confirmed->value)
+                ->orWhere(fn ($held) => $held->where('status', BookingStatus::Held->value)->where('expires_at', '>', $now))
+                ->orWhereIn('financial_status', ['processing', 'refund_pending', 'review_required']);
+        })->exists()
+            || $publication->bookings()->whereHas('paymentAttempts', fn ($attempts) => $attempts->whereIn('status', ['creating', 'pending', 'requires_action', 'processing']))->exists()
+            || $publication->bookings()->whereHas('refunds', fn ($refunds) => $refunds->whereIn('status', ['pending', 'processing']))->exists()
+            || $publication->bookings()->whereHas('financialExceptions', fn ($exceptions) => $exceptions->whereNull('resolved_at'))->exists();
     }
 
     private function cancelHeldBookings(EmptyLeg $leg, EmptyLegPublication $publication, CarbonImmutable $now, ?string $reason): void

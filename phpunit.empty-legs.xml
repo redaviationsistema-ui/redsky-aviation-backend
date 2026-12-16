@@ -6,6 +6,7 @@
     <testsuites>
         <testsuite name="Empty Legs PostgreSQL safe subset">
             <file>tests/Feature/EmptyLegBookingTest.php</file>
+            <file>tests/Feature/EmptyLegArchiveTest.php</file>
             <file>tests/Feature/EmptyLegPaymentTest.php</file>
             <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>
             <file>tests/Feature/EmptyLegOutboxNotificationsTest.php</file>

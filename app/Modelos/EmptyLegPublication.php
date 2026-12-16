@@ -25,6 +25,7 @@ class EmptyLegPublication extends Model
             'booking_deadline_at' => 'immutable_datetime',
             'published_at' => 'immutable_datetime',
             'cancelled_at' => 'immutable_datetime',
+            'archived_at' => 'immutable_datetime',
         ];
     }
 

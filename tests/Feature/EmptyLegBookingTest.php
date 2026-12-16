@@ -72,10 +72,26 @@ class EmptyLegBookingTest extends TestCase
         $this->getJson($providerUrl)->assertNotFound();
         $this->getJson('/api/v1/operator/empty-legs/'.$leg->id.'/bookings')->assertNotFound();
         $this->withToken(TokenApi::issue($leg->provider->user));
+        $this->getJson('/api/v1/operator/empty-legs')->assertOk()
+            ->assertJsonPath('empty_legs.data.0.publication.offered_seats', 3)
+            ->assertJsonPath('empty_legs.data.0.publication.held_seats', 2)
+            ->assertJsonPath('empty_legs.data.0.publication.confirmed_seats', 0)
+            ->assertJsonPath('empty_legs.data.0.publication.available_seats', 1);
+        $this->getJson('/api/v1/operator/empty-legs/'.$leg->id)->assertOk()
+            ->assertJsonPath('empty_leg.publication.held_seats', 2)
+            ->assertJsonPath('empty_leg.publication.available_seats', 1);
         $this->getJson($providerUrl)->assertOk()->assertJsonCount(0, 'booking.passengers');
         $this->getJson('/api/v1/operator/empty-legs/'.$leg->id.'/bookings')->assertOk()->assertJsonCount(1, 'bookings.data');
 
         $this->withToken(TokenApi::issue(Usuario::factory()->create(['role' => 'admin'])));
+        $this->getJson('/api/v1/admin/empty-legs')->assertOk()
+            ->assertJsonPath('empty_legs.data.0.publication.held_seats', 2)
+            ->assertJsonPath('empty_legs.data.0.publication.confirmed_seats', 0)
+            ->assertJsonPath('empty_legs.data.0.publication.available_seats', 1);
+        $this->getJson('/api/v1/admin/empty-legs/'.$leg->id)->assertOk()
+            ->assertJsonPath('empty_leg.publication.offered_seats', 3)
+            ->assertJsonPath('empty_leg.publication.held_seats', 2)
+            ->assertJsonPath('empty_leg.publication.available_seats', 1);
         $date = now('UTC')->toDateString();
         $this->getJson('/api/v1/admin/empty-leg-bookings?'.http_build_query([
             'status' => 'held', 'provider_id' => $leg->provider_id, 'publication_id' => $leg->publication->id,

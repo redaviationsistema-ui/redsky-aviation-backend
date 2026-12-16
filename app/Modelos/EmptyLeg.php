@@ -5,9 +5,12 @@ namespace App\Modelos;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class EmptyLeg extends Model
 {
+    use SoftDeletes;
+
     protected $fillable = ['aircraft_id', 'origin_airport_id', 'destination_airport_id', 'departure_at', 'arrival_at'];
 
     protected $dateFormat = 'Y-m-d H:i:sP';
