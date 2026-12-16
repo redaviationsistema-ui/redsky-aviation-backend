@@ -46,6 +46,27 @@ if (getenv('EMPTY_LEG_PAYMENT_RACE_FAKE') === 'true') {
     }
 }
 
+if (isset($input['permanent_delete_id'])) {
+    $request = Request::create('/api/v1/operator/empty-legs/'.$input['permanent_delete_id'].'/permanent', 'DELETE', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$input['provider_token'],
+    ], content: json_encode(['confirmation' => 'ELIMINAR']));
+    $response = $app->make(HttpKernel::class)->handle($request);
+    echo json_encode(['status' => $response->getStatusCode()]);
+    exit;
+}
+
+if (isset($input['publish_leg_id'])) {
+    $request = Request::create('/api/v1/operator/empty-legs/'.$input['publish_leg_id'].'/publish', 'POST', server: [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$input['provider_token'],
+    ]);
+    $response = $app->make(HttpKernel::class)->handle($request);
+    echo json_encode(['status' => $response->getStatusCode()]);
+    exit;
+}
+
 if (isset($input['refund_payment_uuid'])) {
     $request = Request::create('/api/v1/admin/empty-leg-payments/'.$input['refund_payment_uuid'].'/refunds', 'POST',
         ['amount_minor' => $input['amount_minor'], 'reason' => 'Concurrent finance refund request'], server: [

@@ -11,14 +11,18 @@ use App\Modelos\EmptyLegOperationalCompletion;
 use App\Modelos\EmptyLegPaymentAttempt;
 use App\Modelos\EmptyLegRefund;
 use App\Modelos\EmptyLegFinancialException;
+use App\Modelos\RegistroAuditoria;
+use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use App\Servicios\Vuelos\FlightRouteService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
@@ -237,15 +241,172 @@ class EmptyLegService
         }, 3);
     }
 
+    public function permanentlyDelete(
+        int $providerId,
+        int $id,
+        Usuario $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+        ?string $requestId = null,
+    ): void {
+        DB::transaction(function () use ($providerId, $id, $actor, $ipAddress, $userAgent, $requestId) {
+            // Match booking, payment, transition, and archive lock order: leg, publication,
+            // bookings, then their financial children. This serializes destructive actions.
+            $leg = EmptyLeg::withTrashed()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $publication = $leg->publication()->lockForUpdate()->firstOrFail();
+            $bookingIds = $publication->bookings()->orderBy('id')->lockForUpdate()->pluck('id');
+
+            if ($bookingIds->isNotEmpty()) {
+                EmptyLegPaymentAttempt::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+                EmptyLegRefund::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+                EmptyLegFinancialException::query()->whereIn('booking_id', $bookingIds)->orderBy('id')->lockForUpdate()->get(['id']);
+            }
+
+            DB::table('aircraft_availability_blocks')->where('empty_leg_id', $leg->id)
+                ->orderBy('id')->lockForUpdate()->get(['id']);
+            DB::table('empty_leg_event_outbox')->where(function ($query) use ($leg, $publication) {
+                $query->where(fn ($aggregate) => $aggregate->where('aggregate_type', 'empty_leg')->where('aggregate_id', $leg->id))
+                    ->orWhere(fn ($aggregate) => $aggregate->where('aggregate_type', 'publication')->where('aggregate_id', $publication->id));
+            })->whereNull('processed_at')->orderBy('id')->lockForUpdate()->get(['id']);
+
+            $reason = $this->permanentDeletionBlockReason($leg, $publication);
+            abort_if($reason !== null, 409, $reason);
+            abort_unless(Schema::hasTable('audit_logs'), 503, 'La auditoría no está disponible; no se eliminó el Empty Leg.');
+
+            RegistroAuditoria::query()->create([
+                'user_id' => $actor->id,
+                'action' => 'empty_leg.permanently_deleted',
+                'module' => 'empty_legs',
+                'entity' => 'empty_leg',
+                'entity_id' => (string) $leg->id,
+                'result' => 'success',
+                'description' => 'El proveedor eliminó definitivamente un Empty Leg elegible.',
+                'before' => [
+                    'empty_leg_id' => $leg->id,
+                    'publication_id' => $publication->id,
+                    'provider_id' => $leg->provider_id,
+                    'aircraft_id' => $leg->aircraft_id,
+                    'aircraft_registration' => $leg->aircraft?->registration,
+                    'origin_airport_id' => $leg->origin_airport_id,
+                    'destination_airport_id' => $leg->destination_airport_id,
+                    'departure_at' => $leg->departure_at?->toISOString(),
+                    'publication_status' => $publication->status->value,
+                    'archived_at' => $publication->archived_at?->toISOString(),
+                    'deleted_at' => $leg->deleted_at?->toISOString(),
+                ],
+                'after' => null,
+                'metadata' => ['operation' => 'physical_delete', 'scope' => 'empty_leg_and_dependent_publication'],
+                'ip_address' => $ipAddress,
+                'user_agent' => $userAgent,
+                'request_id' => $requestId,
+            ]);
+
+            try {
+                $leg->forceDelete();
+            } catch (QueryException) {
+                abort(409, 'PostgreSQL encontró un registro relacionado que debe conservarse; no se eliminó el Empty Leg.');
+            }
+        }, 3);
+    }
+
+    public function permanentDeletionBlockReason(EmptyLeg $leg, ?EmptyLegPublication $publication = null): ?string
+    {
+        $publication ??= $leg->publication;
+        if (! $publication) {
+            return 'No se encontró una publicación dependiente que pueda eliminarse de forma segura.';
+        }
+
+        $eligibleState = $publication->status === Status::Draft
+            || $publication->status === Status::Cancelled
+            || ($publication->archived_at && $this->isTerminal($leg, $publication));
+        if (! $eligibleState) {
+            return 'Solo se pueden eliminar definitivamente borradores, publicaciones canceladas o archivadas cuyo estado subyacente sea terminal.';
+        }
+
+        $bookingIds = DB::table('empty_leg_bookings')->where('publication_id', $publication->id)->pluck('id');
+        if ($bookingIds->isNotEmpty()) {
+            if (DB::table('empty_leg_passengers')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva pasajeros asociados; se debe preservar ese historial.';
+            }
+            if (DB::table('empty_leg_payment_attempts')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva intentos o registros de pago; se debe preservar su historial financiero.';
+            }
+            if (DB::table('empty_leg_refunds')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva reembolsos; se debe preservar su historial financiero.';
+            }
+            if (DB::table('empty_leg_financial_exceptions')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva excepciones financieras; se debe preservar su historial.';
+            }
+            if (DB::table('empty_leg_payment_reconciliations')->whereIn('payment_attempt_id', function ($query) use ($bookingIds) {
+                $query->select('id')->from('empty_leg_payment_attempts')->whereIn('booking_id', $bookingIds);
+            })->exists()) {
+                return 'El Empty Leg conserva conciliaciones de pago; se debe preservar su historial financiero.';
+            }
+            if (DB::table('empty_leg_financial_audits')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva auditorías financieras; se debe preservar su historial.';
+            }
+            if (DB::table('empty_leg_reschedule_proposals')->whereIn('booking_id', $bookingIds)->exists()) {
+                return 'El Empty Leg conserva propuestas operativas; se debe preservar su historial.';
+            }
+            return 'El Empty Leg conserva reservaciones históricas; se debe preservar el historial del cliente.';
+        }
+
+        if (DB::table('empty_leg_payment_attempts')->whereIn('booking_id', function ($query) use ($publication) {
+            $query->select('id')->from('empty_leg_bookings')->where('publication_id', $publication->id);
+        })->exists()) {
+            return 'El Empty Leg conserva intentos de pago; se debe preservar su historial financiero.';
+        }
+        if (DB::table('empty_leg_financial_exceptions')->whereIn('payment_attempt_id', function ($query) use ($publication) {
+            $query->select('a.id')->from('empty_leg_payment_attempts as a')
+                ->join('empty_leg_bookings as b', 'b.id', '=', 'a.booking_id')->where('b.publication_id', $publication->id);
+        })->exists()) {
+            return 'El Empty Leg conserva excepciones financieras; se debe preservar su historial.';
+        }
+        if (DB::table('empty_leg_operational_completions')->where('empty_leg_id', $leg->id)->exists()) {
+            return 'El Empty Leg conserva una finalización operativa; se debe preservar su historial.';
+        }
+        if (DB::table('aircraft_availability_blocks')->where('empty_leg_id', $leg->id)->exists()) {
+            return 'El Empty Leg conserva un bloque de disponibilidad activo o histórico; se debe liberar por el flujo operativo.';
+        }
+        if (DB::table('empty_leg_event_outbox')->where(function ($query) use ($leg, $publication) {
+            $query->where(fn ($aggregate) => $aggregate->where('aggregate_type', 'empty_leg')->where('aggregate_id', $leg->id))
+                ->orWhere(fn ($aggregate) => $aggregate->where('aggregate_type', 'publication')->where('aggregate_id', $publication->id));
+        })->whereNull('processed_at')->exists()) {
+            return 'El Empty Leg tiene eventos operativos pendientes; espera a que se procesen antes de eliminarlo.';
+        }
+        if (DB::table('empty_leg_notification_deliveries as deliveries')
+            ->join('empty_leg_event_outbox as events', 'events.event_uuid', '=', 'deliveries.event_uuid')
+            ->whereNull('deliveries.sent_at')
+            ->where(function ($query) use ($leg, $publication) {
+                $query->where(fn ($aggregate) => $aggregate->where('events.aggregate_type', 'empty_leg')->where('events.aggregate_id', $leg->id))
+                    ->orWhere(fn ($aggregate) => $aggregate->where('events.aggregate_type', 'publication')->where('events.aggregate_id', $publication->id));
+            })->exists()) {
+            return 'El Empty Leg tiene notificaciones pendientes; espera a que se resuelvan antes de eliminarlo.';
+        }
+        if (DB::table('empty_leg_financial_audits')->whereIn('resource_type', ['EmptyLeg', 'EmptyLegPublication'])
+            ->whereIn('resource_id', [(string) $leg->id, (string) $publication->id])->exists()) {
+            return 'El Empty Leg conserva auditorías financieras directas; se debe preservar su historial.';
+        }
+        if (! Schema::hasTable('audit_logs')) {
+            return 'La auditoría no está disponible; no se puede autorizar la eliminación definitiva.';
+        }
+
+        return null;
+    }
+
     public function allowedActions(EmptyLeg $leg): array
     {
         $publication = $leg->publication;
         if ($leg->trashed() || ! $publication || $publication->archived_at) {
-            return $publication?->archived_at ? ['restore'] : [];
+            $actions = $publication?->archived_at ? ['restore'] : [];
+
+            return $this->withPermanentDeleteAction($actions, $leg, $publication);
         }
 
         if ($this->isTerminal($leg, $publication)) {
-            return $this->hasPendingObligations($publication) ? [] : ['archive'];
+            $actions = $this->hasPendingObligations($publication) ? [] : ['archive'];
+
+            return $this->withPermanentDeleteAction($actions, $leg, $publication);
         }
 
         $actions = [];
@@ -262,6 +423,15 @@ class EmptyLegService
         }
         if ($this->isTerminal($leg, $publication) && ! $this->hasPendingObligations($publication)) {
             $actions[] = 'archive';
+        }
+
+        return $this->withPermanentDeleteAction($actions, $leg, $publication);
+    }
+
+    private function withPermanentDeleteAction(array $actions, EmptyLeg $leg, ?EmptyLegPublication $publication): array
+    {
+        if ($this->permanentDeletionBlockReason($leg, $publication) === null) {
+            $actions[] = 'force_delete';
         }
 
         return $actions;

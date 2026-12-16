@@ -72,6 +72,36 @@ class EmptyLegConcurrencyTest extends TestCase
         }
     }
 
+    public function test_permanent_delete_racing_with_publish_cannot_delete_an_active_publication(): void
+    {
+        $leg = $this->leg(2);
+        $providerToken = TokenApi::issue($leg->provider->user);
+
+        [$deletion, $publication] = $this->race($leg,
+            ['permanent_delete_id' => $leg->id, 'provider_token' => $providerToken],
+            ['publish_leg_id' => $leg->id, 'provider_token' => $providerToken]);
+
+        if ($deletion['status'] === 200) {
+            $this->assertSame(404, $publication['status']);
+            $this->assertDatabaseMissing('empty_legs', ['id' => $leg->id]);
+            $this->assertDatabaseHas('audit_logs', [
+                'action' => 'empty_leg.permanently_deleted', 'entity_id' => (string) $leg->id,
+            ]);
+
+            return;
+        }
+
+        $this->assertSame(409, $deletion['status']);
+        $this->assertSame(200, $publication['status']);
+        $this->assertDatabaseHas('empty_legs', ['id' => $leg->id]);
+        $this->assertDatabaseHas('empty_leg_publications', [
+            'empty_leg_id' => $leg->id, 'status' => 'published',
+        ]);
+        $this->assertDatabaseMissing('audit_logs', [
+            'action' => 'empty_leg.permanently_deleted', 'entity_id' => (string) $leg->id,
+        ]);
+    }
+
     public function test_parallel_payment_intents_are_idempotent_and_only_one_attempt_is_active(): void
     {
         $leg = $this->published(4);
@@ -349,7 +379,10 @@ class EmptyLegConcurrencyTest extends TestCase
         $workers = [];
         DB::beginTransaction();
         try {
-            if (isset($first['refund_payment_uuid']) || isset($second['refund_payment_uuid'])) {
+            if (isset($first['permanent_delete_id']) || isset($second['permanent_delete_id'])
+                || isset($first['publish_leg_id']) || isset($second['publish_leg_id'])) {
+                EmptyLeg::query()->lockForUpdate()->findOrFail($leg->id);
+            } elseif (isset($first['refund_payment_uuid']) || isset($second['refund_payment_uuid'])) {
                 $bookingId = (int) ($first['booking_id'] ?? $second['booking_id']);
                 EmptyLegBooking::query()->lockForUpdate()->findOrFail($bookingId);
             } else {

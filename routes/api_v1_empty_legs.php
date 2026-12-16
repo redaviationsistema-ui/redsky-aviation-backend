@@ -22,6 +22,7 @@ Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider',
     Route::get('/{leg}/bookings', [EmptyLegBookingControlador::class, 'providerIndex'])->whereNumber('leg');
     Route::patch('/{leg}', [EmptyLegControlador::class, 'update'])->whereNumber('leg');
     Route::delete('/{leg}', [EmptyLegControlador::class, 'destroyDraft'])->whereNumber('leg');
+    Route::delete('/{leg}/permanent', [EmptyLegControlador::class, 'permanentlyDelete'])->whereNumber('leg');
     Route::post('/{leg}/archive', [EmptyLegControlador::class, 'archive'])->whereNumber('leg');
     Route::post('/{leg}/restore', [EmptyLegControlador::class, 'restore'])->whereNumber('leg');
     Route::post('/{leg}/{action}', [EmptyLegControlador::class, 'transition'])

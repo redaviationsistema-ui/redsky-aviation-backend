@@ -6,6 +6,7 @@ use App\Enumeraciones\EmptyLegPublicationStatus as Status;
 use App\Http\Requests\SaveEmptyLegRequest;
 use App\Modelos\Aeropuerto;
 use App\Modelos\EmptyLeg;
+use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
 use App\Servicios\EmptyLegs\EmptyLegInventory;
 use App\Servicios\EmptyLegs\EmptyLegService;
@@ -22,10 +23,13 @@ class EmptyLegControlador extends ControladorBase
 
     public function providerIndex(Request $request): JsonResponse
     {
-        $filters = $request->validate(['status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived']]);
+        $filters = $request->validate(['status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived,deleted']]);
         $status = $filters['status'] ?? 'all';
         $query = $this->emptyLegs->query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403));
-        if ($status === 'archived') {
+        if ($status === 'deleted') {
+            $query->withTrashed()->whereNotNull('deleted_at')
+                ->whereHas('publication', fn ($publication) => $publication->where('status', Status::Draft->value));
+        } elseif ($status === 'archived') {
             $query->whereHas('publication', fn ($publication) => $publication->whereNotNull('archived_at'));
         } else {
             $query->whereHas('publication', fn ($publication) => $publication->whereNull('archived_at'));
@@ -73,9 +77,27 @@ class EmptyLegControlador extends ControladorBase
         return $this->ok(['deleted' => true]);
     }
 
+    public function permanentlyDelete(Request $request, int $leg): JsonResponse
+    {
+        $request->validate(['confirmation' => ['required', 'string', 'in:ELIMINAR']]);
+        $actor = $request->user();
+        abort_unless($actor instanceof Usuario, 401, 'Unauthenticated.');
+
+        $this->emptyLegs->permanentlyDelete(
+            $this->resolvedProviderIdOrAbort($request, 403),
+            $leg,
+            $actor,
+            $request->ip(),
+            $request->userAgent(),
+            $request->header('X-Request-ID'),
+        );
+
+        return $this->ok(['deleted' => true, 'id' => $leg]);
+    }
+
     public function providerShow(Request $request, int $leg): JsonResponse
     {
-        $result = $this->emptyLegs->query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403))->findOrFail($leg);
+        $result = $this->emptyLegs->query()->withTrashed()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403))->findOrFail($leg);
 
         return $this->ok(['empty_leg' => $this->represent($result)]);
     }
@@ -200,6 +222,7 @@ class EmptyLegControlador extends ControladorBase
 
     private function displayStatus(EmptyLeg $leg): string
     {
+        if ($leg->trashed()) return 'deleted';
         if ($leg->publication->archived_at) return 'archived';
         if ($leg->publication->status === Status::Cancelled) return 'cancelled';
         if (\App\Modelos\EmptyLegOperationalCompletion::query()->where('empty_leg_id', $leg->id)->exists()) return 'completed';
