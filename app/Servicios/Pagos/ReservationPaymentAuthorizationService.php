@@ -4,16 +4,19 @@ namespace App\Servicios\Pagos;
 
 use App\Modelos\Reserva;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
+use App\Servicios\Reservas\CommercialSnapshotService;
+use Illuminate\Support\Facades\DB;
 
 class ReservationPaymentAuthorizationService
 {
     public function __construct(
         private readonly AircraftAvailabilityService $availabilityService,
+        private readonly CommercialSnapshotService $commercialSnapshotService,
     ) {}
 
     public function evaluate(Reserva $reservation, bool $recoverHold = false): array
     {
-        $reservation->loadMissing(['flightRequest', 'aircraft', 'contract', 'latestPayment']);
+        $reservation->loadMissing(['flightRequest', 'aircraft', 'contract', 'payments']);
         $blockingReasons = [];
 
         if (! in_array((string) $reservation->status, ['pending_payment', 'paid', 'confirmed'], true)) {
@@ -31,6 +34,18 @@ class ReservationPaymentAuthorizationService
             && $reservation->contract->completed_at !== null;
         if (! $contractCompleted) {
             $blockingReasons[] = 'CONTRACT_NOT_COMPLETED';
+        } else {
+            try {
+                $this->commercialSnapshotService->assertContractMatchesReservation($reservation, $reservation->contract);
+            } catch (\Throwable) {
+                $blockingReasons[] = 'CONTRACT_COMMERCIAL_SNAPSHOT_MISMATCH';
+                $blockingReasons[] = 'FINANCIAL_REVIEW_REQUIRED';
+            }
+        }
+
+        if ($reservation->exists && $reservation->getKey()
+            && DB::table('charter_payment_exceptions')->where('reservation_id', $reservation->id)->where('status', 'open')->exists()) {
+            $blockingReasons[] = 'FINANCIAL_REVIEW_REQUIRED';
         }
 
         if (! $reservation->aircraft || ! in_array(strtolower((string) $reservation->aircraft->status), ['active', 'available', 'approved'], true)) {
@@ -44,10 +59,105 @@ class ReservationPaymentAuthorizationService
                 : 'AIRCRAFT_HOLD_INVALID';
         }
 
-        $paymentStatus = strtolower((string) ($reservation->latestPayment?->status ?? 'pending'));
-        if ($paymentStatus === 'paid') {
+        $payments = $reservation->payments;
+        $currency = strtoupper((string) ($reservation->currency ?: 'USD'));
+        $confirmedPayments = $payments->filter(fn ($payment) => strtolower((string) $payment->status) === 'paid');
+        $uniquePayments = [];
+        $seenIntents = [];
+        $seenCheckouts = [];
+        $financialMismatch = false;
+        $snapshotCurrency = strtoupper((string) data_get($reservation->commercial_snapshot, 'currency', $currency));
+        if ($snapshotCurrency !== $currency) {
+            $financialMismatch = true;
+        }
+
+        foreach ($confirmedPayments as $payment) {
+            $provider = strtolower(trim((string) $payment->provider));
+            $intentId = trim((string) $payment->stripe_payment_intent_id);
+            $checkoutId = trim((string) $payment->stripe_checkout_session_id);
+            $reference = trim((string) $payment->transaction_reference);
+            $intentKey = $intentId !== '' ? ($seenIntents[$intentId] ?? 'stripe-intent:'.$intentId) : '';
+            $checkoutKey = $checkoutId !== '' ? ($seenCheckouts[$checkoutId] ?? 'stripe-checkout:'.$checkoutId) : '';
+            if ($intentKey !== '' && $checkoutKey !== '' && isset($seenIntents[$intentId], $seenCheckouts[$checkoutId])
+                && $intentKey !== $checkoutKey) {
+                $financialMismatch = true;
+                continue;
+            }
+            $transactionKey = $intentKey !== ''
+                ? (isset($seenCheckouts[$checkoutId]) ? $checkoutKey : $intentKey)
+                : ($checkoutKey !== ''
+                    ? $checkoutKey
+                    : ($provider === 'manual' && $reference !== '' ? 'manual:'.$reference : ''));
+
+            if ($transactionKey === '') {
+                $financialMismatch = true;
+                continue;
+            }
+
+            if (isset($uniquePayments[$transactionKey])) {
+                $existing = $uniquePayments[$transactionKey];
+                if ($this->amountToMinorUnits($this->rawAmount($existing)) !== $this->amountToMinorUnits($this->rawAmount($payment))
+                    || strtoupper((string) ($existing->currency ?: 'USD')) !== strtoupper((string) ($payment->currency ?: 'USD'))) {
+                    $financialMismatch = true;
+                }
+                continue;
+            }
+
+            if ($provider !== 'stripe' && $provider !== 'manual') {
+                $financialMismatch = true;
+                continue;
+            }
+            if ($provider === 'stripe' && $intentId === '' && $checkoutId === '') {
+                $financialMismatch = true;
+                continue;
+            }
+            if (strtoupper((string) ($payment->currency ?: 'USD')) !== $currency) {
+                $financialMismatch = true;
+                continue;
+            }
+
+            $uniquePayments[$transactionKey] = $payment;
+            if ($provider === 'stripe' && $intentId !== '') {
+                $seenIntents[$intentId] = $transactionKey;
+            }
+            if ($provider === 'stripe' && $checkoutId !== '') {
+                $seenCheckouts[$checkoutId] = $transactionKey;
+            }
+        }
+
+        foreach ($payments as $payment) {
+            if (in_array(strtolower((string) $payment->status), ['partially_refunded', 'refunded', 'refund_pending', 'refund_failed'], true)) {
+                $financialMismatch = true;
+            }
+        }
+
+        if (count($uniquePayments) > 1) {
+            // Charter currently supports one full payment per reservation.
+            // Multiple distinct paid identities require reconciliation, not summation.
+            $financialMismatch = true;
+        }
+
+        $paidAmountMinor = 0;
+        foreach ($uniquePayments as $payment) {
+            $amountMinor = $this->amountToMinorUnits($this->rawAmount($payment));
+            if ($amountMinor === null || $amountMinor <= 0) {
+                $financialMismatch = true;
+                continue;
+            }
+            $paidAmountMinor += $amountMinor;
+        }
+        $obligationAmountMinor = $this->amountToMinorUnits($reservation->commercial_snapshot['total_amount'] ?? $reservation->total_amount ?? 0);
+        if ($obligationAmountMinor === null || $obligationAmountMinor <= 0) {
+            $financialMismatch = true;
+            $obligationAmountMinor = 0;
+        }
+        if ($financialMismatch || ($paidAmountMinor > 0 && $paidAmountMinor !== $obligationAmountMinor)) {
+            $blockingReasons[] = 'FINANCIAL_REVIEW_REQUIRED';
+        } elseif ($obligationAmountMinor > 0 && $paidAmountMinor === $obligationAmountMinor) {
             $blockingReasons[] = 'PAYMENT_ALREADY_CONFIRMED';
         }
+
+        $paymentStatus = $uniquePayments !== [] ? 'paid' : strtolower((string) ($payments->sortByDesc('id')->first()?->status ?? 'pending'));
 
         $blockingReasons = array_values(array_unique($blockingReasons));
         $authorized = $blockingReasons === [];
@@ -75,5 +185,48 @@ class ReservationPaymentAuthorizationService
             ],
             'payment_availability' => $availability,
         ];
+    }
+
+    /** Authorization for opening a fresh obligation operation; recoveries still use evaluate(). */
+    public function evaluateForNewOperation(Reserva $reservation): array
+    {
+        $result = $this->evaluate($reservation, false);
+        if ($reservation->exists && $reservation->getKey()) {
+            $activeOperation = DB::table('charter_payment_operations')->where('reservation_id', $reservation->id)
+                ->whereIn('state', ['creating', 'uncertain', 'pending'])->exists();
+            $manualReview = DB::table('charter_manual_payment_receipts')->where('reservation_id', $reservation->id)
+                ->where('status', 'review_required')->exists();
+            $unownedStripeAttempt = DB::table('payments as p')->where('p.reservation_id', $reservation->id)
+                ->where('p.provider', 'stripe')->where('p.status', 'pending')
+                ->whereNotExists(function ($query) {
+                    $query->selectRaw('1')->from('charter_payment_operations as op')->whereColumn('op.payment_id', 'p.id');
+                })->exists();
+            if ($activeOperation) $result['blocking_reasons'][] = 'PAYMENT_OPERATION_ACTIVE_OR_UNCERTAIN';
+            if ($manualReview) $result['blocking_reasons'][] = 'MANUAL_PAYMENT_REQUIRES_REVIEW';
+            if ($unownedStripeAttempt) $result['blocking_reasons'][] = 'STRIPE_PAYMENT_REQUIRES_RECONCILIATION';
+            $result['blocking_reasons'] = array_values(array_unique($result['blocking_reasons']));
+            $result['authorized'] = $result['blocking_reasons'] === [];
+            $result['can_pay'] = $result['authorized'];
+        }
+        return $result;
+    }
+
+    private function amountToMinorUnits(mixed $amount): ?int
+    {
+        $value = trim((string) $amount);
+        if (! preg_match('/^(\d+)(?:\.(\d{1,2}))?$/', $value, $matches)) {
+            return null;
+        }
+
+        $whole = ltrim($matches[1], '0');
+        $whole = $whole === '' ? '0' : $whole;
+        if (strlen($whole) > 12) return null;
+        $fraction = str_pad($matches[2] ?? '', 2, '0');
+        return ((int) $whole * 100) + (int) $fraction;
+    }
+
+    private function rawAmount($payment): mixed
+    {
+        return $payment->getRawOriginal('amount') ?? $payment->getAttributes()['amount'] ?? null;
     }
 }

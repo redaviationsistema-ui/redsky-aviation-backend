@@ -6,6 +6,8 @@ use App\Modelos\Reserva;
 use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
 use App\Servicios\EmptyLegs\LocalFileEmptyLegPaymentGateway;
 use App\Servicios\EmptyLegs\StripeEmptyLegPaymentGateway;
+use App\Servicios\Pagos\CharterStripeRefundGateway;
+use App\Servicios\Pagos\StripeCharterRefundGateway;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
@@ -25,6 +27,7 @@ class ProveedorServicioAplicacion extends ServiceProvider
 
             return $app->make(StripeEmptyLegPaymentGateway::class);
         });
+        $this->app->bind(CharterStripeRefundGateway::class, StripeCharterRefundGateway::class);
     }
 
     /**

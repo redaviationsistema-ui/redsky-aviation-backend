@@ -45,6 +45,7 @@ Route::prefix('cliente')->middleware(['auth.token', 'role:client,admin'])->group
     Route::get('/reservas/{reservation}', [ReservaControlador::class, 'show']);
     Route::get('/reservas/{reservation}/payment-availability', [ReservaControlador::class, 'paymentAvailability']);
     Route::get('/reservas/{reservation}/payment-authorization', [ReservaControlador::class, 'paymentAuthorization']);
+    Route::get('/reservas/{reservation}/financial-summary', [\App\Http\Controladores\CharterFinancialSummaryClientControlador::class, 'show']);
     Route::get('/reservas/{reservation}/autorizacion-pago', [ReservaControlador::class, 'paymentAuthorization']);
     Route::get('/reservas/{reservation}/operacion', [ReservaControlador::class, 'operation']);
     Route::post('/reservas', [ReservaControlador::class, 'store'])->middleware('premium');

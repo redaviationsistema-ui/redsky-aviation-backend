@@ -69,7 +69,10 @@ class ContratoPdfServicio
             now()->format('YmdHis')
         );
 
-        Storage::disk('local')->put($relativePath, $pdfContent);
+        $stored = Storage::disk('local')->put($relativePath, $pdfContent);
+        if ($stored !== true) {
+            throw new \RuntimeException('No fue posible persistir el PDF firmado en el almacenamiento local.');
+        }
 
         return $relativePath;
     }

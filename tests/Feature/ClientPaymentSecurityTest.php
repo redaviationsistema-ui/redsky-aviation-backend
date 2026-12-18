@@ -370,6 +370,9 @@ class ClientPaymentSecurityTest extends TestCase
             'total_amount' => 15000,
             'currency' => 'USD',
         ]);
+        $reservation = app(\App\Servicios\Reservas\CommercialSnapshotService::class)->persistIfMissing($reservation);
+        $terms = [...$reservation->commercial_snapshot,
+            'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash];
 
         ContratoReserva::query()->create([
             'reservation_id' => $reservation->id,
@@ -379,6 +382,11 @@ class ClientPaymentSecurityTest extends TestCase
             'signed_pdf_path' => 'contracts/reservations/test.pdf',
             'signed_at' => now(),
             'completed_at' => now(),
+            'docusign_envelope_id' => 'env-client-payment-'.$reservation->id,
+            'signer_name' => $user->name,
+            'signer_email' => $user->email,
+            'client_user_id' => 'client_'.$reservation->id,
+            'terms_snapshot' => $terms,
         ]);
 
         $token = TokenApi::issue($user, 'test-client-payment');

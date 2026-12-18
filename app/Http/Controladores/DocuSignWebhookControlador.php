@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Storage;
 use Throwable;
 
 class DocuSignWebhookControlador extends ControladorBase
@@ -39,96 +40,170 @@ class DocuSignWebhookControlador extends ControladorBase
         }
 
         $payload = $request->all();
+        $envelopeId = $this->extractEnvelopeId($payload);
+        $docusignStatus = $this->extractStatus($payload);
+        if ($envelopeId === '' || $docusignStatus === '') {
+            return response()->json(['success' => false, 'code' => 'INVALID_DOCUSIGN_EVENT'], 422);
+        }
+
         $contract = ContratoReserva::query()
-            ->where('docusign_envelope_id', $this->extractEnvelopeId($payload))
+            ->where('docusign_envelope_id', $envelopeId)
             ->with(['reservation.client', 'reservation.flightRequest', 'reservation.payments'])
             ->first();
 
         if (! $contract) {
+            $historicalContract = ContratoReserva::query()
+                ->whereJsonContains('terms_snapshot->docusign->previous_envelope_ids', $envelopeId)
+                ->first();
+            $this->auditEvent(null, $historicalContract ? 'docusign_stale_envelope_ignored' : 'docusign_unknown_envelope', [
+                'envelope_id' => $envelopeId,
+                'event_status' => $docusignStatus,
+                'contract_id' => $historicalContract?->id,
+                'reservation_id' => $historicalContract?->reservation_id,
+            ]);
+
+            if ($historicalContract) {
+                return response()->json(['success' => true, 'received' => true, 'stale_envelope' => true]);
+            }
+
             return response()->json(['success' => true, 'received' => true]);
         }
 
-        $docusignStatus = $this->extractStatus($payload);
-        $currentStatus = strtolower(trim((string) $contract->docusign_status));
-        if ($this->isStatusRegression($currentStatus, $docusignStatus)) {
-            $contract->update(['last_webhook_payload' => $payload]);
+        $claimedContractId = data_get($payload, 'data.contractId') ?? data_get($payload, 'contractId');
+        $claimedReservationId = data_get($payload, 'data.reservationId') ?? data_get($payload, 'reservationId');
+        if (($claimedContractId !== null && (int) $claimedContractId !== (int) $contract->id)
+            || ($claimedReservationId !== null && (int) $claimedReservationId !== (int) $contract->reservation_id)) {
+            $contratoReservaServicio->registrarInconsistenciaDocuSign($contract,
+                'contract_docusign_payload_identity_mismatch', [
+                    'event_id' => $this->extractEventId($payload),
+                    'claimed_contract_id' => $claimedContractId,
+                    'claimed_reservation_id' => $claimedReservationId,
+                ]);
 
-            return response()->json(['success' => true, 'received' => true]);
+            return response()->json(['success' => false, 'code' => 'DOCUSIGN_CONTRACT_IDENTITY_MISMATCH'], 409);
         }
 
         if ($docusignStatus !== 'completed') {
-            $contract->update([
-                'docusign_status' => $docusignStatus ?: $contract->docusign_status,
-                'last_webhook_payload' => $payload,
-            ]);
+            DB::transaction(function () use ($contract, $payload, $envelopeId, $docusignStatus): void {
+                $reservation = \App\Modelos\Reserva::query()->whereKey($contract->reservation_id)->lockForUpdate()->first();
+                $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->first();
+                if (! $locked || (int) $locked->reservation_id !== (int) $reservation?->id
+                    || ! hash_equals((string) $locked->docusign_envelope_id, $envelopeId)) {
+                    return;
+                }
+
+                $currentStatus = strtolower(trim((string) $locked->docusign_status));
+                $locked->update(['last_webhook_payload' => $this->safeEventEvidence($payload, $envelopeId, $docusignStatus)]);
+                if ($this->isStatusRegression($currentStatus, $docusignStatus)) {
+                    $this->auditEvent($locked, 'docusign_out_of_order_event_ignored', [
+                        'event_status' => $docusignStatus, 'stored_status' => $currentStatus,
+                    ]);
+
+                    return;
+                }
+                if ($currentStatus === 'completed' || $locked->completed_at) {
+                    return;
+                }
+                $locked->update(['docusign_status' => $docusignStatus]);
+                $this->auditEvent($locked, 'docusign_envelope_status_updated', [
+                    'event_status' => $docusignStatus,
+                ]);
+            }, 3);
 
             return response()->json(['success' => true, 'received' => true]);
         }
 
-        if ($contract->completed_at || $currentStatus === 'completed') {
-            $contract->update(['last_webhook_payload' => $payload]);
-
-            return response()->json([
-                'success' => true,
-                'received' => true,
-                'duplicate' => true,
-                'contract_id' => $contract->id,
-            ]);
-        }
-
         try {
-            $signedPdf = $docuSignServicio->descargarPdfCombinado((string) $contract->docusign_envelope_id);
-            $signedPdfPath = $contratoPdfServicio->guardarPdfFirmado(
-                (int) $contract->reservation_id,
-                (string) $contract->docusign_envelope_id,
-                $signedPdf
-            );
+            $contract = $contract->fresh(['reservation.client']);
+            $alreadyCompleted = $contract->completed_at !== null
+                || strtolower((string) $contract->docusign_status) === 'completed';
+            $signedPdfPath = $contract->signed_pdf_path;
 
-            $paymentOrder = DB::transaction(function () use ($contract, $payload, $docusignStatus, $signedPdfPath, $contratoReservaServicio) {
-                $lockedContract = ContratoReserva::query()
-                    ->with(['reservation.client', 'reservation.flightRequest', 'reservation.payments'])
-                    ->lockForUpdate()
-                    ->findOrFail($contract->id);
-
-                if ($lockedContract->completed_at || strtolower((string) $lockedContract->docusign_status) === 'completed') {
-                    $lockedContract->update(['last_webhook_payload' => $payload]);
-
-                    return null;
-                }
-
-                $termsSnapshot = is_array($lockedContract->terms_snapshot) ? $lockedContract->terms_snapshot : [];
-                $termsSnapshot['docusign'] = [
-                    'completed_via' => 'webhook',
-                    'status' => $docusignStatus,
-                    'completed_at' => now()->toIso8601String(),
-                ];
-
-                $lockedContract->update(['last_webhook_payload' => $payload]);
-
-                return $contratoReservaServicio->registrarFirma(
-                    $lockedContract->reservation,
-                    $lockedContract,
-                    $lockedContract->reservation->client,
-                    $termsSnapshot,
-                    $signedPdfPath,
-                    $docusignStatus
+            if (! $alreadyCompleted || blank($signedPdfPath)) {
+                $verified = filled($contract->signer_email) && filled($contract->client_user_id)
+                    && $docuSignServicio->verificarEnvelopeCompletado(
+                    $envelopeId,
+                    (string) $contract->signer_email,
+                    (string) $contract->client_user_id,
                 );
-            });
+                if (! $verified) {
+                    $contratoReservaServicio->registrarInconsistenciaDocuSign($contract,
+                        'contract_docusign_signer_verification_failed', [
+                            'event_id' => $this->extractEventId($payload),
+                            'event_status' => $docusignStatus,
+                            'expected_signer_email_hash' => hash('sha256', strtolower((string) $contract->signer_email)),
+                        ]);
 
-            if (! $paymentOrder) {
-                return response()->json([
-                    'success' => true,
-                    'received' => true,
-                    'duplicate' => true,
-                    'contract_id' => $contract->id,
-                ]);
+                    return response()->json(['success' => false, 'code' => 'DOCUSIGN_SIGNER_VERIFICATION_FAILED'], 409);
+                }
             }
 
+            if (blank($signedPdfPath)) {
+                $retrievalAttempt = (int) data_get($contract->terms_snapshot, 'docusign.signed_pdf_retrieval_attempts', 0) + 1;
+                $pdfRetrievalStage = 'download';
+                try {
+                    $signedPdf = $docuSignServicio->descargarPdfCombinado($envelopeId);
+                    if (! str_starts_with($signedPdf, '%PDF-')) {
+                        throw new \RuntimeException('DocuSign devolvió un documento que no es un PDF válido.');
+                    }
+                    $pdfRetrievalStage = 'storage';
+                    $signedPdfPath = $contratoPdfServicio->guardarPdfFirmado(
+                        (int) $contract->reservation_id,
+                        $envelopeId,
+                        $signedPdf
+                    );
+                } catch (Throwable $pdfException) {
+                    // Signature and PDF availability are distinct. A verified completion
+                    // is persisted; a later completed event retries PDF retrieval.
+                    $signedPdfPath = null;
+                    $pdfRetrievalFailure = $pdfRetrievalStage.'_failed';
+                    $pdfRetrievalFailedAt = now()->toIso8601String();
+                    Log::warning('La firma DocuSign fue verificada pero el PDF firmado aún no está disponible.', [
+                        'contract_id' => $contract->id,
+                        'envelope_id' => $envelopeId,
+                        'failure_code' => $pdfRetrievalFailure,
+                        'exception_class' => $pdfException::class,
+                    ]);
+                }
+            }
+
+            $termsSnapshot = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
+            $termsSnapshot['docusign'] = [
+                ...((array) ($termsSnapshot['docusign'] ?? [])),
+                'completed_via' => 'webhook',
+                'status' => 'completed',
+                'completed_at' => data_get($payload, 'data.completedDateTime')
+                    ?? data_get($payload, 'data.statusChangedDateTime')
+                    ?? now()->toIso8601String(),
+                'event_id' => $this->extractEventId($payload),
+                'signed_pdf_status' => filled($signedPdfPath) ? 'available' : 'pending_retrieval',
+                'signed_pdf_retrieval_attempts' => $retrievalAttempt ?? (int) data_get($contract->terms_snapshot, 'docusign.signed_pdf_retrieval_attempts', 0),
+                'signed_pdf_last_attempt_at' => isset($retrievalAttempt)
+                    ? now()->toIso8601String() : data_get($contract->terms_snapshot, 'docusign.signed_pdf_last_attempt_at'),
+                'signed_pdf_retrieval_failure_code' => $signedPdfPath ? null : ($pdfRetrievalFailure ?? null),
+                'signed_pdf_last_failure_code' => $pdfRetrievalFailure ?? data_get($contract->terms_snapshot, 'docusign.signed_pdf_last_failure_code'),
+                'signed_pdf_recovered_at' => filled($signedPdfPath) && data_get($contract->terms_snapshot, 'docusign.signed_pdf_status') === 'pending_retrieval'
+                    ? now()->toIso8601String() : data_get($contract->terms_snapshot, 'docusign.signed_pdf_recovered_at'),
+                'signed_pdf_last_failure_at' => $pdfRetrievalFailedAt ?? data_get($contract->terms_snapshot, 'docusign.signed_pdf_last_failure_at'),
+            ];
+
+            $paymentOrder = $contratoReservaServicio->registrarFirma(
+                $contract->reservation,
+                $contract,
+                $contract->reservation->client,
+                $termsSnapshot,
+                $signedPdfPath,
+                $docusignStatus,
+                $envelopeId,
+            );
+
             return response()->json([
                 'success' => true,
                 'received' => true,
+                'duplicate' => $alreadyCompleted,
                 'contract_id' => $contract->id,
-                'payment_order_id' => $paymentOrder->id,
+                'payment_order_id' => $paymentOrder?->id,
+                'signed_pdf_available' => filled($contract->fresh()->signed_pdf_path),
             ]);
         } catch (Throwable $exception) {
             Log::warning('No fue posible completar el webhook de DocuSign.', [
@@ -156,36 +231,79 @@ class DocuSignWebhookControlador extends ControladorBase
 
     private function extractStatus(array $payload): string
     {
-        $status = Str::lower((string) (
+        $rawStatus = Str::lower(trim((string) (
             data_get($payload, 'data.status')
             ?? data_get($payload, 'status')
             ?? data_get($payload, 'envelopeSummary.status')
-            ?? data_get($payload, 'event')
             ?? ''
-        ));
+        )));
 
-        if (Str::contains($status, 'complete')) {
+        if ($rawStatus === 'completed') {
             return 'completed';
         }
 
-        if (Str::contains($status, 'sign')) {
-            return 'signed';
+        if ($rawStatus !== '') {
+            return in_array($rawStatus, ['created', 'sent', 'delivered', 'signed', 'declined', 'voided', 'expired', 'error', 'signing', 'draft'], true)
+                ? $rawStatus : '';
         }
 
-        return $status;
+        return Str::lower(trim((string) (data_get($payload, 'event') ?? ''))) === 'envelope-completed'
+            ? 'completed' : '';
     }
 
     private function isStatusRegression(string $currentStatus, string $incomingStatus): bool
     {
         $rank = [
+            'draft' => 0,
             'created' => 1,
             'sent' => 2,
             'delivered' => 3,
             'signed' => 4,
             'completed' => 5,
+            'declined' => 4,
+            'voided' => 4,
+            'expired' => 4,
+            'error' => 4,
         ];
 
+        if ($currentStatus === 'completed') {
+            return $incomingStatus !== 'completed';
+        }
         return isset($rank[$currentStatus], $rank[$incomingStatus])
             && $rank[$incomingStatus] < $rank[$currentStatus];
+    }
+
+    private function extractEventId(array $payload): ?string
+    {
+        $eventId = trim((string) (data_get($payload, 'eventId') ?? data_get($payload, 'data.eventId') ?? ''));
+
+        return $eventId !== '' ? mb_substr($eventId, 0, 255) : null;
+    }
+
+    private function safeEventEvidence(array $payload, string $envelopeId, string $status): array
+    {
+        return array_filter([
+            'envelope_id' => $envelopeId,
+            'status' => $status,
+            'event_id' => $this->extractEventId($payload),
+            'event' => mb_substr((string) (data_get($payload, 'event') ?? ''), 0, 100),
+            'completed_at' => data_get($payload, 'data.completedDateTime')
+                ?? data_get($payload, 'data.statusChangedDateTime'),
+            'received_at' => now()->toIso8601String(),
+        ], fn ($value) => $value !== null && $value !== '');
+    }
+
+    private function auditEvent(?ContratoReserva $contract, string $action, array $metadata): void
+    {
+        app(\App\Servicios\Administracion\AdminAuditServicio::class)->record(
+            actor: null,
+            action: $action,
+            module: 'reservation_contracts',
+            entity: 'docusign_envelope',
+            entityId: (string) ($contract?->id ?? ($metadata['envelope_id'] ?? 'unknown')),
+            after: ['contract_id' => $contract?->id, 'reservation_id' => $contract?->reservation_id, ...$metadata],
+            result: str_contains($action, 'ignored') ? 'ignored' : 'recorded',
+            description: 'Evento DocuSign procesado por la integración contractual Charter.',
+        );
     }
 }

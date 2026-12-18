@@ -157,7 +157,8 @@ class DocuSignServicio
         string $pdfAbsolutePath,
         string $signerName,
         string $signerEmail,
-        string $clientUserId
+        string $clientUserId,
+        ?string $transactionId = null,
     ): string {
         Log::info('DOCUSIGN 5 - Preparando envelope', [
             'pdf_path' => $pdfAbsolutePath,
@@ -204,6 +205,7 @@ class DocuSignServicio
                 'signers' => [$signer],
             ]),
             'status' => 'sent',
+            'transaction_id' => $transactionId,
         ]);
 
         $result = $envelopesApi->createEnvelope($this->accountId(), $envelope);
@@ -256,6 +258,39 @@ class DocuSignServicio
         $envelope = $envelopesApi->getEnvelope($this->accountId(), $envelopeId);
 
         return Str::lower((string) $envelope->getStatus());
+    }
+
+    public function verificarEnvelopeCompletado(string $envelopeId, string $expectedSignerEmail, string $clientUserId): bool
+    {
+        $apiClient = $this->getApiClient();
+        $envelopesApi = new EnvelopesApi($apiClient);
+        $envelope = $envelopesApi->getEnvelope($this->accountId(), $envelopeId);
+        if (Str::lower((string) $envelope->getStatus()) !== 'completed') {
+            return false;
+        }
+
+        $recipients = $envelopesApi->listRecipients($this->accountId(), $envelopeId);
+        $signers = method_exists($recipients, 'getSigners') ? (array) $recipients->getSigners() : [];
+        if ($signers === []) {
+            return false;
+        }
+
+        $expectedEmail = Str::lower(trim($expectedSignerEmail));
+        $expectedClientUserId = trim($clientUserId);
+        $matchingSigner = false;
+        foreach ($signers as $signer) {
+            $email = Str::lower(trim((string) (method_exists($signer, 'getEmail') ? $signer->getEmail() : '')));
+            $status = Str::lower(trim((string) (method_exists($signer, 'getStatus') ? $signer->getStatus() : '')));
+            $signerClientUserId = trim((string) (method_exists($signer, 'getClientUserId') ? $signer->getClientUserId() : ''));
+            if ($status !== 'completed') {
+                return false;
+            }
+            if ($email === $expectedEmail && $signerClientUserId === $expectedClientUserId) {
+                $matchingSigner = true;
+            }
+        }
+
+        return $matchingSigner;
     }
 
     public function descargarPdfCombinado(string $envelopeId): string

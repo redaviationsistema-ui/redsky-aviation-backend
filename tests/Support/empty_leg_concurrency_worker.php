@@ -22,9 +22,15 @@ require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
 
-$target = DB::selectOne('select current_database() as name, inet_server_addr() is null as socket');
+$target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, inet_server_addr() is null as socket');
 $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
 if (! $app->environment('testing') || $target->name !== $expectedDatabase || ! $target->socket) {
+    exit(2);
+}
+if ($expectedDatabase === 'phase_g_empty_legs_concurrency'
+    && ($target->user_name !== 'phase_g_test'
+        || (int) $target->port !== 55434
+        || $target->data_directory !== '/tmp/phase_g_uber_20261217_pgdata')) {
     exit(2);
 }
 

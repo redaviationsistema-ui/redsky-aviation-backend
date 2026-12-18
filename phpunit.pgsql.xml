@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="Feature">
+            <directory>tests/Feature</directory>
+            <exclude>tests/Feature/EmptyLegOutboxNotificationsTest.php</exclude>
+        </testsuite>
+    </testsuites>
+    <source>
+        <include><directory>app</directory></include>
+    </source>
+    <php>
+        <env name="APP_ENV" value="testing" force="true"/>
+        <env name="A1_PGSQL_ISOLATED" value="1" force="true"/>
+        <env name="APP_MAINTENANCE_DRIVER" value="file" force="true"/>
+        <env name="BCRYPT_ROUNDS" value="4" force="true"/>
+        <env name="BROADCAST_CONNECTION" value="null" force="true"/>
+        <env name="CACHE_STORE" value="array" force="true"/>
+        <env name="DB_CONNECTION" value="pgsql" force="true"/>
+        <env name="DB_HOST" value="127.0.0.1" force="true"/>
+        <env name="DB_PORT" value="55433" force="true"/>
+        <env name="DB_DATABASE" value="skygroup_a1_charter_test_fresh" force="true"/>
+        <env name="DB_USERNAME" value="skygroup_a1_test" force="true"/>
+        <env name="DB_PASSWORD" value="A1_isolated_only_20261217" force="true"/>
+        <env name="DB_URL" value="" force="true"/>
+        <env name="DATABASE_URL" value="" force="true"/>
+        <env name="FILESYSTEM_DISK" value="local" force="true"/>
+        <env name="LOG_CHANNEL" value="stderr" force="true"/>
+        <env name="MAIL_MAILER" value="array" force="true"/>
+        <env name="QUEUE_CONNECTION" value="sync" force="true"/>
+        <env name="SESSION_DRIVER" value="array" force="true"/>
+        <env name="PULSE_ENABLED" value="false" force="true"/>
+        <env name="TELESCOPE_ENABLED" value="false" force="true"/>
+        <env name="NIGHTWATCH_ENABLED" value="false" force="true"/>
+        <env name="STRIPE_SECRET" value="sk_test_isolated_fake" force="true"/>
+        <env name="STRIPE_KEY" value="pk_test_isolated_fake" force="true"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="whsec_test_isolated_fake" force="true"/>
+        <env name="DOCUSIGN_WEBHOOK_SECRET" value="docusign_test_isolated_fake" force="true"/>
+    </php>
+</phpunit>

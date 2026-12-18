@@ -17,7 +17,6 @@ use App\Servicios\Billing\ProviderAircraftSubscriptionService;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\RedAviation\ProviderFlightNotificationService;
 use Carbon\Carbon;
-use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -25,6 +24,7 @@ use Illuminate\Support\Facades\Log;
 use Stripe\Stripe;
 use Stripe\Subscription;
 use Stripe\Webhook;
+use RuntimeException;
 use Throwable;
 
 class StripeWebhookControlador extends ControladorBase
@@ -118,52 +118,38 @@ class StripeWebhookControlador extends ControladorBase
         $stripeCreatedAtLocal = $stripeCreatedAtUtc->copy()->setTimezone(config('app.timezone', 'UTC'));
 
         try {
-            DB::transaction(function () use ($event, $payload, $stripeCreatedAtUtc, $stripeCreatedAtLocal) {
-                try {
-                    DB::table('webhook_events')->insert([
-                        'provider' => 'stripe',
-                        'event_id' => $event->id,
-                        'event_type' => $event->type,
-                        'payload' => $payload,
-                        'stripe_created_at_utc' => $stripeCreatedAtUtc,
-                        'stripe_created_at_local' => $stripeCreatedAtLocal,
-                        'status' => 'received',
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                    ]);
-                } catch (QueryException $exception) {
-                    $existing = DB::table('webhook_events')
-                        ->where('provider', 'stripe')
-                        ->where('event_id', $event->id)
-                        ->first();
+            $inserted = DB::table('webhook_events')->insertOrIgnore([
+                'provider' => 'stripe', 'event_id' => $event->id, 'event_type' => $event->type,
+                'payload' => $payload, 'stripe_created_at_utc' => $stripeCreatedAtUtc,
+                'stripe_created_at_local' => $stripeCreatedAtLocal, 'status' => 'received',
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            if ($inserted === 0 && ! DB::table('webhook_events')->where('provider', 'stripe')->where('event_id', $event->id)->exists()) {
+                throw new RuntimeException('Stripe webhook receipt could not be persisted.');
+            }
 
-                    if ($existing) {
-                        $this->auditWebhookAction(
-                            null,
-                            'stripe_webhook_duplicate_ignored',
-                            'Stripe ignoro un evento duplicado ya procesado.',
-                            [
-                                'result' => 'ignored',
-                                'event_status' => (string) $existing->status,
-                            ],
-                        );
-
-                        return;
-                    }
-
-                    throw $exception;
+            DB::transaction(function () use ($event) {
+                $eventRow = DB::table('webhook_events')->where('provider', 'stripe')
+                    ->where('event_id', $event->id)->lockForUpdate()->first();
+                if ($eventRow && $eventRow->status === 'processed') {
+                    $this->auditWebhookAction(null, 'stripe_webhook_duplicate_ignored',
+                        'Stripe ignoro un evento duplicado ya procesado.',
+                        ['result' => 'ignored', 'event_status' => 'processed']);
+                    return;
                 }
 
+                // A failed or abandoned receipt is retried under the row lock.
                 match ($event->type) {
-                    'checkout.session.completed' => $this->handleCheckoutCompleted($event->data->object),
-                    'checkout.session.async_payment_succeeded' => $this->handleCheckoutCompleted($event->data->object),
-                    'checkout.session.expired' => $this->handleCheckoutExpired($event->data->object),
-                    'payment_intent.succeeded' => $this->handlePaymentIntentSucceeded($event->data->object),
-                    'payment_intent.payment_failed' => $this->handlePaymentFailed($event->data->object),
-                    'payment_intent.canceled' => $this->handlePaymentCanceled($event->data->object),
-                    'payment_intent.processing', 'payment_intent.requires_action' => $this->handleEmptyLegPaymentIntentState($event->data->object, $event->type),
-                    'charge.refunded' => $this->handleChargeRefunded($event->data->object),
-                    'refund.updated', 'refund.failed' => $this->handleRefundUpdated($event->data->object, $event->type),
+                    'checkout.session.completed' => $this->dispatchCharterOr(fn () => $this->handleCheckoutCompleted($event->data->object), $event->type, $event->data->object),
+                    'checkout.session.async_payment_succeeded' => $this->dispatchCharterOr(fn () => $this->handleCheckoutCompleted($event->data->object), $event->type, $event->data->object),
+                    'checkout.session.async_payment_failed' => $this->dispatchCharterOr(fn () => $this->handleCheckoutCompleted($event->data->object), $event->type, $event->data->object),
+                    'checkout.session.expired' => $this->dispatchCharterOr(fn () => $this->handleCheckoutExpired($event->data->object), $event->type, $event->data->object),
+                    'payment_intent.succeeded' => $this->dispatchCharterOr(fn () => $this->handlePaymentIntentSucceeded($event->data->object), $event->type, $event->data->object),
+                    'payment_intent.payment_failed' => $this->dispatchCharterOr(fn () => $this->handlePaymentFailed($event->data->object), $event->type, $event->data->object),
+                    'payment_intent.canceled' => $this->dispatchCharterOr(fn () => $this->handlePaymentCanceled($event->data->object), $event->type, $event->data->object),
+                    'payment_intent.processing', 'payment_intent.requires_action' => $this->dispatchCharterOr(fn () => $this->handleEmptyLegPaymentIntentState($event->data->object, $event->type), $event->type, $event->data->object),
+                    'charge.refunded' => $this->dispatchCharterOr(fn () => $this->handleChargeRefunded($event->data->object), $event->type, $event->data->object),
+                    'refund.updated', 'refund.failed' => $this->dispatchCharterOr(fn () => $this->handleRefundUpdated($event->data->object, $event->type), $event->type, $event->data->object),
                     'invoice.payment_succeeded', 'invoice.paid' => $this->handleInvoicePaid($event->data->object),
                     'invoice.payment_failed' => $this->handleInvoicePaymentFailed($event->data->object),
                     'customer.subscription.updated' => $this->handleCustomerSubscriptionUpdated($event->data->object),
@@ -171,15 +157,8 @@ class StripeWebhookControlador extends ControladorBase
                     default => null,
                 };
 
-                DB::table('webhook_events')
-                    ->where('provider', 'stripe')
-                    ->where('event_id', $event->id)
-                    ->update([
-                        'status' => 'processed',
-                        'processed_at' => now(),
-                        'updated_at' => now(),
-                        'error_message' => null,
-                    ]);
+                DB::table('webhook_events')->where('provider', 'stripe')->where('event_id', $event->id)
+                    ->update(['status' => 'processed', 'processed_at' => now(), 'updated_at' => now(), 'error_message' => null]);
             });
         } catch (Throwable $exception) {
             Log::error('Stripe webhook fallo al procesarse.', [
@@ -200,6 +179,15 @@ class StripeWebhookControlador extends ControladorBase
         }
 
         return response()->json(['success' => true, 'received' => true]);
+    }
+
+    private function dispatchCharterOr(callable $fallback, string $eventType, object $object): void
+    {
+        if (app(\App\Servicios\Pagos\CharterPaymentWebhookService::class)
+            ->handle($eventType, $object, $this->currentWebhookEventId)) {
+            return;
+        }
+        $fallback();
     }
 
     private function handleCheckoutCompleted(object $session): void
@@ -2618,18 +2606,28 @@ class StripeWebhookControlador extends ControladorBase
         string $reason,
     ): void {
         $paymentQuery = Pago::query()->where('provider', 'stripe');
+        $paymentIntentId = trim((string) $paymentIntentId);
+        $checkoutSessionId = trim($checkoutSessionId);
 
+        // A request can have multiple historical payment rows. Its ID is a
+        // relationship check only; it must never choose the latest transaction.
         if ($flightRequestId > 0) {
             $paymentQuery->where('flight_request_id', $flightRequestId);
-        } elseif ($checkoutSessionId !== '') {
+        }
+        if ($checkoutSessionId !== '') {
             $paymentQuery->where('stripe_checkout_session_id', $checkoutSessionId);
-        } elseif ($paymentIntentId) {
-            $paymentQuery->where('stripe_payment_intent_id', $paymentIntentId);
-        } else {
+        }
+        if ($paymentIntentId !== '') {
+            $paymentQuery->where(function ($query) use ($paymentIntentId) {
+                $query->where('stripe_payment_intent_id', $paymentIntentId)
+                    ->orWhere('transaction_reference', $paymentIntentId);
+            });
+        }
+        if ($checkoutSessionId === '' && $paymentIntentId === '') {
             $this->auditWebhookAction(
                 null,
                 'stripe_webhook_invalid_metadata',
-                'Stripe envio un evento de fallo sin referencias suficientes para ubicar la reserva.',
+                'Stripe envio un evento de fallo sin un identificador financiero exacto.',
                 [
                     'checkout_session_id' => $checkoutSessionId,
                     'payment_intent_id' => $paymentIntentId,
@@ -2640,23 +2638,52 @@ class StripeWebhookControlador extends ControladorBase
             return;
         }
 
-        $payment = $paymentQuery->latest('id')->first();
-        $flightRequest = $flightRequestId > 0
-            ? SolicitudVuelo::find($flightRequestId)
-            : ($payment?->flightRequest);
-        $reservation = $flightRequest?->reservation()->latest('id')->first() ?? $payment?->reservation;
-
-        if (! $payment && ! $flightRequest) {
+        $payments = $paymentQuery->limit(2)->get();
+        if ($payments->count() !== 1) {
             $this->auditWebhookAction(
                 null,
                 'stripe_webhook_invalid_metadata',
-                'Stripe envio un evento de fallo para una reserva inexistente.',
+                'Stripe envio un evento de fallo sin una transaccion unica que coincida con sus identificadores.',
                 [
                     'checkout_session_id' => $checkoutSessionId,
                     'payment_intent_id' => $paymentIntentId,
                     'flight_request_id' => $flightRequestId,
                     'result' => 'ignored',
                 ],
+            );
+
+            return;
+        }
+
+        $payment = $payments->first();
+        $storedIntentId = trim((string) $payment->stripe_payment_intent_id);
+        $intentMatches = $paymentIntentId === ''
+            || $storedIntentId === $paymentIntentId
+            || ($storedIntentId === '' && trim((string) $payment->transaction_reference) === $paymentIntentId);
+        $checkoutMatches = $checkoutSessionId === ''
+            || trim((string) $payment->stripe_checkout_session_id) === $checkoutSessionId;
+        if (! $intentMatches || ! $checkoutMatches) {
+            $this->auditWebhookAction(
+                $payment->user_id,
+                'stripe_webhook_invalid_metadata',
+                'Stripe envio identificadores que no coinciden con el mismo Pago.',
+                ['payment_id' => $payment->id, 'checkout_session_id' => $checkoutSessionId,
+                    'payment_intent_id' => $paymentIntentId, 'result' => 'ignored'],
+            );
+
+            return;
+        }
+
+        $flightRequest = $payment->flightRequest;
+        $reservation = $payment->reservation;
+        if (! $flightRequest || ! $reservation
+            || (int) $reservation->flight_request_id !== (int) $flightRequest->id) {
+            $this->auditWebhookAction(
+                $payment->user_id,
+                'stripe_webhook_invalid_metadata',
+                'Stripe envio un evento de fallo con relaciones de pago inconsistentes.',
+                ['payment_id' => $payment->id, 'checkout_session_id' => $checkoutSessionId,
+                    'payment_intent_id' => $paymentIntentId, 'result' => 'ignored'],
             );
 
             return;

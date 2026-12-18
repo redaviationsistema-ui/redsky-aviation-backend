@@ -237,7 +237,11 @@ class EmptyLegArchiveTest extends TestCase
             'created_at' => now('UTC'),
             'updated_at' => now('UTC'),
         ]);
+        app(EmptyLegService::class)->transition($legWithPassenger->provider_id, $legWithPassenger->id, EmptyLegPublicationStatus::Cancelled, 'Synthetic test cancellation');
+        app(EmptyLegService::class)->archive($legWithPassenger->provider_id, $legWithPassenger->id);
         $this->withToken(TokenApi::issue($legWithPassenger->provider->user));
+        $this->getJson('/api/v1/operator/empty-legs/'.$legWithPassenger->id)->assertOk()
+            ->assertJsonPath('empty_leg.publication.blocked_actions.force_delete', 'El Empty Leg conserva pasajeros asociados; se debe preservar ese historial.');
         $this->deleteJson('/api/v1/operator/empty-legs/'.$legWithPassenger->id.'/permanent', ['confirmation' => 'ELIMINAR'])
             ->assertConflict()->assertJsonFragment(['message' => 'El Empty Leg conserva pasajeros asociados; se debe preservar ese historial.']);
         $this->assertDatabaseHas('empty_leg_passengers', ['booking_id' => $bookingWithPassenger, 'full_name' => 'Synthetic Passenger']);
@@ -252,6 +256,28 @@ class EmptyLegArchiveTest extends TestCase
         $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attemptId, 'booking_id' => $bookingWithPayment]);
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingWithPayment]);
         $this->assertDatabaseHas('empty_legs', ['id' => $legWithPayment->id]);
+    }
+
+    public function test_archived_eligible_leg_keeps_delete_action_and_archived_block_explains_protected_history(): void
+    {
+        $eligible = $this->leg();
+        app(EmptyLegService::class)->transition($eligible->provider_id, $eligible->id, EmptyLegPublicationStatus::Cancelled, 'Synthetic cancellation');
+        $this->markPublicationEventsProcessed($eligible->publication->id);
+        app(EmptyLegService::class)->archive($eligible->provider_id, $eligible->id);
+        $this->withToken(TokenApi::issue($eligible->provider->user));
+        $this->getJson('/api/v1/operator/empty-legs?status=archived')->assertOk()->assertJsonFragment(['force_delete']);
+        $this->assertDatabaseHas('empty_legs', ['id' => $eligible->id]);
+
+        $blocked = $this->leg();
+        $bookingId = $this->createCancelledBooking($blocked);
+        app(EmptyLegService::class)->transition($blocked->provider_id, $blocked->id, EmptyLegPublicationStatus::Cancelled, 'Synthetic cancellation');
+        $this->markPublicationEventsProcessed($blocked->publication->id);
+        app(EmptyLegService::class)->archive($blocked->provider_id, $blocked->id);
+        $this->withToken(TokenApi::issue($blocked->provider->user));
+
+        $this->getJson('/api/v1/operator/empty-legs/'.$blocked->id)->assertOk()
+            ->assertJsonPath('empty_leg.publication.blocked_actions.force_delete', 'El Empty Leg conserva reservaciones históricas; se debe preservar el historial del cliente.');
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId]);
     }
 
     public function test_pending_outbox_and_operational_records_block_permanent_delete(): void

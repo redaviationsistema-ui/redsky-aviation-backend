@@ -175,7 +175,7 @@ class AdminReservationOperationsTest extends TestCase
         ]);
     }
 
-    public function test_admin_workflow_normalizes_paid_status_and_creates_booked_block(): void
+    public function test_admin_workflow_cannot_confirm_payment_or_promote_a_pending_reservation(): void
     {
         [$token, $provider, $client] = $this->bootstrapAdminScenario();
         $holdWindow = $this->makeSchedule(startDays: 14, startHour: 15, durationHours: 99);
@@ -241,38 +241,33 @@ class AdminReservationOperationsTest extends TestCase
             'hold_expires_at' => now()->addMinutes(15),
         ]);
 
-        $this
+        $response = $this
             ->withToken($token)
             ->putJson("/api/v1/admin/requests/{$flightRequest->id}/workflow", [
                 'workflow_status' => 'pago confirmado',
                 'payment_status' => 'Pagado',
                 'contract_status' => 'signed',
-            ])
-            ->assertOk()
-            ->assertJsonPath('request.payment_status', 'paid');
+            ]);
+
+        $response->assertUnprocessable()
+            ->assertJsonPath('message', 'financial_confirmation_requires_payment_workflow');
 
         $flightRequest->refresh();
         $reservation->refresh();
-        $bookedBlock = AircraftAvailabilityBlock::query()
+        $this->assertSame('pending', $flightRequest->payment_status);
+        $this->assertSame('pending_payment', $reservation->status);
+        $this->assertNull($reservation->confirmed_at);
+        $this->assertSame(0, AircraftAvailabilityBlock::query()
             ->where('reservation_id', $reservation->id)
             ->where('status', 'booked')
-            ->sole();
-        $releasedHold = AircraftAvailabilityBlock::query()
-            ->where('flight_request_id', $flightRequest->id)
-            ->whereNull('reservation_id')
-            ->where('status', 'released')
-            ->latest('id')
-            ->first();
-
-        $this->assertSame('paid', $flightRequest->payment_status);
-        $this->assertSame('confirmed', $reservation->status);
-        $this->assertNotNull($reservation->confirmed_at);
-        $this->assertSame($holdWindow['departure_datetime'], $bookedBlock->start_datetime->format('Y-m-d H:i:s'));
-        $this->assertSame($holdWindow['return_datetime'], $bookedBlock->end_datetime->format('Y-m-d H:i:s'));
-        $this->assertSame('released', $releasedHold?->status);
+            ->count());
+        $this->assertDatabaseHas('aircraft_availability_blocks', [
+            'flight_request_id' => $flightRequest->id,
+            'status' => 'held',
+        ]);
     }
 
-    public function test_admin_workflow_keeps_request_status_valid_when_payment_pending_alias_is_sent(): void
+    public function test_admin_workflow_accepts_pending_alias_when_no_paid_payment_exists(): void
     {
         [$token, $provider, $client] = $this->bootstrapAdminScenario();
         $schedule = $this->makeSchedule(startDays: 7, startHour: 13, durationHours: 2);
@@ -295,22 +290,29 @@ class AdminReservationOperationsTest extends TestCase
             'confirmed_at' => null,
         ]);
 
-        $this
+        $response = $this
             ->withToken($token)
             ->putJson("/api/v1/admin/requests/{$flightRequest->id}/workflow", [
                 'status' => 'pending_payment',
                 'workflow_status' => 'pago pendiente',
                 'payment_status' => 'Pendiente',
                 'contract_status' => 'signed',
-            ])
-            ->assertOk()
+            ]);
+
+        $response->assertOk()
             ->assertJsonPath('request.status', 'reserved')
-            ->assertJsonPath('request.workflow_status', 'pago pendiente');
+            ->assertJsonPath('request.workflow_status', 'pago pendiente')
+            ->assertJsonPath('request.payment_status', 'pending');
 
         $this->assertDatabaseHas('flight_requests', [
             'id' => $flightRequest->id,
             'status' => 'reserved',
             'workflow_status' => 'pago pendiente',
+            'payment_status' => 'pending',
+        ]);
+        $this->assertDatabaseHas('reservations', [
+            'id' => $reservation->id,
+            'status' => 'reserved',
         ]);
     }
 
@@ -394,22 +396,22 @@ class AdminReservationOperationsTest extends TestCase
             'return_datetime' => $schedule['return_datetime'],
         ]);
 
-        $this
+        $response = $this
             ->withToken($token)
             ->putJson("/api/v1/admin/requests/{$flightRequest->id}", [
                 'workflow_status' => 'pago pendiente',
                 'status' => 'payment_pending',
                 'payment_status' => 'pending',
                 'notes' => 'Alias route check',
-            ])
-            ->assertOk()
-            ->assertJsonPath('flight_request.status', 'reserved')
-            ->assertJsonPath('flight_request.workflow_status', 'pago pendiente');
+            ]);
+
+        $response->assertUnprocessable()
+            ->assertJsonPath('message', 'financial_confirmation_requires_payment_workflow');
 
         $this->assertDatabaseHas('flight_requests', [
             'id' => $flightRequest->id,
             'status' => 'reserved',
-            'workflow_status' => 'pago pendiente',
+            'payment_status' => 'paid',
         ]);
     }
 

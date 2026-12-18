@@ -4,12 +4,14 @@ namespace App\Http\Controladores;
 
 use App\Enumeraciones\EstadoSolicitudVuelo;
 use App\Modelos\Cotizacion;
+use App\Modelos\CharterPaymentOperation;
 use App\Modelos\Pago;
 use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use App\Servicios\Pagos\PaymentFeeCalculationServicio;
+use App\Servicios\Pagos\CharterPaymentOperationService;
 use App\Servicios\Pagos\ReservationPaymentAuthorizationService;
 use App\Servicios\Reservas\CommercialSnapshotService;
 use App\Servicios\Vuelos\FlightRouteService;
@@ -35,6 +37,7 @@ class StripePagoControlador extends ControladorBase
         private readonly FlightRouteService $flightRouteService,
         private readonly ReservationPaymentAuthorizationService $paymentAuthorizationService,
         private readonly CommercialSnapshotService $commercialSnapshotService,
+        private readonly CharterPaymentOperationService $charterPaymentOperationService,
     ) {}
 
     public function confirmFlightRequestPayment(Request $request)
@@ -296,18 +299,21 @@ class StripePagoControlador extends ControladorBase
                         }
 
                         $canReuseCheckout = false;
+                    } elseif ($sessionStatus === 'expired') {
+                        $this->markPaymentSafelyRetryable($reusablePayment, 'checkout_session_expired');
+                        $canReuseCheckout = false;
                     } elseif (! ($sessionStatus === 'open' && in_array($paymentStatus, ['unpaid', 'no_payment_required'], true))) {
                         $canReuseCheckout = false;
                     }
                 } catch (Throwable $exception) {
-                    Log::warning('No fue posible reutilizar la sesion pendiente de Stripe Checkout; se generara una nueva.', [
+                    Log::warning('No fue posible verificar el estado de la sesion pendiente de Stripe Checkout.', [
                         'flight_request_id' => $flightRequest->id,
                         'reservation_id' => $reservation->id,
                         'payment_id' => $reusablePayment->id,
                         'checkout_session_id' => $existingSessionId,
                         'message' => $exception->getMessage(),
                     ]);
-                    $canReuseCheckout = false;
+                    return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
                 }
 
                 if ($canReuseCheckout) {
@@ -327,6 +333,31 @@ class StripePagoControlador extends ControladorBase
                     ]);
                 }
             }
+
+            $existingIntentId = trim((string) $reusablePayment->stripe_payment_intent_id);
+            if ($existingCheckoutUrl === '' && $existingIntentId !== '') {
+                try {
+                    $intent = $this->retrievePaymentIntent($existingIntentId);
+                    if (strtolower((string) ($intent->status ?? '')) === 'canceled') {
+                        $this->markPaymentSafelyRetryable($reusablePayment, 'payment_intent_canceled');
+                    } else {
+                        return $this->paymentOperationConflict('PAYMENT_CHANNEL_ALREADY_ACTIVE');
+                    }
+                } catch (Throwable $exception) {
+                    Log::warning('No fue posible verificar el PaymentIntent pendiente antes de crear Checkout.', [
+                        'reservation_id' => $reservation->id,
+                        'payment_id' => $reusablePayment->id,
+                        'payment_intent_id' => $existingIntentId,
+                        'message' => $exception->getMessage(),
+                    ]);
+
+                    return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
+                }
+            }
+            if ($existingCheckoutUrl === '' && $existingIntentId === ''
+                && ! CharterPaymentOperation::query()->where('payment_id', $reusablePayment->id)->exists()) {
+                return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
+            }
         }
 
         Stripe::setApiKey((string) config('services.stripe.secret'));
@@ -338,18 +369,14 @@ class StripePagoControlador extends ControladorBase
         abort_unless(filter_var($validatedSuccessUrl, FILTER_VALIDATE_URL), 422, 'The success url field must be a valid URL.');
         abort_unless(filter_var($validatedCancelUrl, FILTER_VALIDATE_URL), 422, 'The cancel url field must be a valid URL.');
 
-        $idempotencyKey = trim((string) $request->header(
-            'Idempotency-Key',
-            'checkout:reservation:'.$reservation->id,
-        ));
-        $session = Session::create([
+        $checkoutPayload = [
             'mode' => 'payment',
             'customer_email' => $data['contact_email'] ?? $request->user()->email,
             'success_url' => $successUrl,
             'cancel_url' => $cancelUrl,
             'line_items' => [[
                 'price_data' => [
-                    'currency' => strtolower((string) ($flightRequest->currency ?: 'USD')),
+                    'currency' => strtolower((string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD')),
                     'product_data' => [
                         'name' => 'Reserva de vuelo privado #'.$flightRequest->id,
                     ],
@@ -367,7 +394,59 @@ class StripePagoControlador extends ControladorBase
                     'client_id' => (string) $request->user()->id,
                 ],
             ],
-        ], ['idempotency_key' => $idempotencyKey]);
+        ];
+        $operationResult = $this->charterPaymentOperationService->acquire(
+            $reservation,
+            $flightRequest,
+            (int) $request->user()->id,
+            'checkout',
+            (int) round($amount * 100),
+            (string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD'),
+            $checkoutPayload,
+        );
+        if (isset($operationResult['conflict'])) {
+            return $this->paymentOperationConflict($operationResult['conflict']);
+        }
+        /** @var \App\Modelos\CharterPaymentOperation $operation */
+        $operation = $operationResult['operation'];
+        if (! $operationResult['should_call_stripe']) {
+            $this->synchronizeCharterOperationState($operation, $flightRequest, $reservation, $amount, $pricingBreakdown);
+
+            return $this->ok($operation->response_payload ?? [
+                'checkout_url' => null,
+                'checkout_session_id' => $operation->stripe_checkout_session_id,
+                'reservation_id' => $reservation->id,
+                'payment_status' => 'pending',
+                'reused_checkout' => true,
+            ]);
+        }
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        try {
+            $session = Session::create($operation->request_payload, [
+                'idempotency_key' => $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
+            ]);
+            if (! filled($session->id) || ! filled($session->url)) {
+                throw new RuntimeException('Stripe returned an incomplete Checkout Session response.');
+            }
+        } catch (Throwable $exception) {
+            $this->charterPaymentOperationService->markUncertain($operation, $exception->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'code' => 'PAYMENT_OPERATION_UNCERTAIN',
+                'operation_id' => $operation->id,
+                'message' => 'No fue posible confirmar el resultado con Stripe. Reintenta la misma operación para recuperarla.',
+            ], 503);
+        }
+
+        $operationResponse = [
+            'checkout_url' => $session->url,
+            'checkout_session_id' => $session->id,
+            'reservation_id' => $reservation->id,
+            'payment_status' => 'pending',
+        ];
+        $this->charterPaymentOperationService->complete($operation, (string) $session->id, $operationResponse);
 
         DB::transaction(function () use ($request, $flightRequest, $reservation, $session, $amount, $pricingBreakdown) {
             $flightRequest->update([
@@ -386,26 +465,6 @@ class StripePagoControlador extends ControladorBase
                 'currency' => $reservation->currency ?: ($flightRequest->currency ?: 'USD'),
             ]);
 
-            Pago::updateOrCreate(
-                [
-                    'reservation_id' => $reservation->id,
-                    'flight_request_id' => $flightRequest->id,
-                    'payment_type' => 'reservation',
-                    'provider' => 'stripe',
-                    'status' => 'pending',
-                ],
-                [
-                    'user_id' => $request->user()->id,
-                    'amount' => $amount,
-                    'currency' => $flightRequest->currency ?: 'USD',
-                    'transaction_reference' => $session->id,
-                    'stripe_checkout_session_id' => $session->id,
-                    'gateway_response' => [
-                        'checkout_url' => $session->url,
-                        'pricing' => $pricingBreakdown,
-                    ],
-                ],
-            );
         });
 
         $this->auditStripeAction($request->user()->id, 'stripe_checkout_created', 'Se creo una sesion de Stripe Checkout para reserva de cliente.', [
@@ -416,10 +475,7 @@ class StripePagoControlador extends ControladorBase
         ], $request);
 
         return $this->ok([
-            'checkout_url' => $session->url,
-            'checkout_session_id' => $session->id,
-            'reservation_id' => $reservation->id,
-            'payment_status' => 'pending',
+            ...$operationResponse,
         ]);
     }
 
@@ -497,18 +553,21 @@ class StripePagoControlador extends ControladorBase
                         }
 
                         $canReuseCheckout = false;
+                    } elseif ($sessionStatus === 'expired') {
+                        $this->markPaymentSafelyRetryable($reusablePayment, 'checkout_session_expired');
+                        $canReuseCheckout = false;
                     } elseif (! ($sessionStatus === 'open' && in_array($paymentStatus, ['unpaid', 'no_payment_required'], true))) {
                         $canReuseCheckout = false;
                     }
                 } catch (Throwable $exception) {
-                    Log::warning('No fue posible reutilizar la sesion pendiente de Stripe Checkout para PaymentIntent; se generara un intento nuevo.', [
+                    Log::warning('No fue posible verificar la sesion pendiente de Stripe Checkout para PaymentIntent.', [
                         'flight_request_id' => $flightRequest->id,
                         'reservation_id' => $reservation->id,
                         'payment_id' => $reusablePayment->id,
                         'checkout_session_id' => $existingSessionId,
                         'message' => $exception->getMessage(),
                     ]);
-                    $canReuseCheckout = false;
+                    return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
                 }
 
                 if ($canReuseCheckout) {
@@ -528,24 +587,101 @@ class StripePagoControlador extends ControladorBase
                     ]);
                 }
             }
+
+            $existingIntentId = trim((string) $reusablePayment->stripe_payment_intent_id);
+            if ($existingCheckoutUrl === '' && $existingIntentId !== '') {
+                try {
+                    $intent = $this->retrievePaymentIntent($existingIntentId);
+                    if (strtolower((string) ($intent->status ?? '')) === 'canceled') {
+                        $this->markPaymentSafelyRetryable($reusablePayment, 'payment_intent_canceled');
+                    } elseif (! CharterPaymentOperation::query()->where('payment_id', $reusablePayment->id)->exists()) {
+                        return $this->paymentOperationConflict('PAYMENT_CHANNEL_ALREADY_ACTIVE');
+                    }
+                } catch (Throwable $exception) {
+                    Log::warning('No fue posible verificar el PaymentIntent pendiente antes de recuperarlo.', [
+                        'reservation_id' => $reservation->id,
+                        'payment_id' => $reusablePayment->id,
+                        'payment_intent_id' => $existingIntentId,
+                        'message' => $exception->getMessage(),
+                    ]);
+
+                    return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
+                }
+            }
+            if ($existingCheckoutUrl === '' && $existingIntentId === ''
+                && ! CharterPaymentOperation::query()->where('payment_id', $reusablePayment->id)->exists()) {
+                return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
+            }
         }
 
-        Stripe::setApiKey((string) config('services.stripe.secret'));
-        $idempotencyKey = trim((string) $request->header(
-            'Idempotency-Key',
-            'payment-intent:reservation:'.$reservation->id,
-        ));
-
-        $paymentIntent = PaymentIntent::create([
+        $paymentIntentPayload = [
             'amount' => (int) round($amount * 100),
-            'currency' => strtolower((string) ($flightRequest->currency ?: 'USD')),
+            'currency' => strtolower((string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD')),
             'automatic_payment_methods' => ['enabled' => true],
             'receipt_email' => $data['contact_email'] ?? $request->user()->email,
             'metadata' => [
                 'flight_request_id' => (string) $flightRequest->id,
                 'client_id' => (string) $request->user()->id,
             ],
-        ], ['idempotency_key' => $idempotencyKey]);
+        ];
+        $operationResult = $this->charterPaymentOperationService->acquire(
+            $reservation,
+            $flightRequest,
+            (int) $request->user()->id,
+            'payment_intent',
+            (int) round($amount * 100),
+            (string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD'),
+            $paymentIntentPayload,
+        );
+        if (isset($operationResult['conflict'])) {
+            return $this->paymentOperationConflict($operationResult['conflict']);
+        }
+        /** @var \App\Modelos\CharterPaymentOperation $operation */
+        $operation = $operationResult['operation'];
+        if (! $operationResult['should_call_stripe']) {
+            $this->synchronizeCharterOperationState($operation, $flightRequest, $reservation, $amount, $pricingBreakdown);
+            if (! filled($operation->client_secret)) {
+                return $this->paymentOperationConflict('PAYMENT_RECONCILIATION_REQUIRED');
+            }
+            $replayResponse = [
+                ...(array) ($operation->response_payload ?? []),
+                'client_secret' => $operation->client_secret,
+                'payment_intent_id' => $operation->stripe_payment_intent_id,
+                'publishable_key' => config('services.stripe.publishable'),
+                'reservation_id' => $reservation->id,
+                'payment_status' => 'pending',
+            ];
+
+            return $this->ok($replayResponse);
+        }
+
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+        try {
+            $paymentIntent = PaymentIntent::create($operation->request_payload, [
+                'idempotency_key' => $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
+            ]);
+            if (! filled($paymentIntent->id) || ! filled($paymentIntent->client_secret)) {
+                throw new RuntimeException('Stripe returned an incomplete PaymentIntent response.');
+            }
+        } catch (Throwable $exception) {
+            $this->charterPaymentOperationService->markUncertain($operation, $exception->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'code' => 'PAYMENT_OPERATION_UNCERTAIN',
+                'operation_id' => $operation->id,
+                'message' => 'No fue posible confirmar el resultado con Stripe. Reintenta la misma operación para recuperarla.',
+            ], 503);
+        }
+
+        $operationResponse = [
+            'client_secret' => $paymentIntent->client_secret,
+            'payment_intent_id' => $paymentIntent->id,
+            'publishable_key' => config('services.stripe.publishable'),
+            'reservation_id' => $reservation->id,
+            'payment_status' => 'pending',
+        ];
+        $this->charterPaymentOperationService->complete($operation, (string) $paymentIntent->id, $operationResponse);
 
         DB::transaction(function () use ($request, $flightRequest, $reservation, $paymentIntent, $amount, $pricingBreakdown) {
             $flightRequest->update([
@@ -564,26 +700,6 @@ class StripePagoControlador extends ControladorBase
                 'currency' => $reservation->currency ?: ($flightRequest->currency ?: 'USD'),
             ]);
 
-            Pago::updateOrCreate(
-                [
-                    'reservation_id' => $reservation->id,
-                    'flight_request_id' => $flightRequest->id,
-                    'payment_type' => 'reservation',
-                    'provider' => 'stripe',
-                    'status' => 'pending',
-                ],
-                [
-                    'user_id' => $request->user()->id,
-                    'amount' => $amount,
-                    'currency' => $flightRequest->currency ?: 'USD',
-                    'transaction_reference' => $paymentIntent->id,
-                    'stripe_payment_intent_id' => $paymentIntent->id,
-                    'gateway_response' => [
-                        'client_secret_available' => true,
-                        'pricing' => $pricingBreakdown,
-                    ],
-                ],
-            );
         });
 
         $this->auditStripeAction($request->user()->id, 'stripe_payment_intent_created', 'Se creo un PaymentIntent de Stripe para reserva de cliente.', [
@@ -593,13 +709,7 @@ class StripePagoControlador extends ControladorBase
             'amount' => $amount,
         ], $request);
 
-        return $this->ok([
-            'client_secret' => $paymentIntent->client_secret,
-            'payment_intent_id' => $paymentIntent->id,
-            'publishable_key' => config('services.stripe.publishable'),
-            'reservation_id' => $reservation->id,
-            'payment_status' => 'pending',
-        ]);
+        return $this->ok($operationResponse);
     }
 
     public function createWireIntent(Request $request)
@@ -1065,6 +1175,74 @@ class StripePagoControlador extends ControladorBase
             ->first();
     }
 
+    private function paymentOperationConflict(string $code): JsonResponse
+    {
+        $messages = [
+            'PAYMENT_OPERATION_ACTIVE' => 'Ya existe una operación financiera activa para esta obligación.',
+            'PAYMENT_CHANNEL_ALREADY_ACTIVE' => 'La obligación ya tiene un intento activo en otro canal de pago.',
+            'PAYMENT_OPERATION_REQUIRES_RECONCILIATION' => 'La operación financiera requiere conciliación antes de reintentar.',
+            'PAYMENT_RECONCILIATION_REQUIRED' => 'No se pudo confirmar el estado de Stripe; no se iniciará otro cobro.',
+        ];
+
+        return response()->json([
+            'success' => false,
+            'code' => $code,
+            'message' => $messages[$code] ?? 'La operación de pago está bloqueada.',
+        ], 409);
+    }
+
+    private function markPaymentSafelyRetryable(Pago $payment, string $evidence): void
+    {
+        $operation = CharterPaymentOperation::query()->where('payment_id', $payment->id)->first();
+        if ($operation) {
+            $this->charterPaymentOperationService->markConfirmedNotChargeable($operation, $evidence);
+
+            return;
+        }
+
+        // Legacy payment rows can be released only after Stripe has confirmed expiry.
+        $payment->forceFill([
+            'status' => 'cancelled',
+            'failure_reason' => $evidence,
+        ])->save();
+    }
+
+    private function retrievePaymentIntent(string $paymentIntentId): object
+    {
+        Stripe::setApiKey((string) config('services.stripe.secret'));
+
+        return PaymentIntent::retrieve($paymentIntentId);
+    }
+
+    private function synchronizeCharterOperationState(
+        \App\Modelos\CharterPaymentOperation $operation,
+        SolicitudVuelo $flightRequest,
+        Reserva $reservation,
+        float $amount,
+        array $pricingBreakdown,
+    ): void {
+        DB::transaction(function () use ($operation, $flightRequest, $reservation, $amount, $pricingBreakdown) {
+            $channel = $operation->channel === 'checkout' ? 'stripe_checkout' : 'card';
+            $flightRequest->newQuery()->whereKey($flightRequest->id)->update([
+                'payment_method' => $channel,
+                'payment_status' => 'pending',
+                'stripe_checkout_session_id' => $operation->stripe_checkout_session_id,
+                'stripe_payment_intent_id' => $operation->stripe_payment_intent_id,
+                'workflow_status' => 'pago pendiente',
+                'status' => 'reserved',
+                'final_price' => $amount,
+                'pricing_context' => json_encode($this->mergeFlightRequestPricingContext($flightRequest, $pricingBreakdown)),
+                'updated_at' => now(),
+            ]);
+            $reservation->newQuery()->whereKey($reservation->id)->update([
+                'status' => 'pending_payment',
+                'total_amount' => $amount,
+                'currency' => $reservation->currency ?: ($flightRequest->currency ?: 'USD'),
+                'updated_at' => now(),
+            ]);
+        }, 3);
+    }
+
     private function finalizePendingStoredStripePayment(Pago $payment): void
     {
         $payment->loadMissing(['reservation.latestPayment', 'flightRequest']);
@@ -1117,11 +1295,25 @@ class StripePagoControlador extends ControladorBase
         try {
             $reservation = $this->commercialSnapshotService->persistIfMissing($reservation);
         } catch (RuntimeException) {
-            abort(409, 'El snapshot comercial de la reserva no superó la validación de integridad.');
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code' => 'INVALID_COMMERCIAL_SNAPSHOT',
+                'blocking_reasons' => ['COMMERCIAL_SNAPSHOT_INVALID'],
+                'message' => 'El snapshot comercial de la reserva no superó la validación de integridad.',
+            ], 409));
         }
 
         $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
         if (! $authorization['authorized']) {
+            if (in_array('FINANCIAL_REVIEW_REQUIRED', $authorization['blocking_reasons'], true)) {
+                throw new HttpResponseException(response()->json([
+                    'success' => false,
+                    'code' => 'FINANCIAL_REVIEW_REQUIRED',
+                    'blocking_reasons' => $authorization['blocking_reasons'],
+                    'message' => 'La operación financiera requiere revisión antes de aceptar otro pago.',
+                ], 409));
+            }
+
             $message = in_array('AIRCRAFT_NOT_AVAILABLE', $authorization['blocking_reasons'], true)
                 ? 'La aeronave seleccionada ya no está disponible.'
                 : 'La reserva todavía no cumple los requisitos para pagar.';

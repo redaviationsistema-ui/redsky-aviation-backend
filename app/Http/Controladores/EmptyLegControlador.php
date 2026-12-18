@@ -213,6 +213,12 @@ class EmptyLegControlador extends ControladorBase
         } else {
             $data['provider_id'] = $leg->provider_id;
             $data['publication']['allowed_actions'] = $this->emptyLegs->allowedActions($leg);
+            if ($publication->archived_at) {
+                $blockedReason = $this->emptyLegs->permanentDeletionBlockReason($leg, $publication);
+                if ($blockedReason !== null) {
+                    $data['publication']['blocked_actions'] = ['force_delete' => $blockedReason];
+                }
+            }
             $data['publication']['cancelled_at'] = $publication->cancelled_at?->toISOString();
             $data['publication']['cancellation_reason'] = $publication->cancellation_reason;
         }

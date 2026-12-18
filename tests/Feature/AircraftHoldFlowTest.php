@@ -14,6 +14,7 @@ use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
+use App\Servicios\Reservas\CommercialSnapshotService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use ReflectionMethod;
 use Tests\TestCase;
@@ -558,11 +559,16 @@ class AircraftHoldFlowTest extends TestCase
 
         [$client, $token, $quote, $aircraft, $flightRequest] = $this->createAcceptedQuoteContext('XA-HOLD12A');
         $reservation = $this->createPendingReservation($client, $quote, $aircraft, $flightRequest);
+        $reservation = app(CommercialSnapshotService::class)->persistIfMissing($reservation->loadMissing(['flightRequest', 'quote']));
 
         ContratoReserva::query()->create([
             'reservation_id' => $reservation->id,
             'contract_code' => 'CTR-HOLD-'.uniqid(),
             'status' => 'completed',
+            'terms_snapshot' => [
+                ...$reservation->commercial_snapshot,
+                'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash,
+            ],
             'docusign_status' => 'completed',
             'signed_pdf_path' => 'contracts/reservations/test.pdf',
             'signed_at' => now(),

@@ -279,7 +279,7 @@ class Usuario extends Authenticatable implements MustVerifyEmail
 
     public function effectiveRole(): string
     {
-        return $this->primaryRoleCode() ?: ($this->operational_role ?: $this->role);
+        return $this->primaryRoleCode() ?: ($this->operational_role ?: $this->role ?: '');
     }
 
     public function isRole(string ...$roles): bool

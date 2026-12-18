@@ -1,0 +1,70 @@
+<?php
+
+namespace Tests\Support;
+
+use RuntimeException;
+
+final class TestDatabaseIsolationGuard
+{
+    /** @return 'sqlite'|'pgsql'|'phase-g-pgsql' */
+    public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null): string
+    {
+        if ($environment !== 'testing') {
+            throw new RuntimeException('Tests blocked: APP_ENV must be testing.');
+        }
+
+        foreach (['pgsql', 'mysql', 'sqlsrv'] as $name) {
+            if (filled(data_get($configuration, "connections.{$name}.url"))) {
+                throw new RuntimeException('Tests blocked: database connection URLs are not allowed.');
+            }
+        }
+
+        $driver = (string) data_get($configuration, 'default');
+        if ($driver === 'sqlite'
+            && data_get($configuration, 'connections.sqlite.database') === ':memory:'
+            && blank(data_get($configuration, 'connections.sqlite.url'))) {
+            return 'sqlite';
+        }
+
+        $host = explode(';', (string) data_get($configuration, 'connections.pgsql.host', ''))[0];
+        $allowedPostgres = $isolatedFlag === '1'
+            && $driver === 'pgsql'
+            && blank(data_get($configuration, 'connections.pgsql.url'))
+            && $host === '127.0.0.1'
+            && (string) data_get($configuration, 'connections.pgsql.port') === '55433'
+            && data_get($configuration, 'connections.pgsql.database') === 'skygroup_a1_charter_test_fresh'
+            && data_get($configuration, 'connections.pgsql.username') === 'skygroup_a1_test';
+
+        if ($allowedPostgres) {
+            return 'pgsql';
+        }
+
+        $allowedPhaseGPostgres = $phaseGFlag === '1'
+            && $driver === 'pgsql'
+            && blank(data_get($configuration, 'connections.pgsql.url'))
+            && $host === '/tmp/phase_g_uber_20261217_socket'
+            && (string) data_get($configuration, 'connections.pgsql.port') === '55434'
+            && in_array(data_get($configuration, 'connections.pgsql.database'), [
+                'phase_g_empty_legs_concurrency', 'phase_g_full_regression', 'phase_g_laravel_regression', 'phase_g_original_migrations',
+            ], true)
+            && data_get($configuration, 'connections.pgsql.username') === 'phase_g_test';
+
+        if ($allowedPhaseGPostgres) {
+            return 'phase-g-pgsql';
+        }
+
+        $allowedPhaseG2Postgres = $phaseGFlag === '2'
+            && $driver === 'pgsql'
+            && blank(data_get($configuration, 'connections.pgsql.url'))
+            && $host === '/tmp/phase_g2_uber_20261218_socket'
+            && (string) data_get($configuration, 'connections.pgsql.port') === '55435'
+            && in_array(data_get($configuration, 'connections.pgsql.database'), ['phase_g2_laravel', 'phase_g2_laravel_clean', 'phase_g2_portal_verify', 'phase_g2_ui', 'phase_g2_final_regression', 'phase_g2_final_regression_20261218'], true)
+            && data_get($configuration, 'connections.pgsql.username') === 'phase_g2_test';
+
+        if ($allowedPhaseG2Postgres) {
+            return 'phase-g2-pgsql';
+        }
+
+        throw new RuntimeException('Tests blocked: effective database target is not an explicitly authorized isolated target.');
+    }
+}

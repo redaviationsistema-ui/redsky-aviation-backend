@@ -36,9 +36,14 @@ class EmptyLegConcurrencyTest extends TestCase
         }
         config(['empty_legs.bookings_enabled' => true]);
 
-        $target = DB::selectOne('select current_database() as name, inet_server_addr() is null as socket');
+        $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, inet_server_addr() is null as socket');
         $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
         $this->assertSame($expectedDatabase, $target->name);
+        if ($expectedDatabase === 'phase_g_empty_legs_concurrency') {
+            $this->assertSame('phase_g_test', $target->user_name);
+            $this->assertSame(55434, (int) $target->port);
+            $this->assertSame('/tmp/phase_g_uber_20261217_pgdata', $target->data_directory);
+        }
         $this->assertTrue($target->socket);
         $this->assertTrue(app()->environment('testing'));
     }

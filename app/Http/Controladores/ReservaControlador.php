@@ -691,18 +691,24 @@ class ReservaControlador extends ControladorBase
         $currentContractStatus = strtolower(trim((string) ($contract->status ?? '')));
 
         if (in_array($currentDocuSignStatus, ['completed', 'declined', 'voided', 'error'], true) &&
-            in_array($currentContractStatus, ['completed', 'signed'], true)) {
+            in_array($currentContractStatus, ['completed', 'signed'], true)
+            && filled($contract->signed_pdf_path)) {
             return;
         }
 
         try {
-            $remoteStatus = $docuSignServicio->obtenerEstadoEnvelope((string) $contract->docusign_envelope_id);
-
-            if ($remoteStatus !== '' && $remoteStatus !== $currentDocuSignStatus) {
-                $contract->update(['docusign_status' => $remoteStatus]);
-            }
-
+            $envelopeId = (string) $contract->docusign_envelope_id;
+            $remoteStatus = $docuSignServicio->obtenerEstadoEnvelope($envelopeId);
             if ($remoteStatus !== 'completed') {
+                DB::transaction(function () use ($contract, $envelopeId, $remoteStatus, $currentDocuSignStatus): void {
+                    $reservation = Reserva::query()->whereKey($contract->reservation_id)->lockForUpdate()->first();
+                    $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->first();
+                    if (! $reservation || ! $locked || ! hash_equals((string) $locked->docusign_envelope_id, $envelopeId)) return;
+                    $incoming = strtolower(trim((string) $remoteStatus));
+                    if ($incoming === '' || $locked->completed_at || strtolower((string) $locked->docusign_status) === 'completed') return;
+                    if ($this->isContractStatusRegression(strtolower((string) $locked->docusign_status), $incoming)) return;
+                    $locked->update(['docusign_status' => $incoming]);
+                }, 3);
                 return;
             }
 
@@ -710,18 +716,44 @@ class ReservaControlador extends ControladorBase
                 return;
             }
 
-            $signedPdf = $docuSignServicio->descargarPdfCombinado((string) $contract->docusign_envelope_id);
-            $signedPdfPath = $contratoPdfServicio->guardarPdfFirmado(
-                (int) $contract->reservation_id,
-                (string) $contract->docusign_envelope_id,
-                $signedPdf
+            $verified = filled($contract->signer_email) && filled($contract->client_user_id)
+                && $docuSignServicio->verificarEnvelopeCompletado(
+                $envelopeId,
+                (string) $contract->signer_email,
+                (string) $contract->client_user_id,
             );
+            if (! $verified) {
+                $contratoReservaServicio->registrarInconsistenciaDocuSign($contract,
+                    'contract_docusign_signer_verification_failed', [
+                        'source' => 'status_poll',
+                        'expected_signer_email_hash' => hash('sha256', strtolower((string) $contract->signer_email)),
+                    ]);
+                return;
+            }
+
+            $signedPdfPath = $contract->signed_pdf_path;
+            if (blank($signedPdfPath)) {
+                try {
+                    $signedPdf = $docuSignServicio->descargarPdfCombinado($envelopeId);
+                    if (! str_starts_with($signedPdf, '%PDF-')) throw new RuntimeException('DocuSign devolvió un documento que no es PDF.');
+                    $signedPdfPath = $contratoPdfServicio->guardarPdfFirmado(
+                        (int) $contract->reservation_id, $envelopeId, $signedPdf
+                    );
+                } catch (Throwable $pdfException) {
+                    $signedPdfPath = null;
+                    Log::warning('La firma DocuSign fue verificada pero el PDF firmado aún no está disponible.', [
+                        'contract_id' => $contract->id, 'envelope_id' => $envelopeId,
+                        'message' => $pdfException->getMessage(),
+                    ]);
+                }
+            }
 
             $termsSnapshot = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
             $termsSnapshot['docusign'] = [
                 'completed_via' => 'status_poll',
-                'status' => $remoteStatus,
+                'status' => 'completed',
                 'completed_at' => now()->toIso8601String(),
+                'signed_pdf_status' => filled($signedPdfPath) ? 'available' : 'pending_retrieval',
             ];
 
             $contratoReservaServicio->registrarFirma(
@@ -730,7 +762,8 @@ class ReservaControlador extends ControladorBase
                 $contract->reservation->client,
                 $termsSnapshot,
                 $signedPdfPath,
-                $remoteStatus
+                'completed',
+                $envelopeId,
             );
         } catch (Throwable $exception) {
             Log::warning('No fue posible reconciliar el contrato con DocuSign al consultar estado.', [
@@ -739,6 +772,14 @@ class ReservaControlador extends ControladorBase
                 'message' => $exception->getMessage(),
             ]);
         }
+    }
+
+    private function isContractStatusRegression(string $current, string $incoming): bool
+    {
+        $rank = ['draft' => 0, 'created' => 1, 'sent' => 2, 'delivered' => 3,
+            'signed' => 4, 'declined' => 4, 'voided' => 4, 'expired' => 4, 'error' => 4, 'completed' => 5];
+        if ($current === 'completed') return $incoming !== 'completed';
+        return isset($rank[$current], $rank[$incoming]) && $rank[$incoming] < $rank[$current];
     }
 
     public function downloadSignedContractPdf(Request $request, ContratoReserva $contract)
@@ -794,13 +835,7 @@ class ReservaControlador extends ControladorBase
         $reservation = Reserva::query()->findOrFail($this->normalizeReservationIdentifier($reservation));
         $this->authorizeReservationClient($request, $reservation);
 
-        // Lock the parent even when no contract exists yet. Do not retry a
-        // transaction containing an external envelope creation automatically.
-        return DB::transaction(function () use ($request, $reservation, $docuSignServicio, $contratoPdfServicio) {
-            $lockedReservation = Reserva::query()->lockForUpdate()->findOrFail($reservation->id);
-
-            return $this->performEmbeddedSigning($request, $lockedReservation, $docuSignServicio, $contratoPdfServicio);
-        });
+        return $this->performEmbeddedSigning($request, $reservation, $docuSignServicio, $contratoPdfServicio);
     }
 
     private function performEmbeddedSigning(
@@ -1053,64 +1088,119 @@ class ReservaControlador extends ControladorBase
         );
 
         try {
-            $signing = DB::transaction(function () use ($contract, $docuSignServicio, $contratoPdfServicio, $pdfRelativePath, $returnUrl, $shouldRegenerate) {
-                $lockedContract = ContratoReserva::query()->lockForUpdate()->findOrFail($contract->id);
-                $docusignStatus = strtolower(trim((string) $lockedContract->docusign_status));
+            $creation = DB::transaction(function () use ($reservation, $contract, $shouldRegenerate, $pdfRelativePath) {
+                Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+                $lockedContract = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+                $status = strtolower(trim((string) $lockedContract->docusign_status));
                 $envelopeId = trim((string) $lockedContract->docusign_envelope_id);
-
-                if ($docusignStatus === 'completed' || $lockedContract->completed_at) {
+                if ($status === 'completed' || $lockedContract->completed_at) {
                     throw new RuntimeException('El contrato ya fue completado y no puede generar otro envelope.');
                 }
-
-                if ($envelopeId !== '' && in_array($docusignStatus, ['created', 'sent', 'delivered', 'signing'], true)) {
-                    return [
-                        'contract' => $lockedContract,
-                        'envelope_id' => $envelopeId,
-                        'signing_url' => $docuSignServicio->crearRecipientView(
-                            $envelopeId,
-                            (string) $lockedContract->signer_name,
-                            (string) $lockedContract->signer_email,
-                            (string) $lockedContract->client_user_id,
-                            $returnUrl
-                        ),
-                    ];
+                if ($envelopeId !== '' && in_array($status, ['created', 'sent', 'delivered', 'signing'], true)) {
+                    return ['reuse' => true, 'contract' => $lockedContract, 'envelope_id' => $envelopeId];
                 }
-
-                if ($envelopeId !== '' && in_array($docusignStatus, ['voided', 'expired', 'error', 'declined'], true) && ! $shouldRegenerate) {
+                if ($envelopeId !== '' && in_array($status, ['voided', 'expired', 'error', 'declined'], true) && ! $shouldRegenerate) {
                     throw new RuntimeException('El envelope anterior ya no es vigente; solicita una regeneración explícita.');
                 }
 
-                $envelopeId = $docuSignServicio->crearEnvelopeParaFirmaEmbebida(
-                    $contratoPdfServicio->rutaAbsoluta($pdfRelativePath),
-                    (string) $lockedContract->signer_name,
-                    (string) $lockedContract->signer_email,
-                    (string) $lockedContract->client_user_id
-                );
+                $terms = is_array($lockedContract->terms_snapshot) ? $lockedContract->terms_snapshot : [];
+                $docusign = (array) ($terms['docusign'] ?? []);
+                $startedAt = ! empty($docusign['envelope_creation_started_at'])
+                    ? \Illuminate\Support\Carbon::parse($docusign['envelope_creation_started_at']) : null;
+                $existingTransactionId = trim((string) ($docusign['envelope_transaction_id'] ?? ''));
+                if ($status === 'creating' && $startedAt?->gt(now()->subSeconds(45))) {
+                    return ['in_progress' => true, 'contract' => $lockedContract];
+                }
 
-
-                $lockedContract->update([
-                    'status' => 'sent',
-                    'docusign_envelope_id' => $envelopeId,
-                    'docusign_status' => 'sent',
-                    'contract_pdf_path' => $pdfRelativePath,
-                    'document_url' => $pdfRelativePath,
-                    'generated_at' => $lockedContract->generated_at ?: now(),
-                    'sent_at' => now(),
-                ]);
-
-                return [
-                    'contract' => $lockedContract->fresh(),
-                    'envelope_id' => $envelopeId,
-                    'signing_url' => null,
+                $generation = max(1, (int) ($docusign['envelope_generation'] ?? 0));
+                if ($status !== 'creating') {
+                    $generation = max($generation, count((array) ($terms['contract_history'] ?? [])) + 1);
+                    $existingTransactionId = hash('sha256', 'charter-contract:'.$lockedContract->id.':'.$generation);
+                } elseif ($existingTransactionId === '') {
+                    $existingTransactionId = hash('sha256', 'charter-contract:'.$lockedContract->id.':'.$generation);
+                }
+                $terms['docusign'] = [
+                    ...$docusign,
+                    'envelope_generation' => $generation,
+                    'envelope_transaction_id' => $existingTransactionId,
+                    'envelope_creation_started_at' => now()->toIso8601String(),
+                    'pdf_path_for_envelope' => $pdfRelativePath,
                 ];
-            });
-            if ($signing['signing_url'] === null) {
-                $signing['signing_url'] = $docuSignServicio->crearRecipientView(
-                    $signing['envelope_id'], (string) $signing['contract']->signer_name,
-                    (string) $signing['contract']->signer_email, (string) $signing['contract']->client_user_id, $returnUrl,
-                );
+                $lockedContract->forceFill([
+                    'status' => 'generated',
+                    'docusign_status' => 'creating',
+                    'docusign_envelope_id' => null,
+                    'terms_snapshot' => $terms,
+                ])->save();
+
+                return ['reuse' => false, 'contract' => $lockedContract->fresh(),
+                    'transaction_id' => $existingTransactionId, 'pdf_path' => $pdfRelativePath];
+            }, 3);
+
+            if (! empty($creation['in_progress'])) {
+                return response()->json(['success' => false, 'code' => 'DOCUSIGN_ENVELOPE_CREATION_IN_PROGRESS'], 409);
             }
-        } catch (RuntimeException $exception) {
+
+            if (! empty($creation['reuse'])) {
+                $signing = [
+                    'contract' => $creation['contract'],
+                    'envelope_id' => $creation['envelope_id'],
+                    'signing_url' => $docuSignServicio->crearRecipientView(
+                        (string) $creation['envelope_id'], (string) $creation['contract']->signer_name,
+                        (string) $creation['contract']->signer_email, (string) $creation['contract']->client_user_id, $returnUrl,
+                    ),
+                ];
+            } else {
+                // This network request runs after the SQL transaction has committed.
+                $envelopeId = $docuSignServicio->crearEnvelopeParaFirmaEmbebida(
+                    $contratoPdfServicio->rutaAbsoluta((string) $creation['pdf_path']),
+                    (string) $creation['contract']->signer_name,
+                    (string) $creation['contract']->signer_email,
+                    (string) $creation['contract']->client_user_id,
+                    (string) $creation['transaction_id'],
+                );
+                $storedContract = DB::transaction(function () use ($reservation, $creation, $envelopeId) {
+                    Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+                    $lockedContract = ContratoReserva::query()->whereKey($creation['contract']->id)->lockForUpdate()->firstOrFail();
+                    $terms = is_array($lockedContract->terms_snapshot) ? $lockedContract->terms_snapshot : [];
+                    if (! hash_equals((string) data_get($terms, 'docusign.envelope_transaction_id'), (string) $creation['transaction_id'])) {
+                        throw new RuntimeException('La identidad de la solicitud de envelope cambió antes de persistir la respuesta.');
+                    }
+                    $lockedContract->forceFill([
+                        'status' => 'sent', 'docusign_status' => 'sent',
+                        'docusign_envelope_id' => $envelopeId,
+                        'contract_pdf_path' => $creation['pdf_path'],
+                        'document_url' => $creation['pdf_path'],
+                        'generated_at' => $lockedContract->generated_at ?: now(),
+                        'sent_at' => now(),
+                    ])->save();
+                    return $lockedContract->fresh();
+                }, 3);
+                // Recipient view is also an external call and is deliberately outside locks.
+                $signing = [
+                    'contract' => $storedContract,
+                    'envelope_id' => $envelopeId,
+                    'signing_url' => $docuSignServicio->crearRecipientView(
+                        $envelopeId, (string) $storedContract->signer_name,
+                        (string) $storedContract->signer_email, (string) $storedContract->client_user_id, $returnUrl,
+                    ),
+                ];
+            }
+        } catch (Throwable $exception) {
+            try {
+                DB::transaction(function () use ($reservation, $contract, $exception): void {
+                    Reserva::query()->whereKey($reservation->id)->lockForUpdate()->first();
+                    $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->first();
+                    if (! $locked || strtolower((string) $locked->docusign_status) !== 'creating') return;
+                    $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+                    $terms['docusign']['envelope_creation_error'] = mb_substr($exception->getMessage(), 0, 200);
+                    $locked->forceFill(['terms_snapshot' => $terms])->save();
+                }, 3);
+            } catch (Throwable $auditException) {
+                Log::warning('No fue posible guardar el resultado del intento DocuSign.', [
+                    'contract_id' => $contract->id, 'message' => $auditException->getMessage(),
+                ]);
+            }
             return response()->json([
                 'success' => false,
                 'message' => $exception->getMessage(),
@@ -1343,6 +1433,25 @@ class ReservaControlador extends ControladorBase
             return $existing;
         }
 
+        $existingTerms = is_array($existing?->terms_snapshot) ? $existing->terms_snapshot : [];
+        $previousVersions = (array) ($existingTerms['contract_history'] ?? []);
+        $previousEnvelopeIds = array_values(array_unique(array_filter([
+            ...((array) data_get($existingTerms, 'docusign.previous_envelope_ids', [])),
+            $existing?->docusign_envelope_id,
+        ], fn ($id) => is_string($id) && trim($id) !== '')));
+        if ($existing && $regenerate && filled($existing->docusign_envelope_id)) {
+            $previousVersions[] = [
+                'envelope_id' => (string) $existing->docusign_envelope_id,
+                'docusign_status' => (string) $existing->docusign_status,
+                'contract_pdf_path' => $existing->contract_pdf_path,
+                'signed_pdf_path' => $existing->signed_pdf_path,
+                'terms_snapshot' => $existingTerms,
+                'generated_at' => $existing->generated_at?->toIso8601String(),
+                'sent_at' => $existing->sent_at?->toIso8601String(),
+                'archived_at' => now()->toIso8601String(),
+            ];
+        }
+
         $payload = [
             'contract_code' => $existing?->contract_code ?? 'CTR-'.now()->format('ymd').'-'.Str::upper(Str::random(6)),
             'status' => 'generated',
@@ -1351,7 +1460,10 @@ class ReservaControlador extends ControladorBase
             'signed_at' => null,
             'terms_snapshot' => [
                 ...($reservation->commercial_snapshot ?? []),
+                'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash,
                 'reservation_code' => $reservation->reservation_code,
+                'contract_history' => $previousVersions,
+                'docusign' => ['previous_envelope_ids' => $previousEnvelopeIds],
                 'conditions' => [
                     'Pago requerido antes de confirmacion final.',
                     'Operacion sujeta a condiciones de seguridad y slot.',
@@ -1359,6 +1471,14 @@ class ReservaControlador extends ControladorBase
                 ],
             ],
         ];
+
+        if ($existing && $regenerate) {
+            $payload['contract_pdf_path'] = null;
+            $payload['document_url'] = null;
+            $payload['docusign_envelope_id'] = null;
+            $payload['sent_at'] = null;
+            $payload['signed_pdf_path'] = null;
+        }
 
         if ($existing) {
             $existing->update($payload);

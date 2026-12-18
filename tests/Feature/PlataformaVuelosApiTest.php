@@ -1527,7 +1527,6 @@ class PlataformaVuelosApiTest extends TestCase
         $response = $this->withToken($adminToken)
             ->putJson("/api/v1/admin/requests/{$flightRequest->id}/workflow", [
                 'workflow_status' => 'flight_confirmed',
-                'payment_status' => 'Pagado',
                 'contract_status' => 'signed',
                 'notes' => 'Presentacion 15:00',
             ])

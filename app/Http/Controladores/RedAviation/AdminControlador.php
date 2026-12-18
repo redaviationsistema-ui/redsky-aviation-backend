@@ -2479,6 +2479,22 @@ class AdminControlador extends ControladorBase
 
     public function updateRequestWorkflow(Request $request, SolicitudVuelo $flightRequest)
     {
+        $this->rejectForbiddenPayloadFields($request, ['payment_order', 'paid_at', 'stripe_payment_intent_id', 'stripe_checkout_session_id'], 'Los estados financieros requieren sus flujos verificados.');
+        $requestedPaymentStatus = $request->input('payment_status');
+        if ($requestedPaymentStatus !== null && $requestedPaymentStatus !== '') {
+            $priorReservation = Reserva::query()->where('flight_request_id', $flightRequest->id)->latest('id')->first();
+            $normalizedPaymentStatus = is_string($requestedPaymentStatus)
+                ? $this->normalizeWorkflowPaymentStatus($requestedPaymentStatus)
+                : null;
+            abort_if($normalizedPaymentStatus !== 'pending'
+                || strtolower((string) $flightRequest->payment_status) === 'paid'
+                || ($priorReservation && $priorReservation->payments()->where('status', 'paid')->exists()),
+                422, 'financial_confirmation_requires_payment_workflow');
+        }
+        $financialState = Str::lower(trim((string) $request->input('workflow_status')));
+        $financialStatus = Str::lower(trim((string) $request->input('status')));
+        abort_if(in_array($financialState, ['pago confirmado', 'payment confirmed', 'payment_confirmed'], true)
+            || in_array($financialStatus, ['paid', 'pago confirmado', 'payment confirmed', 'payment_confirmed', 'confirmed'], true), 422, 'financial_confirmation_requires_payment_workflow');
         $data = $request->validate([
             'status' => ['nullable', 'string', 'max:120'],
             'workflow_status' => ['nullable', 'string', 'max:120'],

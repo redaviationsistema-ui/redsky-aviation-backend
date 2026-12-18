@@ -41,6 +41,9 @@ class AvailabilityBlockAuditTest extends TestCase
                 'object' => (object) [
                     'id' => 'ch_refund_001',
                     'payment_intent' => 'pi_paid_001',
+                    'amount' => 1599000,
+                    'amount_refunded' => 1599000,
+                    'currency' => 'usd',
                     'metadata' => (object) [
                         'flight_request_id' => (string) $flightRequest->id,
                     ],
@@ -91,6 +94,7 @@ class AvailabilityBlockAuditTest extends TestCase
                     'payment_intent' => 'pi_paid_001',
                     'amount' => 1599000,
                     'amount_refunded' => 400000,
+                    'currency' => 'usd',
                     'metadata' => (object) [
                         'flight_request_id' => (string) $flightRequest->id,
                     ],

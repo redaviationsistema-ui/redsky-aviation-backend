@@ -8,6 +8,23 @@ use App\Http\Controladores\RedAviation\FlightMembershipAdminControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/charter-financial-capabilities', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'capabilities']);
+    Route::get('/reservations/{reservation}/financial-summary', [\App\Http\Controladores\CharterFinancialSummaryAdminControlador::class, 'show'])->middleware('charter.financial-admin');
+    Route::get('/charter-finance/reservations', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'index'])->middleware('charter.financial-admin');
+    Route::get('/charter-finance/indicators', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'indicators'])->middleware('charter.financial-admin');
+    Route::get('/charter-finance/transactions', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'transactions'])->middleware('charter.financial-admin');
+    Route::get('/charter-finance/reservations/{reservation}', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'summary'])->middleware('charter.financial-admin');
+    Route::get('/charter-finance/reservations/{reservation}/contract-pdf', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'contractPdf'])->middleware('charter.financial-admin:contract_document');
+    Route::get('/charter-finance/refunds', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'refunds'])->middleware('charter.financial-admin:refund_view');
+    Route::post('/charter-finance/exceptions/{exception}/resolve', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'resolveException'])->middleware('charter.financial-admin:reconciliation');
+    Route::get('/charter-finance/audit', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'audit'])->middleware('charter.financial-admin:audit');
+    Route::post('/charter-finance/payments/{payment}/refunds', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'requestRefund'])->middleware('charter.financial-admin:refund');
+    Route::post('/charter-finance/payments/{payment}/manual-refunds', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'requestManualRefund'])->middleware('charter.financial-admin:manual_refund');
+    Route::get('/charter-finance/refunds/{refund}/evidence', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'refundEvidence'])->middleware('charter.financial-admin:manual_refund');
+    Route::get('/reservations/{reservation}/manual-payment-authorization', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'authorization'])->middleware('charter.financial-admin');
+    Route::post('/reservations/{reservation}/manual-payments', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'store'])->middleware('charter.financial-admin:manual_payment');
+    Route::get('/manual-charter-payments', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'index'])->middleware('charter.financial-admin');
+    Route::get('/manual-charter-payments/{receipt}/evidence', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'downloadEvidence'])->middleware('charter.financial-admin:evidence');
     Route::post('/users/{user}/identity-review', [\App\Http\Controladores\AdminIdentityReviewControlador::class, 'reviewIdentity']);
     Route::post('/users/{user}/identity-evidence', [\App\Http\Controladores\AdminIdentityReviewControlador::class, 'evidence']);
     Route::post('/users/{user}/crew-review', [\App\Http\Controladores\AdminIdentityReviewControlador::class, 'reviewCrew']);

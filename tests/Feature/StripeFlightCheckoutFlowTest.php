@@ -6,6 +6,7 @@ use App\Modelos\Aeronave;
 use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\ContratoReserva;
 use App\Modelos\Cotizacion;
+use App\Modelos\CharterPaymentOperation;
 use App\Modelos\Pago;
 use App\Modelos\Proveedor;
 use App\Modelos\Reserva;
@@ -13,7 +14,10 @@ use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Mockery;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use Stripe\Checkout\Session as StripeCheckoutSession;
 use Stripe\PaymentIntent as StripePaymentIntent;
@@ -41,6 +45,13 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $sessionAlias
             ->shouldReceive('create')
             ->once()
+            ->with(Mockery::on(function (array $parameters) use ($context): bool {
+                return data_get($parameters, 'line_items.0.price_data.unit_amount') === 1599000
+                    && CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->where('state', 'creating')->exists()
+                    && Pago::query()->where('reservation_id', $context['reservation']->id)->count() === 1;
+            }), Mockery::on(function (array $options): bool {
+                return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
+            }))
             ->andReturn((object) [
                 'id' => 'cs_test_reservation_create',
                 'url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_create',
@@ -48,11 +59,14 @@ class StripeFlightCheckoutFlowTest extends TestCase
 
         $response = $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->withHeader('Idempotency-Key', 'client-controlled-key-one')
             ->postJson('/api/v1/cliente/stripe/checkout/create', [
                 'flight_request_id' => $context['flightRequest']->id,
                 'contact_email' => $context['user']->email,
                 'success_url' => 'https://example.com/success',
                 'cancel_url' => 'https://example.com/cancel',
+                'amount' => 1,
+                'currency' => 'CAD',
             ]);
 
         $response
@@ -80,6 +94,460 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'status' => 'pending',
             'stripe_checkout_session_id' => 'cs_test_reservation_create',
         ]);
+        $this->assertSame(1, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertDatabaseHas('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+            'channel' => 'checkout',
+            'state' => 'pending',
+            'stripe_checkout_session_id' => 'cs_test_reservation_create',
+        ]);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_uncertain_checkout_recovers_with_same_server_key_and_single_payment_row(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $keys = [];
+        $attempt = 0;
+        Mockery::mock('alias:Stripe\\Checkout\\Session')
+            ->shouldReceive('create')
+            ->twice()
+            ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$keys): bool {
+                $keys[] = $options['idempotency_key'] ?? null;
+                return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
+            }))
+            ->andReturnUsing(function () use (&$attempt) {
+                $attempt++;
+                if ($attempt === 1) {
+                    throw new \RuntimeException('Simulated timeout after request dispatch.');
+                }
+
+                return (object) [
+                    'id' => 'cs_test_recovered_operation',
+                    'url' => 'https://checkout.stripe.com/c/pay/cs_test_recovered_operation',
+                ];
+            });
+
+        $payload = [
+            'flight_request_id' => $context['flightRequest']->id,
+            'success_url' => 'https://example.test/success',
+            'cancel_url' => 'https://example.test/cancel',
+        ];
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->withHeader('Idempotency-Key', 'client-key-first')
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'PAYMENT_OPERATION_UNCERTAIN');
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->withHeader('Idempotency-Key', 'different-client-key')
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertOk()
+            ->assertJsonPath('checkout_session_id', 'cs_test_recovered_operation');
+
+        self::assertCount(2, $keys);
+        self::assertSame($keys[0], $keys[1]);
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertDatabaseHas('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+            'state' => 'pending',
+            'stripe_checkout_session_id' => 'cs_test_recovered_operation',
+            'generation' => 1,
+        ]);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_stale_uncertain_checkout_is_blocked_after_stripe_idempotency_retention_window(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        Mockery::mock('alias:Stripe\\Checkout\\Session')
+            ->shouldReceive('create')->once()
+            ->andThrow(new \RuntimeException('Simulated lost Stripe response.'));
+
+        $payload = [
+            'flight_request_id' => $context['flightRequest']->id,
+            'success_url' => 'https://example.test/success', 'cancel_url' => 'https://example.test/cancel',
+        ];
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertStatus(503);
+        CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->update([
+            'last_attempt_at' => now()->subHours(24),
+        ]);
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'PAYMENT_OPERATION_REQUIRES_RECONCILIATION');
+
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertDatabaseHas('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+            'state' => 'uncertain',
+        ]);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_unidentified_legacy_pending_stripe_payment_blocks_new_charge(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        Pago::query()->create([
+            'user_id' => $context['user']->id,
+            'reservation_id' => $context['reservation']->id,
+            'flight_request_id' => $context['flightRequest']->id,
+            'payment_type' => 'reservation', 'amount' => '15990.00', 'currency' => 'USD',
+            'provider' => 'stripe', 'status' => 'pending',
+        ]);
+        Mockery::mock('alias:Stripe\\PaymentIntent')->shouldNotReceive('create');
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/payment-intent', [
+                'flight_request_id' => $context['flightRequest']->id,
+            ])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'PAYMENT_RECONCILIATION_REQUIRED');
+
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame('pending_payment', $context['reservation']->fresh()->status);
+        self::assertSame('completed', $context['reservation']->fresh()->contract->docusign_status);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_checkout_retry_rotates_key_only_after_stripe_confirms_session_expired(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $idempotencyKeys = [];
+        $checkoutAlias = Mockery::mock('alias:Stripe\\Checkout\\Session');
+        $checkoutAlias->shouldReceive('create')->twice()
+            ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$idempotencyKeys): bool {
+                $idempotencyKeys[] = $options['idempotency_key'] ?? null;
+                return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
+            }))
+            ->andReturn(
+                (object) ['id' => 'cs_test_expiring_a2', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_expiring_a2'],
+                (object) ['id' => 'cs_test_retried_a2', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_retried_a2'],
+            );
+        $checkoutAlias->shouldReceive('retrieve')->once()
+            ->with(Mockery::on(fn (array $parameters): bool => ($parameters['id'] ?? null) === 'cs_test_expiring_a2'))
+            ->andReturn($this->makeExpiredCheckoutSession('cs_test_expiring_a2', (string) $context['flightRequest']->id));
+
+        $payload = [
+            'flight_request_id' => $context['flightRequest']->id,
+            'success_url' => 'https://example.test/success', 'cancel_url' => 'https://example.test/cancel',
+        ];
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertOk()->assertJsonPath('checkout_session_id', 'cs_test_expiring_a2');
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+            ->assertOk()->assertJsonPath('checkout_session_id', 'cs_test_retried_a2');
+
+        self::assertCount(2, $idempotencyKeys);
+        self::assertNotSame($idempotencyKeys[0], $idempotencyKeys[1]);
+        self::assertSame(2, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame(2, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->max('generation'));
+        self::assertSame(2, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertDatabaseHas('payments', [
+            'reservation_id' => $context['reservation']->id,
+            'stripe_checkout_session_id' => 'cs_test_expiring_a2',
+            'status' => 'cancelled',
+        ]);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_payment_intent_uses_server_identity_and_blocks_checkout_until_canceled(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $intent = (object) [
+            'id' => 'pi_test_server_owned_a2',
+            'client_secret' => 'pi_test_server_owned_a2_secret_test',
+            'status' => 'requires_payment_method',
+        ];
+        $intentKeys = [];
+        $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
+        $intentAlias->shouldReceive('create')->once()
+            ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$intentKeys): bool {
+                $intentKeys[] = $options['idempotency_key'] ?? null;
+                return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
+            }))
+            ->andReturn($intent);
+        $intentAlias->shouldReceive('retrieve')->twice()
+            ->with('pi_test_server_owned_a2')
+            ->andReturn($intent);
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+
+        $payload = ['flight_request_id' => $context['flightRequest']->id];
+        $first = $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->withHeader('Idempotency-Key', 'client-key-one')
+            ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
+            ->assertOk()
+            ->assertJsonPath('payment_intent_id', 'pi_test_server_owned_a2');
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->withHeader('Idempotency-Key', 'client-key-two')
+            ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
+            ->assertOk()
+            ->assertJsonPath('payment_intent_id', 'pi_test_server_owned_a2');
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', [
+                ...$payload, 'success_url' => 'https://example.test/success', 'cancel_url' => 'https://example.test/cancel',
+            ])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'PAYMENT_CHANNEL_ALREADY_ACTIVE');
+
+        self::assertCount(1, $intentKeys);
+        self::assertSame(1, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame('pi_test_server_owned_a2_secret_test', $first->json('client_secret'));
+        self::assertNull(data_get(Pago::query()->where('reservation_id', $context['reservation']->id)->first()->gateway_response, 'client_secret'));
+        $operation = CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->firstOrFail();
+        self::assertSame('pi_test_server_owned_a2_secret_test', $operation->client_secret);
+        self::assertNotSame(
+            'pi_test_server_owned_a2_secret_test',
+            DB::table('charter_payment_operations')->where('id', $operation->id)->value('client_secret'),
+        );
+    }
+
+    #[RunInSeparateProcess]
+    public function test_payment_intent_gets_new_generation_only_after_cancellation_is_confirmed(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $keys = [];
+        $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
+        $intentAlias->shouldReceive('create')->twice()
+            ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$keys): bool {
+                $keys[] = $options['idempotency_key'] ?? null;
+                return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
+            }))
+            ->andReturn(
+                (object) ['id' => 'pi_test_cancelled_a2', 'client_secret' => 'pi_test_cancelled_a2_secret'],
+                (object) ['id' => 'pi_test_retried_a2', 'client_secret' => 'pi_test_retried_a2_secret'],
+            );
+        $intentAlias->shouldReceive('retrieve')->once()->with('pi_test_cancelled_a2')->andReturn((object) [
+            'id' => 'pi_test_cancelled_a2', 'status' => 'canceled',
+        ]);
+
+        $payload = ['flight_request_id' => $context['flightRequest']->id];
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
+            ->assertOk()->assertJsonPath('payment_intent_id', 'pi_test_cancelled_a2');
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
+            ->assertOk()->assertJsonPath('payment_intent_id', 'pi_test_retried_a2');
+
+        self::assertCount(2, $keys);
+        self::assertNotSame($keys[0], $keys[1]);
+        self::assertSame(2, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame(2, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->max('generation'));
+        self::assertSame(2, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertDatabaseHas('payments', [
+            'reservation_id' => $context['reservation']->id,
+            'stripe_payment_intent_id' => 'pi_test_cancelled_a2',
+            'status' => 'cancelled',
+        ]);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_financial_review_blocks_payment_intent_and_checkout_before_stripe_creation(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        Pago::query()->create([
+            'user_id' => $context['user']->id,
+            'reservation_id' => $context['reservation']->id,
+            'flight_request_id' => $context['flightRequest']->id,
+            'payment_type' => 'reservation',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'provider' => 'stripe',
+            'status' => 'paid',
+            'stripe_payment_intent_id' => 'pi_partial_review',
+        ]);
+
+        $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
+        $intentAlias->shouldNotReceive('create');
+        $checkoutAlias = Mockery::mock('alias:Stripe\\Checkout\\Session');
+        $checkoutAlias->shouldNotReceive('create');
+
+        foreach ([
+            ['/api/v1/cliente/stripe/payment-intent', []],
+            ['/api/v1/cliente/stripe/checkout/create', [
+                'success_url' => 'https://example.test/success',
+                'cancel_url' => 'https://example.test/cancel',
+            ]],
+        ] as [$path, $extra]) {
+            $this->withHeader('Authorization', 'Bearer '.$context['token'])
+                ->postJson($path, ['flight_request_id' => $context['flightRequest']->id, ...$extra])
+                ->assertStatus(409)
+                ->assertJsonPath('code', 'FINANCIAL_REVIEW_REQUIRED')
+                ->assertJsonFragment(['FINANCIAL_REVIEW_REQUIRED']);
+        }
+
+        $this->assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertSame('pending_payment', $context['reservation']->fresh()->status);
+        $this->assertSame('completed', $context['reservation']->fresh()->contract->docusign_status);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_invalid_commercial_snapshot_blocks_both_stripe_creation_endpoints(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $context['reservation']->update([
+            'commercial_snapshot' => ['total_amount' => '1.00', 'currency' => 'USD'],
+            'commercial_snapshot_hash' => 'invalid-hash',
+        ]);
+
+        Mockery::mock('alias:Stripe\\PaymentIntent')->shouldNotReceive('create');
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+
+        foreach ([
+            ['/api/v1/cliente/stripe/payment-intent', []],
+            ['/api/v1/cliente/stripe/checkout/create', [
+                'success_url' => 'https://example.test/success',
+                'cancel_url' => 'https://example.test/cancel',
+            ]],
+        ] as [$path, $extra]) {
+            $this->withHeader('Authorization', 'Bearer '.$context['token'])
+                ->postJson($path, ['flight_request_id' => $context['flightRequest']->id, ...$extra])
+                ->assertStatus(409)
+                ->assertJsonPath('code', 'INVALID_COMMERCIAL_SNAPSHOT')
+                ->assertJsonPath('blocking_reasons.0', 'COMMERCIAL_SNAPSHOT_INVALID')
+                ->assertJsonPath('message', 'El snapshot comercial de la reserva no superó la validación de integridad.');
+        }
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/pagar', [
+                'transaction_reference' => 'must-not-be-stored',
+            ])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'INVALID_COMMERCIAL_SNAPSHOT')
+            ->assertJsonPath('blocking_reasons.0', 'COMMERCIAL_SNAPSHOT_INVALID');
+
+        $this->assertSame(0, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertSame('pending_payment', $context['reservation']->fresh()->status);
+        $this->assertSame('completed', $context['reservation']->fresh()->contract->docusign_status);
+    }
+
+    public static function financialReviewScenarios(): array
+    {
+        return [
+            'two different paid PaymentIntents' => [[['pi_a', '15990.00', 'USD', 'paid'], ['pi_b', '15990.00', 'USD', 'paid']]],
+            'partial payment' => [[['pi_partial', '100.00', 'USD', 'paid']]],
+            'overpayment' => [[['pi_over', '16000.00', 'USD', 'paid']]],
+            'currency mismatch' => [[['pi_currency', '15990.00', 'MXN', 'paid']]],
+            'missing financial identity' => [[['', '15990.00', 'USD', 'paid']]],
+            'refunded payment' => [[['pi_refunded', '15990.00', 'USD', 'refunded']]],
+            'shared identity with different amounts' => [[['pi_shared_amount', '15990.00', 'USD', 'paid'], ['pi_shared_amount', '100.00', 'USD', 'paid']]],
+            'shared identity with different currencies' => [[['pi_shared_currency', '15990.00', 'USD', 'paid'], ['pi_shared_currency', '15990.00', 'MXN', 'paid']]],
+            'reservation and snapshot currency mismatch' => [[['__reservation_currency_mismatch__', '0.00', 'USD', 'pending']]],
+        ];
+    }
+
+    #[DataProvider('financialReviewScenarios')]
+    #[RunInSeparateProcess]
+    public function test_financial_review_blocks_all_reservation_payment_routes_before_writes(array $records): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+
+        foreach ($records as [$intentId, $amount, $currency, $status]) {
+            if ($intentId === '__reservation_currency_mismatch__') {
+                app(\App\Servicios\Reservas\CommercialSnapshotService::class)->persistIfMissing($context['reservation']->fresh());
+                $context['reservation']->update(['currency' => 'MXN']);
+                continue;
+            }
+            Pago::query()->create([
+                'user_id' => $context['user']->id,
+                'reservation_id' => $context['reservation']->id,
+                'flight_request_id' => $context['flightRequest']->id,
+                'payment_type' => 'reservation',
+                'amount' => $amount,
+                'currency' => $currency,
+                'provider' => 'stripe',
+                'status' => $status,
+                'stripe_payment_intent_id' => $intentId !== '' ? $intentId : null,
+            ]);
+        }
+
+        Mockery::mock('alias:Stripe\\PaymentIntent')->shouldNotReceive('create');
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+        $expectedPayments = Pago::query()->where('reservation_id', $context['reservation']->id)->count();
+        $headers = ['Authorization' => 'Bearer '.$context['token']];
+
+        $this->withHeaders($headers)->postJson('/api/v1/cliente/stripe/payment-intent', [
+            'flight_request_id' => $context['flightRequest']->id,
+        ])->assertStatus(409)->assertJsonPath('code', 'FINANCIAL_REVIEW_REQUIRED')->assertJsonFragment(['FINANCIAL_REVIEW_REQUIRED']);
+
+        $this->withHeaders($headers)->postJson('/api/v1/cliente/stripe/checkout/create', [
+            'flight_request_id' => $context['flightRequest']->id,
+            'success_url' => 'https://example.test/success', 'cancel_url' => 'https://example.test/cancel',
+        ])->assertStatus(409)->assertJsonPath('code', 'FINANCIAL_REVIEW_REQUIRED')->assertJsonFragment(['FINANCIAL_REVIEW_REQUIRED']);
+
+        $this->withHeaders($headers)->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/pagar', [
+            'transaction_reference' => 'client-submitted-reference',
+        ])->assertStatus(409)->assertJsonPath('code', 'FINANCIAL_REVIEW_REQUIRED')->assertJsonFragment(['FINANCIAL_REVIEW_REQUIRED']);
+
+        $this->withHeaders($headers)->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-authorization')
+            ->assertStatus(409)->assertJsonPath('blocking_reasons.0', 'FINANCIAL_REVIEW_REQUIRED');
+
+        $this->assertSame($expectedPayments, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertSame('pending_payment', $context['reservation']->fresh()->status);
+        $this->assertSame('completed', $context['reservation']->fresh()->contract->docusign_status);
+        $this->assertSame('pending', $context['flightRequest']->fresh()->payment_status);
+    }
+
+    #[RunInSeparateProcess]
+    public function test_another_client_cannot_create_intent_or_checkout_for_the_request(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $other = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT, 'status' => 'active']);
+        $otherToken = TokenApi::issue($other, 'other-client-stripe-test');
+
+        Mockery::mock('alias:Stripe\\PaymentIntent')->shouldNotReceive('create');
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+
+        foreach ([
+            ['/api/v1/cliente/stripe/payment-intent', []],
+            ['/api/v1/cliente/stripe/checkout/create', [
+                'success_url' => 'https://example.test/success',
+                'cancel_url' => 'https://example.test/cancel',
+            ]],
+        ] as [$path, $extra]) {
+            $this->withHeader('Authorization', 'Bearer '.$otherToken)
+                ->postJson($path, ['flight_request_id' => $context['flightRequest']->id, ...$extra])
+                ->assertForbidden();
+        }
+
+        $this->assertSame(0, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+        $this->assertSame('pending_payment', $context['reservation']->fresh()->status);
     }
 
     public function test_create_checkout_reuses_existing_pending_session_instead_of_creating_another_one(): void
@@ -598,6 +1066,12 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'total_amount' => 15990,
             'currency' => 'USD',
         ]);
+        $reservation = app(\App\Servicios\Reservas\CommercialSnapshotService::class)->persistIfMissing($reservation);
+        $contractTerms = [
+            ...$reservation->commercial_snapshot,
+            'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash,
+            'conditions' => ['test conditions'],
+        ];
 
         ContratoReserva::query()->create([
             'reservation_id' => $reservation->id,
@@ -606,6 +1080,11 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'docusign_status' => 'completed',
             'signed_at' => now(),
             'completed_at' => now(),
+            'docusign_envelope_id' => 'env-stripe-fixture-'.$reservation->id,
+            'signer_name' => $user->name,
+            'signer_email' => $user->email,
+            'client_user_id' => 'client_'.$reservation->id,
+            'terms_snapshot' => $contractTerms,
         ]);
 
         $token = TokenApi::issue($user, 'test-token');

@@ -9,12 +9,20 @@ use App\Modelos\Operacion;
 use App\Modelos\Pago;
 use App\Modelos\Reserva;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
+use App\Servicios\Pagos\ReservationPaymentAuthorizationService;
+use App\Servicios\Reservas\CommercialSnapshotService;
+use Illuminate\Http\Exceptions\HttpResponseException;
+use RuntimeException;
 use Illuminate\Http\Request;
 use JsonException;
 
 class PagoControlador extends ControladorBase
 {
-    public function __construct(private readonly AircraftAvailabilityService $aircraftAvailabilityService) {}
+    public function __construct(
+        private readonly AircraftAvailabilityService $aircraftAvailabilityService,
+        private readonly ReservationPaymentAuthorizationService $paymentAuthorizationService,
+        private readonly CommercialSnapshotService $commercialSnapshotService,
+    ) {}
 
     public function index(Request $request)
     {
@@ -32,6 +40,27 @@ class PagoControlador extends ControladorBase
         abort_if($reservation->client_id !== $request->user()->id, 403, 'No puedes pagar esta reserva.');
         abort_if(! $this->reservationContractIsSigned($reservation), 409, 'Primero debes firmar el contrato.');
         abort_if(in_array($reservation->status, ['confirmed', 'paid'], true), 409, 'La reserva ya fue confirmada por un evento oficial del sistema.');
+
+        try {
+            $reservation = $this->commercialSnapshotService->persistIfMissing($reservation);
+        } catch (RuntimeException) {
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code' => 'INVALID_COMMERCIAL_SNAPSHOT',
+                'blocking_reasons' => ['COMMERCIAL_SNAPSHOT_INVALID'],
+                'message' => 'El snapshot comercial de la reserva no superó la validación de integridad.',
+            ], 409));
+        }
+
+        $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
+        if (in_array('FINANCIAL_REVIEW_REQUIRED', $authorization['blocking_reasons'], true)) {
+            return response()->json([
+                'success' => false,
+                'code' => 'FINANCIAL_REVIEW_REQUIRED',
+                'blocking_reasons' => $authorization['blocking_reasons'],
+                'message' => 'La operación financiera requiere revisión antes de registrar otro pago.',
+            ], 409);
+        }
 
         $data = $request->validate([
             'payment_method_id' => ['nullable', 'exists:payment_methods,id'],
