@@ -70,3 +70,47 @@ services:
         value: false
       - key: AWS_EC2_METADATA_DISABLED
         value: true
+  # Dedicated, one-shot Empty Legs outbox runner. It invokes only the
+  # notification/outbox command; it does not run schedule:run or financial jobs.
+  # Secrets and database identity are referenced from the API service so they
+  # are not duplicated in this Blueprint.
+  - type: cron
+    name: laravel-empty-leg-outbox
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: php artisan skygroup:process-empty-leg-notifications --limit=100
+    schedule: "* * * * *"
+    envVars:
+      - key: APP_ENV
+        fromService: { name: laravel-api, type: web, envVarKey: APP_ENV }
+      - key: APP_DEBUG
+        fromService: { name: laravel-api, type: web, envVarKey: APP_DEBUG }
+      - key: APP_KEY
+        fromService: { name: laravel-api, type: web, envVarKey: APP_KEY }
+      - key: APP_URL
+        fromService: { name: laravel-api, type: web, envVarKey: APP_URL }
+      - key: DB_CONNECTION
+        fromService: { name: laravel-api, type: web, envVarKey: DB_CONNECTION }
+      - key: DB_URL
+        fromService: { name: laravel-api, type: web, envVarKey: DB_URL }
+      - key: DB_HOST
+        fromService: { name: laravel-api, type: web, envVarKey: DB_HOST }
+      - key: DB_PORT
+        fromService: { name: laravel-api, type: web, envVarKey: DB_PORT }
+      - key: DB_DATABASE
+        fromService: { name: laravel-api, type: web, envVarKey: DB_DATABASE }
+      - key: DB_USERNAME
+        fromService: { name: laravel-api, type: web, envVarKey: DB_USERNAME }
+      - key: DB_PASSWORD
+        fromService: { name: laravel-api, type: web, envVarKey: DB_PASSWORD }
+      - key: DB_SSLMODE
+        fromService: { name: laravel-api, type: web, envVarKey: DB_SSLMODE }
+      - key: FILESYSTEM_DISK
+        fromService: { name: laravel-api, type: web, envVarKey: FILESYSTEM_DISK }
+      - key: EMPTY_LEG_NOTIFICATIONS_ENABLED
+        fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_NOTIFICATIONS_ENABLED }
+      - key: EMPTY_LEG_PUSH_ENABLED
+        fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_PUSH_ENABLED }
+      - key: EMPTY_LEG_EMAIL_ENABLED
+        fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_EMAIL_ENABLED }

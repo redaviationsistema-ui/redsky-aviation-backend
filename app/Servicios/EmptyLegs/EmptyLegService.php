@@ -376,6 +376,7 @@ class EmptyLegService
         }
         if (DB::table('empty_leg_notification_deliveries as deliveries')
             ->join('empty_leg_event_outbox as events', 'events.event_uuid', '=', 'deliveries.event_uuid')
+            ->whereIn('deliveries.status', ['pending', 'processing', 'failed'])
             ->whereNull('deliveries.sent_at')
             ->where(function ($query) use ($leg, $publication) {
                 $query->where(fn ($aggregate) => $aggregate->where('events.aggregate_type', 'empty_leg')->where('events.aggregate_id', $leg->id))

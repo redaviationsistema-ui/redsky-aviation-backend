@@ -280,6 +280,39 @@ class EmptyLegArchiveTest extends TestCase
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId]);
     }
 
+    public function test_outbox_delivery_automatically_unlocks_eligible_archived_deletion(): void
+    {
+        config()->set('empty_legs.notifications_enabled', true);
+        config()->set('empty_legs.email_enabled', false);
+        config()->set('empty_legs.push_enabled', false);
+        $leg = $this->leg();
+        app(EmptyLegService::class)->transition(
+            $leg->provider_id, $leg->id, EmptyLegPublicationStatus::Cancelled, 'Synthetic cancellation for outbox test',
+        );
+        app(EmptyLegService::class)->archive($leg->provider_id, $leg->id);
+        $this->withToken(TokenApi::issue($leg->provider->user));
+
+        $this->getJson('/api/v1/operator/empty-legs/'.$leg->id)->assertOk()
+            ->assertJsonPath('empty_leg.publication.blocked_actions.force_delete', 'El Empty Leg tiene eventos operativos pendientes; espera a que se procesen antes de eliminarlo.');
+
+        $eventId = DB::table('empty_leg_event_outbox')->where('aggregate_type', 'publication')
+            ->where('aggregate_id', $leg->publication->id)->value('id');
+        $this->assertNotNull($eventId);
+        $this->artisan('skygroup:process-empty-leg-notifications', ['--event-id' => $eventId])->assertSuccessful();
+
+        $this->getJson('/api/v1/operator/empty-legs/'.$leg->id)->assertOk()
+            ->assertJsonMissingPath('empty_leg.publication.blocked_actions.force_delete')
+            ->assertJsonFragment(['force_delete']);
+        $this->deleteJson('/api/v1/operator/empty-legs/'.$leg->id.'/permanent', ['confirmation' => 'ELIMINAR'])
+            ->assertOk()->assertJsonPath('deleted', true);
+        $this->assertDatabaseMissing('empty_legs', ['id' => $leg->id]);
+        $this->assertDatabaseHas('audit_logs', [
+            'action' => 'empty_leg.permanently_deleted',
+            'entity_id' => (string) $leg->id,
+            'result' => 'success',
+        ]);
+    }
+
     public function test_pending_outbox_and_operational_records_block_permanent_delete(): void
     {
         $leg = $this->leg();

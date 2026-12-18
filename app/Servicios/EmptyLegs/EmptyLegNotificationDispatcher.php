@@ -26,17 +26,20 @@ class EmptyLegNotificationDispatcher
         private readonly FirebaseCloudMessagingGateway $firebase,
     ) {}
 
-    public function dispatch(OutboxRecord $event): void
+    /** Returns processed, no_recipients, or deferred without discarding an event. */
+    public function dispatch(OutboxRecord $event): string
     {
-        if (DB::transactionLevel() !== 0) {
-            throw new RuntimeException('empty_leg_external_delivery_inside_transaction');
-        }
-        if (! config('empty_legs.notifications_enabled', false)) {
-            return;
-        }
-
         [$booking, $publication, $providerId] = $this->aggregate($event);
         $recipients = $this->recipients($event, $booking, $publication, $providerId);
+        if ($recipients === []) {
+            return 'no_recipients';
+        }
+        // Keep events with actual recipients pending until in-app notifications are enabled.
+        // Email and push remain independent optional delivery channels below.
+        if (! config('empty_legs.notifications_enabled', false)) {
+            return 'deferred';
+        }
+
         foreach ($recipients as $target) {
             /** @var Usuario $user */
             $user = $target['user'];
@@ -52,6 +55,8 @@ class EmptyLegNotificationDispatcher
                 $this->deliverPush($event, $user, $presentation, $payload);
             }
         }
+
+        return 'processed';
     }
 
     private function aggregate(OutboxRecord $event): array
@@ -196,6 +201,9 @@ class EmptyLegNotificationDispatcher
 
     private function deliverEmail(OutboxRecord $event, Usuario $user, array $presentation): void
     {
+        if (DB::transactionLevel() !== 0) {
+            throw new RuntimeException('empty_leg_external_delivery_inside_transaction');
+        }
         $key = "empty-leg:{$event->event_uuid}:user:{$user->id}:email";
         $delivery = $this->claimDelivery($event, $user, 'email', null, $key);
         if (! $delivery) {
@@ -216,6 +224,9 @@ class EmptyLegNotificationDispatcher
 
     private function deliverPush(OutboxRecord $event, Usuario $user, array $presentation, array $payload): void
     {
+        if (DB::transactionLevel() !== 0) {
+            throw new RuntimeException('empty_leg_external_delivery_inside_transaction');
+        }
         $devices = DispositivoUsuario::query()->where('user_id', $user->id)->whereNotNull('push_token')->get();
         foreach ($devices as $device) {
             $key = "empty-leg:{$event->event_uuid}:user:{$user->id}:device:".hash('sha256', $device->device_uuid).':push';
@@ -258,8 +269,12 @@ class EmptyLegNotificationDispatcher
             $delivery = Delivery::query()->whereKey($delivery->id)->lockForUpdate()->firstOrFail();
             if (in_array($delivery->status, ['sent', 'skipped'], true)
                 || (int) $delivery->attempts >= max(1, (int) config('empty_legs.notification_max_attempts', 6))
-                || ($delivery->available_at && $delivery->available_at->isFuture())
-                || ($delivery->status === 'processing' && $delivery->updated_at?->gt(now('UTC')->subMinutes(10)))) {
+                || ($delivery->available_at && EmptyLegUtcTimestamp::isAfter(
+                    'empty_leg_notification_deliveries', (int) $delivery->id, 'available_at', now('UTC'),
+                ))
+                || ($delivery->status === 'processing' && EmptyLegUtcTimestamp::isAfter(
+                    'empty_leg_notification_deliveries', (int) $delivery->id, 'updated_at', now('UTC')->subMinutes(10),
+                ))) {
                 return null;
             }
             $delivery->status = 'processing';
