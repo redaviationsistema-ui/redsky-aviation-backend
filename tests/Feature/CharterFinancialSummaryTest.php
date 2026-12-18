@@ -238,7 +238,7 @@ class CharterFinancialSummaryTest extends TestCase
         config(['charter_payments.financial_admin_user_ids' => [$admin->id],
             'charter_payments.manual_refund_user_ids' => [$admin->id],
             'charter_payments.manual_refunds_enabled' => true]);
-        Storage::fake('private');
+        Storage::fake('charter_private');
 
         $this->withToken(TokenApi::issue($admin, 'manual-refund'))
             ->post('/api/v1/admin/charter-finance/payments/'.$payment->id.'/manual-refunds', [
@@ -254,7 +254,7 @@ class CharterFinancialSummaryTest extends TestCase
         $refund = CharterRefund::query()->where('payment_id', $payment->id)->firstOrFail();
         $this->assertSame('manual', $refund->provider);
         $this->assertSame(125000, $refund->amount_minor);
-        Storage::disk('private')->assertExists($refund->evidence_path);
+        Storage::disk('charter_private')->assertExists($refund->evidence_path);
         $summary = $this->summary($ctx['reservation']);
         $this->assertSame(125000, $summary['totals']['confirmed_refunded_minor']);
         $this->assertSame(1474000, $summary['totals']['net_received_minor']);

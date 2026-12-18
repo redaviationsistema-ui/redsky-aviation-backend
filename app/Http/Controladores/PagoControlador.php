@@ -36,6 +36,7 @@ class PagoControlador extends ControladorBase
 
     public function storeReservaPago(Request $request, mixed $reservation)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return \App\Servicios\Pagos\CharterPaymentWriteSwitch::blockedResponse();
         $reservation = $this->resolveReservation($reservation);
         abort_if($reservation->client_id !== $request->user()->id, 403, 'No puedes pagar esta reserva.');
         abort_if(! $this->reservationContractIsSigned($reservation), 409, 'Primero debes firmar el contrato.');
@@ -145,6 +146,7 @@ class PagoControlador extends ControladorBase
 
     public function retryReservaPago(Request $request, mixed $reservation)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return \App\Servicios\Pagos\CharterPaymentWriteSwitch::blockedResponse();
         $reservation = $this->resolveReservation($reservation);
         abort_if($reservation->client_id !== $request->user()->id, 403, 'No puedes reintentar este pago.');
 

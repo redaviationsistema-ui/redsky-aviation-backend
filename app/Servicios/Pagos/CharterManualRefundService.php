@@ -57,14 +57,14 @@ class CharterManualRefundService
                 abort_if($amountMinor < 1 || $amountMinor > $originalMinor - $reserved, 422, 'refund_amount_exceeds_available');
                 $filename = $evidenceHash.'.'.strtolower($evidence->guessExtension() ?: 'bin');
                 $storedPath = 'charter-refunds/manual/'.$reservation->id.'/'.$filename;
-                if (! Storage::disk('private')->putFileAs('charter-refunds/manual/'.$reservation->id, $evidence, $filename)) {
+                if (! Storage::disk('charter_private')->putFileAs('charter-refunds/manual/'.$reservation->id, $evidence, $filename)) {
                     throw new \RuntimeException('manual_refund_evidence_storage_failed');
                 }
                 $refund = CharterRefund::query()->create([
                     'payment_id' => $locked->id, 'reservation_id' => $reservation->id, 'requested_by' => $adminId,
                     'provider' => 'manual', 'amount_minor' => $amountMinor, 'currency' => $currency,
                     'status' => 'succeeded', 'reason' => trim($reason), 'manual_reference_encrypted' => trim($reference),
-                    'manual_reference_hash' => $referenceHash, 'evidence_disk' => 'private', 'evidence_path' => $storedPath,
+                    'manual_reference_hash' => $referenceHash, 'evidence_disk' => 'charter_private', 'evidence_path' => $storedPath,
                     'evidence_sha256' => $evidenceHash, 'idempotency_key_hash' => $idemHash,
                     'provider_evidence' => ['provider' => 'manual', 'verified_by_admin_id' => $adminId,
                         'evidence_sha256' => $evidenceHash, 'verification_basis' => 'administrator_reviewed_external_refund'],
@@ -79,10 +79,10 @@ class CharterManualRefundService
                 return $refund;
             }, 3);
         } catch (Throwable $e) {
-            if ($storedPath) Storage::disk('private')->delete($storedPath);
+            if ($storedPath) Storage::disk('charter_private')->delete($storedPath);
             throw $e;
         }
-        if ($storedPath && (int) $refund->requested_by !== $adminId) Storage::disk('private')->delete($storedPath);
+        if ($storedPath && (int) $refund->requested_by !== $adminId) Storage::disk('charter_private')->delete($storedPath);
         return $refund->fresh();
     }
 

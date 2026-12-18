@@ -182,6 +182,7 @@ class EmptyLegControlador extends ControladorBase
     private function represent(EmptyLeg $leg, bool $client = false, bool $canBook = false): array
     {
         $publication = $leg->publication;
+        $displayStatus = $this->displayStatus($leg);
         $data = [
             'id' => $leg->id,
             'aircraft' => $leg->aircraft->only(['id', 'model', 'category', 'capacity']),
@@ -192,7 +193,7 @@ class EmptyLegControlador extends ControladorBase
             'deleted_at' => $leg->deleted_at?->toISOString(),
             'publication' => [
                 'status' => $publication->status->value,
-                'display_status' => $this->displayStatus($leg),
+                'display_status' => $displayStatus,
                 'archived_at' => $publication->archived_at?->toISOString(),
                 'offered_seats' => $publication->offered_seats,
                 'price_per_seat_minor' => $publication->price_per_seat_minor,
@@ -205,11 +206,11 @@ class EmptyLegControlador extends ControladorBase
 
         $stock = $this->inventory->fromCounts($publication);
         $data['publication'] += $stock;
+        $availabilityStatus = $this->availabilityStatus($leg, $stock, $client ? $canBook : null, $displayStatus);
+        $data['publication']['availability_status'] = $availabilityStatus;
 
         if ($client) {
-            $data['publication']['can_book'] = $canBook
-                && $stock['available_seats'] > 0
-                && in_array($publication->currency, config('empty_legs.currencies'), true);
+            $data['publication']['can_book'] = $availabilityStatus === 'available';
         } else {
             $data['provider_id'] = $leg->provider_id;
             $data['publication']['allowed_actions'] = $this->emptyLegs->allowedActions($leg);
@@ -224,6 +225,39 @@ class EmptyLegControlador extends ControladorBase
         }
 
         return $data;
+    }
+
+    private function availabilityStatus(EmptyLeg $leg, array $stock, ?bool $bookingReady, string $displayStatus): string
+    {
+        $publication = $leg->publication;
+
+        if ($displayStatus === 'cancelled') {
+            return 'cancelled';
+        }
+        if ($displayStatus === 'expired' || $publication->booking_deadline_at->isPast()) {
+            return 'closed';
+        }
+        if (in_array($displayStatus, ['deleted', 'archived', 'completed', 'paused', 'draft'], true)
+            || $leg->departure_at->isPast()) {
+            return 'off_sale';
+        }
+        if (! is_int($publication->offered_seats)
+            || ! is_int($stock['held_seats'] ?? null)
+            || ! is_int($stock['confirmed_seats'] ?? null)
+            || ! is_int($stock['available_seats'] ?? null)) {
+            return 'unknown';
+        }
+        if (! config('empty_legs.bookings_enabled')) {
+            return 'bookings_disabled';
+        }
+        if ($bookingReady === false || ! in_array($publication->currency, config('empty_legs.currencies'), true)) {
+            return 'booking_unavailable';
+        }
+        if ($stock['available_seats'] === 0) {
+            return 'sold_out';
+        }
+
+        return 'available';
     }
 
     private function displayStatus(EmptyLeg $leg): string

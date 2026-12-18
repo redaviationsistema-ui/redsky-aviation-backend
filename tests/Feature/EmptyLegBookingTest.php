@@ -138,6 +138,7 @@ class EmptyLegBookingTest extends TestCase
         $second = $this->hold($leg, 1, 'second')->assertCreated()->json('booking.id');
         $this->getJson('/api/v1/client/empty-legs/'.$leg->id)->assertOk()
             ->assertJsonPath('empty_leg.publication.available_seats', 0)
+            ->assertJsonPath('empty_leg.publication.availability_status', 'sold_out')
             ->assertJsonPath('empty_leg.publication.can_book', false);
         $this->assertSame(1, $leg->protection()->count());
         $this->transition($leg, EmptyLegPublicationStatus::Paused);

@@ -1,5 +1,18 @@
 <?php
 
+$charterPrivateDriver = env('CHARTER_PRIVATE_STORAGE_DRIVER', env('APP_ENV') === 'production' ? 's3' : 'local');
+if (! in_array($charterPrivateDriver, ['local', 's3'], true)) {
+    throw new \InvalidArgumentException('CHARTER_PRIVATE_STORAGE_DRIVER must be local or s3.');
+}
+if (env('APP_ENV') === 'production' && $charterPrivateDriver !== 's3') {
+    throw new \LogicException('Charter private documents require durable object storage in production.');
+}
+if (env('APP_ENV') === 'production' && $charterPrivateDriver === 's3') {
+    foreach (['CHARTER_PRIVATE_S3_BUCKET', 'CHARTER_PRIVATE_S3_ACCESS_KEY_ID', 'CHARTER_PRIVATE_S3_SECRET_ACCESS_KEY'] as $required) {
+        if (trim((string) env($required)) === '') throw new \LogicException($required.' must be configured for production private Charter storage.');
+    }
+}
+
 return [
 
     /*
@@ -71,6 +84,30 @@ return [
             'throw' => true,
             'report' => true,
         ],
+
+        // Charter contracts and evidence must never use the public disk. Local
+        // development is isolated; production defaults to durable private S3.
+        'charter_private' => $charterPrivateDriver === 's3'
+            ? [
+                'driver' => 's3',
+                'key' => env('CHARTER_PRIVATE_S3_ACCESS_KEY_ID'),
+                'secret' => env('CHARTER_PRIVATE_S3_SECRET_ACCESS_KEY'),
+                'region' => env('CHARTER_PRIVATE_S3_REGION', 'us-east-1'),
+                'bucket' => env('CHARTER_PRIVATE_S3_BUCKET'),
+                'url' => null,
+                'endpoint' => env('CHARTER_PRIVATE_S3_ENDPOINT'),
+                'use_path_style_endpoint' => env('CHARTER_PRIVATE_S3_USE_PATH_STYLE_ENDPOINT', false),
+                'visibility' => 'private',
+                'throw' => true,
+                'report' => true,
+            ]
+            : [
+                'driver' => 'local',
+                'root' => storage_path('app/charter-private'),
+                'serve' => false,
+                'throw' => true,
+                'report' => true,
+            ],
 
     ],
 

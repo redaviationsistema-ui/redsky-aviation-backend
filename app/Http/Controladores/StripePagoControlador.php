@@ -225,6 +225,7 @@ class StripePagoControlador extends ControladorBase
 
     public function createCheckout(Request $request)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return $this->charterPaymentWritesDisabled();
         if ($response = $this->ensureStripeIsConfigured()) {
             return $response;
         }
@@ -481,6 +482,7 @@ class StripePagoControlador extends ControladorBase
 
     public function createPaymentIntent(Request $request)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return $this->charterPaymentWritesDisabled();
         if ($response = $this->ensureStripeIsConfigured()) {
             return $response;
         }
@@ -714,6 +716,7 @@ class StripePagoControlador extends ControladorBase
 
     public function createWireIntent(Request $request)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return $this->charterPaymentWritesDisabled();
         $data = $request->validate([
             'flight_request_id' => ['required', 'exists:flight_requests,id'],
             'contact_email' => ['nullable', 'email'],
@@ -1178,6 +1181,7 @@ class StripePagoControlador extends ControladorBase
     private function paymentOperationConflict(string $code): JsonResponse
     {
         $messages = [
+            'PAYMENT_WRITES_DISABLED' => 'Los nuevos pagos Charter están deshabilitados por configuración del servidor.',
             'PAYMENT_OPERATION_ACTIVE' => 'Ya existe una operación financiera activa para esta obligación.',
             'PAYMENT_CHANNEL_ALREADY_ACTIVE' => 'La obligación ya tiene un intento activo en otro canal de pago.',
             'PAYMENT_OPERATION_REQUIRES_RECONCILIATION' => 'La operación financiera requiere conciliación antes de reintentar.',
@@ -1189,6 +1193,11 @@ class StripePagoControlador extends ControladorBase
             'code' => $code,
             'message' => $messages[$code] ?? 'La operación de pago está bloqueada.',
         ], 409);
+    }
+
+    private function charterPaymentWritesDisabled(): JsonResponse
+    {
+        return \App\Servicios\Pagos\CharterPaymentWriteSwitch::blockedResponse();
     }
 
     private function markPaymentSafelyRetryable(Pago $payment, string $evidence): void

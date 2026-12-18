@@ -557,7 +557,9 @@ class CharterFinancialSummaryService
                 'confirmed_at' => $receipt?->confirmed_at ?? ($payments[0]->paid_at ?? null),
                 'refund' => ['status' => $refundStatus, 'amount_minor' => $counted ? $refundMinor : null,
                     'refund_ids' => array_column($refundRecords, 'id'), 'items' => $refundRecords],
-                'evidence_available' => (bool) ($receipt?->evidence_path),
+                'evidence_available' => $receipt !== null
+                    && in_array($receipt->evidence_disk, ['charter_private', 'private'], true)
+                    && filled($receipt->evidence_path),
                 'evidence_url' => $receipt?->evidence_path ? '/api/v1/admin/manual-charter-payments/'.$receipt->id.'/evidence' : null,
                 'administrator_id' => $receipt?->confirmed_by ?? $receipt?->created_by,
                 'reference' => $receipt ? 'manual-receipt:'.$receipt->id : $this->safeTransactionReference($unit),

@@ -46,6 +46,9 @@ class CharterPaymentOperationService
                 ->first();
 
             if (! $operation) {
+                if (! CharterPaymentWriteSwitch::enabled()) {
+                    return ['conflict' => 'PAYMENT_WRITES_DISABLED'];
+                }
                 $otherActiveOperation = CharterPaymentOperation::query()
                     ->where('reservation_id', $lockedReservation->id)
                     ->whereIn('state', ['creating', 'uncertain', 'pending'])
@@ -67,6 +70,11 @@ class CharterPaymentOperationService
                     1,
                 );
             } elseif (in_array($operation->state, ['creating', 'uncertain'], true)) {
+                // Replaying a persisted Stripe request can still create a charge. Never recover
+                // by calling Stripe while the server-side write switch is closed.
+                if (! CharterPaymentWriteSwitch::enabled()) {
+                    return ['conflict' => 'PAYMENT_WRITES_DISABLED', 'operation' => $operation];
+                }
                 if ($operation->channel !== $channel) {
                     return ['conflict' => 'PAYMENT_CHANNEL_ALREADY_ACTIVE', 'operation' => $operation];
                 }
@@ -85,6 +93,9 @@ class CharterPaymentOperationService
 
                 return ['operation' => $operation, 'should_call_stripe' => false];
             } elseif ($operation->state === 'confirmed_not_chargeable') {
+                if (! CharterPaymentWriteSwitch::enabled()) {
+                    return ['conflict' => 'PAYMENT_WRITES_DISABLED', 'operation' => $operation];
+                }
                 $nextOperation = $this->newOperation(
                     $lockedReservation,
                     $flightRequest,

@@ -34,6 +34,12 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['charter_payments.payment_writes_enabled' => true]);
+    }
+
     protected function beginDatabaseTransaction(): void
     {
         // The forked workers must see committed fixture rows on independent PostgreSQL connections.
@@ -509,7 +515,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                             });
                         $docuSign->shouldReceive('descargarPdfCombinado')->zeroOrMoreTimes()->andReturn('%PDF-concurrent-http-completion');
                         app()->instance(DocuSignServicio::class, $docuSign);
-                        Storage::set('local', Storage::build(['driver' => 'local', 'root' => $worker['storage_root']]));
+                        Storage::set('charter_private', Storage::build(['driver' => 'local', 'root' => $worker['storage_root']]));
                         $event = ['eventId' => $worker['event_id'], 'data' => [
                             'envelopeId' => $worker['envelope_id'], 'status' => 'completed',
                             'completedDateTime' => now()->toIso8601String(),

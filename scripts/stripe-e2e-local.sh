@@ -2,7 +2,7 @@
 
 set -eu
 
-BASE_URL="${BASE_URL:-http://localhost:8000}"
+BASE_URL="${INTEGRATION_API_BASE_URL:-}"
 REGISTER_URL="${BASE_URL}/api/v1/auth/register"
 LOGIN_URL="${BASE_URL}/api/v1/auth/login"
 CREATE_REQUEST_URL="${BASE_URL}/api/v1/cliente/solicitudes"
@@ -76,13 +76,38 @@ post_json() {
 
 echo "Preparando prueba Stripe local contra ${BASE_URL}"
 
+if [ -z "$BASE_URL" ]; then
+    echo "Bloqueado: INTEGRATION_API_BASE_URL debe definirse explícitamente." >&2
+    exit 78
+fi
+php -r 'require "tests/Support/TestDatabaseIsolationGuard.php"; try { Tests\Support\TestDatabaseIsolationGuard::assertLocalIntegrationApiTarget($argv[1]); } catch (Throwable $e) { fwrite(STDERR, "Bloqueado: ".$e->getMessage()."\n"); exit(78); }' "$BASE_URL"
+
+if [ "${APP_ENV:-}" != "testing" ] || [ "${ALLOW_EXTERNAL_STRIPE_TEST_API:-false}" != "true" ]; then
+    echo "Bloqueado: requiere APP_ENV=testing y ALLOW_EXTERNAL_STRIPE_TEST_API=true; este runner contacta la API Stripe de sandbox." >&2
+    exit 78
+fi
+if [ "${CHARTER_PAYMENT_WRITES_ENABLED:-false}" != "true" ]; then
+    echo "Bloqueado: activa CHARTER_PAYMENT_WRITES_ENABLED=true solo en el backend local aislado para esta prueba." >&2
+    exit 78
+fi
+if [ -z "${STRIPE_SECRET_KEY:-}" ] || ! printf '%s' "$STRIPE_SECRET_KEY" | grep -q '^sk_test_'; then
+    echo "Bloqueado: solo se admite una clave Stripe sk_test_ explícita." >&2
+    exit 78
+fi
+
+INTEGRATION_API_BASE_URL="$BASE_URL" \
+CHARTER_INTEGRATION_STRIPE=stripe-test-api \
+CHARTER_INTEGRATION_DOCUSIGN=mock \
+  php scripts/testing/guard-charter-integration.php
+
 if grep -q '^DB_HOST=' .env 2>/dev/null; then
     db_host="$(grep '^DB_HOST=' .env | cut -d= -f2- || true)"
     app_env="$(grep '^APP_ENV=' .env | cut -d= -f2- || true)"
     echo "APP_ENV actual: ${app_env:-desconocido}"
     echo "DB_HOST actual: ${db_host:-desconocido}"
     if [ -n "${db_host:-}" ] && [ "$db_host" != "127.0.0.1" ] && [ "$db_host" != "localhost" ]; then
-        echo "Aviso: esta prueba escribira en una base de datos no local."
+    echo "Bloqueado: esta prueba requiere DB_HOST loopback." >&2
+    exit 78
     fi
 fi
 

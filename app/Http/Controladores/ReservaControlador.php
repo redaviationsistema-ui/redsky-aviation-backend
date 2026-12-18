@@ -16,6 +16,7 @@ use App\Servicios\Contratos\ContratoReservaServicio;
 use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\Operaciones\ReservationLifecycleService;
 use App\Servicios\Pagos\ReservationPaymentAuthorizationService;
+use App\Servicios\Pagos\CharterFinancialSummaryService;
 use App\Servicios\Reservas\CommercialSnapshotService;
 use App\Servicios\Reservas\IdempotencyService;
 use Barryvdh\DomPDF\Facade\Pdf;
@@ -36,6 +37,7 @@ class ReservaControlador extends ControladorBase
         private readonly FlightMembershipService $flightMembershipService,
         private readonly ReservationLifecycleService $reservationLifecycleService,
         private readonly ReservationPaymentAuthorizationService $paymentAuthorizationService,
+        private readonly CharterFinancialSummaryService $charterFinancialSummaryService,
         private readonly CommercialSnapshotService $commercialSnapshotService,
         private readonly IdempotencyService $idempotencyService,
     ) {}
@@ -65,13 +67,17 @@ class ReservaControlador extends ControladorBase
         }
 
         $reservations = $query->paginate(20);
-        $reservations->setCollection(
-            $reservations->getCollection()->map(
-                fn (Reserva $reservation) => $this->appendReservationStripeState(
-                    $this->normalizeStripePendingReservationState($reservation)
-                )
-            )
-        );
+        $rows = $reservations->getCollection();
+        $financialSummaries = $this->charterFinancialSummaryService->summarizeMany($rows);
+        $reservations->setCollection($rows->map(function (Reserva $reservation) use ($financialSummaries) {
+            $reservation = $this->appendReservationStripeState(
+                $this->normalizeStripePendingReservationState($reservation)
+            );
+            $summary = $financialSummaries[$reservation->id] ?? [];
+            $reservation->setAttribute('financial_status', $summary['financial_status'] ?? 'information_unavailable');
+            $reservation->setAttribute('refund_status', $summary['refund_status'] ?? 'none');
+            return $reservation;
+        }));
 
         return $this->ok(['reservations' => $reservations]);
     }
@@ -782,16 +788,19 @@ class ReservaControlador extends ControladorBase
         return isset($rank[$current], $rank[$incoming]) && $rank[$incoming] < $rank[$current];
     }
 
-    public function downloadSignedContractPdf(Request $request, ContratoReserva $contract)
+    public function downloadSignedContractPdf(Request $request, ContratoReserva $contract, ContratoPdfServicio $pdfService)
     {
         $contract->loadMissing(['reservation']);
         abort_if(! $contract->reservation, 404, 'Contrato sin reserva asociada.');
         $this->authorizeReservationClient($request, $contract->reservation);
         abort_if(blank($contract->signed_pdf_path), 404, 'El contrato aun no tiene un PDF firmado disponible.');
 
-        return Storage::disk('local')->download(
+        abort_unless($pdfService->existe($contract->signed_pdf_path), 404, 'El PDF firmado no está disponible.');
+        $diskName = $pdfService->diskForExistingPath($contract->signed_pdf_path);
+        return Storage::disk($diskName)->download(
             $contract->signed_pdf_path,
-            ($contract->contract_code ?: 'contrato-firmado-'.$contract->id).'.pdf'
+            ($contract->contract_code ?: 'contrato-firmado-'.$contract->id).'.pdf',
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']
         );
     }
 
@@ -990,7 +999,7 @@ class ReservaControlador extends ControladorBase
         $existingPdfPath = (string) ($contract->contract_pdf_path ?? '');
         $canReuseExistingPdf = ! $shouldRegenerate
             && $existingPdfPath !== ''
-            && Storage::disk('local')->exists($existingPdfPath);
+            && $contratoPdfServicio->existe($existingPdfPath);
 
         if ($shouldRegenerate && $canReuseExistingPdf) {
             Log::warning('DOCUSIGN 2.4 - Regenerate solicito reutilizacion inesperada de PDF', [
@@ -1029,10 +1038,14 @@ class ReservaControlador extends ControladorBase
             );
 
         $pdfAbsolutePath = $contratoPdfServicio->rutaAbsoluta($pdfRelativePath);
-        $pdfSizeBytes = is_file($pdfAbsolutePath) ? filesize($pdfAbsolutePath) : null;
-        $pdfContainsSignatureAnchor = is_file($pdfAbsolutePath)
-            ? Str::contains((string) file_get_contents($pdfAbsolutePath), '/sig_cliente/')
-            : null;
+        try {
+            $pdfSizeBytes = is_file($pdfAbsolutePath) ? filesize($pdfAbsolutePath) : null;
+            $pdfContainsSignatureAnchor = is_file($pdfAbsolutePath)
+                ? Str::contains((string) file_get_contents($pdfAbsolutePath), '/sig_cliente/')
+                : null;
+        } finally {
+            $contratoPdfServicio->limpiarRutaAbsoluta($pdfAbsolutePath);
+        }
         $docusignDebug = [
             'reservation_id' => $reservation->id,
             'regenerate_requested' => $shouldRegenerate,
@@ -1152,13 +1165,18 @@ class ReservaControlador extends ControladorBase
                 ];
             } else {
                 // This network request runs after the SQL transaction has committed.
-                $envelopeId = $docuSignServicio->crearEnvelopeParaFirmaEmbebida(
-                    $contratoPdfServicio->rutaAbsoluta((string) $creation['pdf_path']),
-                    (string) $creation['contract']->signer_name,
-                    (string) $creation['contract']->signer_email,
-                    (string) $creation['contract']->client_user_id,
-                    (string) $creation['transaction_id'],
-                );
+                $pdfForEnvelope = $contratoPdfServicio->rutaAbsoluta((string) $creation['pdf_path']);
+                try {
+                    $envelopeId = $docuSignServicio->crearEnvelopeParaFirmaEmbebida(
+                        $pdfForEnvelope,
+                        (string) $creation['contract']->signer_name,
+                        (string) $creation['contract']->signer_email,
+                        (string) $creation['contract']->client_user_id,
+                        (string) $creation['transaction_id'],
+                    );
+                } finally {
+                    $contratoPdfServicio->limpiarRutaAbsoluta($pdfForEnvelope);
+                }
                 $storedContract = DB::transaction(function () use ($reservation, $creation, $envelopeId) {
                     Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
                     $lockedContract = ContratoReserva::query()->whereKey($creation['contract']->id)->lockForUpdate()->firstOrFail();

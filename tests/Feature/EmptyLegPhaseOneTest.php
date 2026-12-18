@@ -122,6 +122,36 @@ class EmptyLegPhaseOneTest extends TestCase
         $this->getJson($url)->assertNotFound();
     }
 
+    public function test_client_api_keeps_physical_seats_distinct_when_bookings_are_disabled(): void
+    {
+        config(['empty_legs.bookings_enabled' => false]);
+        $client = Usuario::factory()->create(['role' => 'client']);
+        [$provider, , $basePayload] = $this->scenario();
+        $this->login($client);
+
+        foreach ([1, 4, 6] as $index => $seats) {
+            $departure = CarbonImmutable::parse('2035-06-10T16:00:00Z')->addDays($index * 2);
+            $payload = array_replace($basePayload, [
+                'departure_at' => $departure->toISOString(),
+                'arrival_at' => $departure->addHours(2)->toISOString(),
+                'booking_deadline_at' => $departure->subHours(2)->toISOString(),
+                'offered_seats' => $seats,
+            ]);
+            $this->login($provider->user);
+            $id = $this->postJson(self::OPERATOR, $payload)->assertCreated()->json('empty_leg.id');
+            $this->postJson(self::OPERATOR.'/'.$id.'/publish')->assertOk();
+
+            $this->login($client);
+            $this->getJson(self::CLIENT.'/'.$id)->assertOk()
+                ->assertJsonPath('empty_leg.publication.offered_seats', $seats)
+                ->assertJsonPath('empty_leg.publication.held_seats', 0)
+                ->assertJsonPath('empty_leg.publication.confirmed_seats', 0)
+                ->assertJsonPath('empty_leg.publication.available_seats', $seats)
+                ->assertJsonPath('empty_leg.publication.availability_status', 'bookings_disabled')
+                ->assertJsonPath('empty_leg.publication.can_book', false);
+        }
+    }
+
     public function test_validates_capacity_canonical_airports_and_dates_and_refuses_blocked_aircraft(): void
     {
         [$provider, $aircraft, $payload] = $this->scenario();

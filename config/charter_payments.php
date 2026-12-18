@@ -8,6 +8,9 @@ $refundAdmins = $userIds('CHARTER_REFUND_ADMIN_USER_IDS');
 $manualRefundAdmins = $userIds('CHARTER_MANUAL_REFUND_ADMIN_USER_IDS');
 
 return [
+    // Server-side kill switch for any new Charter financial obligation/write.
+    // Kept off unless an operator deliberately enables it after release approval.
+    'payment_writes_enabled' => (bool) env('CHARTER_PAYMENT_WRITES_ENABLED', false),
     'financial_admin_user_ids' => $financialAdmins,
     'manual_payment_user_ids' => $userIds('CHARTER_MANUAL_PAYMENT_ADMIN_USER_IDS', implode(',', $financialAdmins)),
     'evidence_user_ids' => $userIds('CHARTER_EVIDENCE_ADMIN_USER_IDS', implode(',', $financialAdmins)),

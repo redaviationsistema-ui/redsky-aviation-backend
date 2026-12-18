@@ -50,7 +50,7 @@ class CharterManualPaymentService
             }
             $path = 'charter/manual-payment-evidence/'.$reservation->id.'/'.$evidenceHash.'.'.$extensions[$mime];
             try {
-                $stored = Storage::disk('private')->put($path, file_get_contents($evidence->getRealPath()));
+                $stored = Storage::disk('charter_private')->put($path, file_get_contents($evidence->getRealPath()));
             } catch (Throwable) {
                 $stored = false;
             }
@@ -84,7 +84,7 @@ class CharterManualPaymentService
                         'reference_encrypted' => $reference ?: null, 'reference_hash' => $referenceHash,
                         'amount_minor' => $amountMinor, 'currency' => substr($currency ?: 'USD', 0, 3), 'received_at' => $receivedAt,
                         'status' => 'review_required', 'review_code' => 'charter_manual_idempotency_payload_conflict',
-                        'evidence_disk' => $evidence ? 'private' : null,
+                        'evidence_disk' => $evidence ? 'charter_private' : null,
                         'evidence_path' => $evidence ? 'charter/manual-payment-evidence/'.$locked->id.'/'.$evidenceHash.'.'.match ($evidence->getMimeType()) {'application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', default => 'bin'} : null,
                         'evidence_mime' => $evidence?->getMimeType(), 'evidence_size' => $evidence?->getSize(), 'evidence_sha256' => $evidenceHash,
                         'notes' => $input['notes'] ?? null, 'idempotency_key_hash' => $conflictKey, 'payload_hash' => $payloadHash,
@@ -101,7 +101,7 @@ class CharterManualPaymentService
                 'reference_encrypted' => $reference ?: null, 'reference_hash' => $referenceHash,
                 'amount_minor' => $amountMinor, 'currency' => substr($currency ?: 'USD', 0, 3),
                 'received_at' => $receivedAt, 'status' => 'review_required',
-                'evidence_disk' => $evidence ? 'private' : null,
+                'evidence_disk' => $evidence ? 'charter_private' : null,
                 'evidence_path' => $evidence ? 'charter/manual-payment-evidence/'.$locked->id.'/'.$evidenceHash.'.'.match ($evidence->getMimeType()) {'application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', default => 'bin'} : null,
                 'evidence_mime' => $evidence?->getMimeType(), 'evidence_size' => $evidence?->getSize(),
                 'evidence_sha256' => $evidenceHash, 'notes' => $input['notes'] ?? null,

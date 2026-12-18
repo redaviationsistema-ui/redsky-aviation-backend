@@ -6,6 +6,23 @@ use RuntimeException;
 
 final class TestDatabaseIsolationGuard
 {
+    public static function assertLocalIntegrationApiTarget(?string $target): string
+    {
+        $raw = trim((string) $target);
+        $url = filter_var($raw, FILTER_VALIDATE_URL) ? parse_url($raw) : false;
+        if (! is_array($url) || ! in_array(strtolower((string) ($url['scheme'] ?? '')), ['http', 'https'], true)
+            || isset($url['user']) || isset($url['pass']) || empty($url['host'])) {
+            throw new RuntimeException('Integration blocked: an explicit HTTP(S) API base URL without credentials is required.');
+        }
+
+        $host = strtolower(rtrim((string) $url['host'], '.'));
+        $allowed = in_array($host, ['localhost', '127.0.0.1', '::1'], true);
+        if (! $allowed) {
+            throw new RuntimeException('Integration blocked: API target must resolve to an explicit loopback host.');
+        }
+        return rtrim($raw, '/');
+    }
+
     /** @return 'sqlite'|'pgsql'|'phase-g-pgsql' */
     public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null): string
     {

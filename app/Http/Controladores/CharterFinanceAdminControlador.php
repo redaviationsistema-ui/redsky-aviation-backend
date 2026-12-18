@@ -267,9 +267,13 @@ class CharterFinanceAdminControlador extends ControladorBase
         $contract = $reservation->contract;
         abort_unless($contract, 404, 'charter_contract_not_found');
         $path = filled($contract->signed_pdf_path) ? $contract->signed_pdf_path : $contract->contract_pdf_path;
-        abort_unless(filled($path) && Storage::disk('local')->exists($path), 404, 'charter_contract_pdf_unavailable');
+        $pdfDisk = null;
+        foreach (['charter_private', 'local', 'private'] as $candidateDisk) {
+            if (filled($path) && Storage::disk($candidateDisk)->exists($path)) { $pdfDisk = $candidateDisk; break; }
+        }
+        abort_unless($pdfDisk, 404, 'charter_contract_pdf_unavailable');
         $signed = filled($contract->signed_pdf_path);
-        return Storage::disk('local')->download($path,
+        return Storage::disk($pdfDisk)->download($path,
             ($contract->contract_code ?: 'charter-contract-'.$contract->id).($signed ? '-signed' : '').'.pdf',
             ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
@@ -299,9 +303,10 @@ class CharterFinanceAdminControlador extends ControladorBase
 
     public function refundEvidence(CharterRefund $refund)
     {
-        abort_unless($refund->provider === 'manual' && $refund->evidence_disk === 'private'
-            && $refund->evidence_path && Storage::disk('private')->exists($refund->evidence_path), 404);
-        return Storage::disk('private')->download($refund->evidence_path, 'charter-manual-refund-evidence-'.$refund->id,
+        $diskName = in_array($refund->evidence_disk, ['charter_private', 'private'], true) ? $refund->evidence_disk : '';
+        abort_unless($refund->provider === 'manual' && $diskName !== ''
+            && $refund->evidence_path && Storage::disk($diskName)->exists($refund->evidence_path), 404);
+        return Storage::disk($diskName)->download($refund->evidence_path, 'charter-manual-refund-evidence-'.$refund->id,
             ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
 
@@ -317,7 +322,7 @@ class CharterFinanceAdminControlador extends ControladorBase
                 ? 'administrator_reviewed_evidence_not_bank_reconciled' : 'stripe_verified_provider_response',
             'reason' => (string) $refund->reason, 'stripe_refund_id' => $refund->stripe_refund_id,
             'manual_reference_last4' => $reference !== '' ? mb_substr($reference, -4) : null,
-            'evidence_available' => $refund->evidence_disk === 'private' && filled($refund->evidence_path),
+            'evidence_available' => in_array($refund->evidence_disk, ['charter_private', 'private'], true) && filled($refund->evidence_path),
             'evidence_sha256' => $refund->evidence_sha256,
             'confirmed_at' => $refund->confirmed_at?->toIso8601String(), 'created_at' => $refund->created_at?->toIso8601String()];
     }

@@ -14,12 +14,19 @@ use App\Modelos\Usuario;
 use App\Servicios\Contratos\ContratoPdfServicio;
 use App\Servicios\Contratos\DocuSignServicio;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Storage;
 use Mockery;
 use Tests\TestCase;
 
 class ClientPaymentSecurityTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['charter_payments.payment_writes_enabled' => true]);
+    }
 
     protected function tearDown(): void
     {
@@ -96,6 +103,33 @@ class ClientPaymentSecurityTest extends TestCase
             'action' => 'payment_retry_requested',
             'module' => 'reservation_payments',
         ]);
+    }
+
+    public function test_closed_charter_write_switch_blocks_legacy_payment_order_and_retry(): void
+    {
+        $this->seed();
+        $context = $this->createReservationPaymentContext();
+        config(['charter_payments.payment_writes_enabled' => false]);
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/pagar', [])
+            ->assertStatus(423)
+            ->assertJsonPath('code', 'PAYMENT_WRITES_DISABLED');
+        $payment = Pago::query()->create([
+            'user_id' => $context['user']->id,
+            'reservation_id' => $context['reservation']->id,
+            'payment_type' => 'reservation',
+            'amount' => $context['reservation']->total_amount,
+            'currency' => 'USD',
+            'provider' => 'manual',
+            'status' => 'failed',
+        ]);
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/reintentar-pago')
+            ->assertStatus(423)
+            ->assertJsonPath('code', 'PAYMENT_WRITES_DISABLED');
+        self::assertSame('failed', $payment->fresh()->status);
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
     public function test_client_cannot_confirm_reservation_payment(): void
@@ -247,6 +281,26 @@ class ClientPaymentSecurityTest extends TestCase
             ->where('reservation_id', $context['reservation']->id)
             ->count());
         $this->assertDatabaseCount('idempotency_keys', 1);
+    }
+
+    public function test_signed_contract_download_uses_private_storage_and_enforces_owner(): void
+    {
+        $this->seed();
+        Storage::fake('charter_private');
+        $context = $this->createReservationPaymentContext();
+        $contract = $context['reservation']->contract;
+        Storage::disk('charter_private')->put($contract->signed_pdf_path, '%PDF-private-signed-contract');
+
+        $download = $this->withToken($context['token'])
+            ->get('/api/v1/cliente/contratos/'.$contract->id.'/pdf-firmado')
+            ->assertOk()
+            ->assertHeader('Cache-Control', 'no-store, private');
+        self::assertSame('%PDF-private-signed-contract', $download->streamedContent());
+
+        $otherClient = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT, 'status' => 'active']);
+        $this->withToken(TokenApi::issue($otherClient, 'foreign-contract-download'))
+            ->getJson('/api/v1/cliente/contratos/'.$contract->id.'/pdf-firmado')
+            ->assertForbidden();
     }
 
     public function test_contract_pending_reservation_store_does_not_revalidate_aircraft_availability(): void

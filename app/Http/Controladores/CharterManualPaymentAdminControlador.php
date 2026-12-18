@@ -24,11 +24,12 @@ class CharterManualPaymentAdminControlador extends ControladorBase
         $canViewContract = $this->hasPermission($userId, 'contract_document');
 
         return response()->json(['success' => true, 'charter_manual_payments' => [
-            'can_confirm' => $canRegister,
+            'can_confirm' => $canRegister && \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled(),
             'can_view_evidence' => $canViewEvidence,
         ], 'charter_finance' => [
             'can_view_financial' => $canManage,
-            'can_register_manual_payment' => $canRegister,
+            'can_register_manual_payment' => $canRegister && \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled(),
+            'can_create_payment' => \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled(),
             'can_view_evidence' => $canViewEvidence,
             'can_view_contract_documents' => $canViewContract,
             'can_request_refund' => (bool) config('charter_payments.refunds_enabled')
@@ -63,6 +64,7 @@ class CharterManualPaymentAdminControlador extends ControladorBase
 
     public function store(Request $request, Reserva $reservation, CharterManualPaymentService $service)
     {
+        if (! \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()) return \App\Servicios\Pagos\CharterPaymentWriteSwitch::blockedResponse();
         $key = trim((string) $request->header('Idempotency-Key'));
         if (strlen($key) < 8 || strlen($key) > 255) {
             throw ValidationException::withMessages(['Idempotency-Key' => 'Se requiere una clave idempotente de 8 a 255 caracteres.']);
@@ -112,9 +114,10 @@ class CharterManualPaymentAdminControlador extends ControladorBase
 
     public function downloadEvidence(CharterManualPaymentReceipt $receipt)
     {
-        abort_unless($receipt->evidence_disk === 'private' && $receipt->evidence_path, 404);
-        abort_unless(Storage::disk('private')->exists($receipt->evidence_path), 404);
-        return Storage::disk('private')->download($receipt->evidence_path, 'charter-payment-evidence-'.$receipt->id.'.'.pathinfo($receipt->evidence_path, PATHINFO_EXTENSION), [
+        $diskName = in_array($receipt->evidence_disk, ['charter_private', 'private'], true) ? $receipt->evidence_disk : '';
+        abort_unless($diskName !== '' && $receipt->evidence_path, 404);
+        abort_unless(Storage::disk($diskName)->exists($receipt->evidence_path), 404);
+        return Storage::disk($diskName)->download($receipt->evidence_path, 'charter-payment-evidence-'.$receipt->id.'.'.pathinfo($receipt->evidence_path, PATHINFO_EXTENSION), [
             'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
         ]);
     }

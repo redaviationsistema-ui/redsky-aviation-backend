@@ -191,6 +191,9 @@ class ReservationPaymentAuthorizationService
     public function evaluateForNewOperation(Reserva $reservation): array
     {
         $result = $this->evaluate($reservation, false);
+        if (! CharterPaymentWriteSwitch::enabled()) {
+            $result['blocking_reasons'][] = 'PAYMENT_WRITES_DISABLED';
+        }
         if ($reservation->exists && $reservation->getKey()) {
             $activeOperation = DB::table('charter_payment_operations')->where('reservation_id', $reservation->id)
                 ->whereIn('state', ['creating', 'uncertain', 'pending'])->exists();

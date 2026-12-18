@@ -156,14 +156,14 @@ class DocuSignWebhookSecurityTest extends TestCase
     public function test_storage_failure_keeps_signature_and_later_retries_real_fake_disk_write(): void
     {
         $contract = $this->createContractContext('env-storage-retry');
-        $realDisk = Storage::fake('local');
+        $realDisk = Storage::fake('charter_private');
         $disk = Mockery::mock($realDisk)->makePartial();
         $writes = 0;
         $disk->shouldReceive('put')->twice()->andReturnUsing(function (string $path, string $content) use (&$writes, $realDisk) {
             if (++$writes === 1) return false;
             return $realDisk->put($path, $content);
         });
-        Storage::shouldReceive('disk')->with('local')->twice()->andReturn($disk);
+        Storage::shouldReceive('disk')->with('charter_private')->twice()->andReturn($disk);
 
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('verificarEnvelopeCompletado')->twice()->andReturnTrue();
@@ -231,7 +231,7 @@ class DocuSignWebhookSecurityTest extends TestCase
             'stripe_payment_intent_id' => 'pi-storage-terminal',
         ]);
 
-        $realDisk = Storage::fake('local');
+        $realDisk = Storage::fake('charter_private');
         $disk = Mockery::mock($realDisk)->makePartial();
         $disk->shouldReceive('put')->once()->andReturnFalse();
         Storage::shouldReceive('disk')->with('local')->once()->andReturn($disk);

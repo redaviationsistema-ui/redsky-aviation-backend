@@ -29,7 +29,8 @@ class CharterManualPaymentSecurityTest extends TestCase
     {
         parent::setUp();
         $this->seed();
-        Storage::fake('private');
+        config(['charter_payments.payment_writes_enabled' => true]);
+        Storage::fake('charter_private');
     }
 
     protected function tearDown(): void
@@ -54,6 +55,27 @@ class CharterManualPaymentSecurityTest extends TestCase
             ->getJson('/api/v1/admin/charter-financial-capabilities')->assertOk()
             ->assertJsonPath('charter_manual_payments.can_confirm', false)
             ->assertJsonPath('charter_manual_payments.can_view_evidence', false);
+    }
+
+    public function test_closed_write_switch_hides_manual_confirmation_and_blocks_receipt_creation(): void
+    {
+        $ctx = $this->context();
+        $admin = $this->admin();
+        config(['charter_payments.financial_admin_user_ids' => [$admin->id], 'charter_payments.payment_writes_enabled' => false]);
+        $token = TokenApi::issue($admin, 'charter-manual-switch-off');
+
+        $this->withToken($token)->getJson('/api/v1/admin/charter-financial-capabilities')
+            ->assertOk()
+            ->assertJsonPath('charter_manual_payments.can_confirm', false)
+            ->assertJsonPath('charter_finance.can_register_manual_payment', false)
+            ->assertJsonPath('charter_finance.can_create_payment', false);
+
+        $this->withToken($token)->withHeader('Idempotency-Key', 'switch-off-123')
+            ->postJson('/api/v1/admin/reservations/'.$ctx['reservation']->id.'/manual-payments', $this->payload())
+            ->assertStatus(423)
+            ->assertJsonPath('code', 'PAYMENT_WRITES_DISABLED');
+        $this->assertSame(0, \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ctx['reservation']->id)->count());
+        $this->assertSame(0, Pago::query()->where('reservation_id', $ctx['reservation']->id)->count());
     }
 
     public function test_financial_admin_can_read_authoritative_manual_payment_authorization_without_mutating_state(): void
@@ -92,7 +114,7 @@ class CharterManualPaymentSecurityTest extends TestCase
         $this->assertSame('paid', $ctx['reservation']->fresh()->status);
         $this->assertSame('paid', Pago::query()->where('reservation_id', $ctx['reservation']->id)->sole()->status);
         $this->assertDatabaseHas('audit_logs', ['admin_user_id' => $admin->id, 'action' => 'charter_manual_payment_confirmed']);
-        $this->assertCount(1, Storage::disk('private')->allFiles('charter/manual-payment-evidence'));
+        $this->assertCount(1, Storage::disk('charter_private')->allFiles('charter/manual-payment-evidence'));
         $evidenceUrl = $response->json('receipt.evidence_url');
         $this->withToken($token)->get($evidenceUrl)->assertOk();
         config(['charter_payments.financial_admin_user_ids' => []]);
@@ -300,8 +322,8 @@ class CharterManualPaymentSecurityTest extends TestCase
         config(['charter_payments.financial_admin_user_ids' => [$admin->id]]);
         $unusableRoot = sys_get_temp_dir().'/charter-private-root-file-'.bin2hex(random_bytes(6));
         file_put_contents($unusableRoot, 'not a directory');
-        config(['filesystems.disks.private.root' => $unusableRoot]);
-        Storage::forgetDisk('private');
+        config(['filesystems.disks.charter_private.root' => $unusableRoot]);
+        Storage::forgetDisk('charter_private');
         try {
             $this->withToken(TokenApi::issue($admin, 'charter-storage-failure'))->withHeader('Idempotency-Key', 'manual-storage-123')
                 ->post('/api/v1/admin/reservations/'.$ctx['reservation']->id.'/manual-payments', $this->payload())

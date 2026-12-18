@@ -4,21 +4,25 @@ namespace App\Servicios\Contratos;
 
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class ContratoPdfServicio
 {
+    /** @var array<string, true> */
+    private array $temporaryCopies = [];
+
     public function guardarContratoReserva(string $contractCode, int $reservationId, array $payload): string
     {
         $relativePath = sprintf(
             'contracts/reservations/%d/%s_%s.pdf',
             $reservationId,
             strtolower($contractCode),
-            now()->format('YmdHis')
+            Str::uuid()
         );
 
         $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('a4');
 
-        Storage::disk('local')->put($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $pdf->output());
 
         return $relativePath;
     }
@@ -29,7 +33,7 @@ class ContratoPdfServicio
             'contracts/reservations/%d/%s_%s.pdf',
             $reservationId,
             strtolower($contractCode),
-            now()->format('YmdHis')
+            Str::uuid()
         );
 
         $pdf = Pdf::setOption([
@@ -39,7 +43,7 @@ class ContratoPdfServicio
             'dpi' => 96,
         ])->loadHTML($this->normalizeHtmlDocument($html))->setPaper('a4');
 
-        Storage::disk('local')->put($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $pdf->output());
 
         return $relativePath;
     }
@@ -50,12 +54,12 @@ class ContratoPdfServicio
             'contracts/reservations/%d/signed_manual_%s_%s.pdf',
             $reservationId,
             strtolower($contractCode),
-            now()->format('YmdHis')
+            Str::uuid()
         );
 
         $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('a4');
 
-        Storage::disk('local')->put($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $pdf->output());
 
         return $relativePath;
     }
@@ -65,21 +69,66 @@ class ContratoPdfServicio
         $relativePath = sprintf(
             'contracts/reservations/%d/signed_%s_%s.pdf',
             $reservationId,
-            $envelopeId,
-            now()->format('YmdHis')
+            preg_replace('/[^A-Za-z0-9_-]/', '', $envelopeId),
+            Str::uuid()
         );
 
-        $stored = Storage::disk('local')->put($relativePath, $pdfContent);
-        if ($stored !== true) {
-            throw new \RuntimeException('No fue posible persistir el PDF firmado en el almacenamiento local.');
-        }
+        $this->storeNewPrivatePdf($relativePath, $pdfContent);
 
         return $relativePath;
     }
 
     public function rutaAbsoluta(string $relativePath): string
     {
-        return Storage::disk('local')->path($relativePath);
+        $diskName = $this->diskForExistingPath($relativePath);
+        $disk = Storage::disk($diskName);
+        if (method_exists($disk, 'path')) {
+            try {
+                return $disk->path($relativePath);
+            } catch (\Throwable) {
+                // Remote disks need a short lived local copy for the DocuSign SDK.
+            }
+        }
+
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'charter-contract-');
+        if ($temporaryPath === false || file_put_contents($temporaryPath, $disk->get($relativePath), LOCK_EX) === false) {
+            if ($temporaryPath !== false) @unlink($temporaryPath);
+            throw new \RuntimeException('No fue posible preparar temporalmente el PDF privado para DocuSign.');
+        }
+        $this->temporaryCopies[$temporaryPath] = true;
+        return $temporaryPath;
+    }
+
+    public function existe(string $relativePath): bool
+    {
+        foreach (['charter_private', 'local', 'private'] as $diskName) {
+            if (Storage::disk($diskName)->exists($relativePath)) return true;
+        }
+        return false;
+    }
+
+    public function diskForExistingPath(string $relativePath): string
+    {
+        foreach (['charter_private', 'local', 'private'] as $diskName) {
+            if (Storage::disk($diskName)->exists($relativePath)) return $diskName;
+        }
+        throw new \RuntimeException('El documento Charter no está disponible en el almacenamiento configurado.');
+    }
+
+    public function limpiarRutaAbsoluta(string $path): void
+    {
+        if (isset($this->temporaryCopies[$path])) {
+            @unlink($path);
+            unset($this->temporaryCopies[$path]);
+        }
+    }
+
+    private function storeNewPrivatePdf(string $path, string $contents): void
+    {
+        $disk = Storage::disk('charter_private');
+        if ($disk->exists($path) || $disk->put($path, $contents) !== true) {
+            throw new \RuntimeException('No fue posible persistir el PDF Charter en almacenamiento privado.');
+        }
     }
 
     private function normalizeHtmlDocument(string $html): string

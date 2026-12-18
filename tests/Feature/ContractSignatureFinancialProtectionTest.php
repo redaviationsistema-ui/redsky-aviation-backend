@@ -24,6 +24,12 @@ class ContractSignatureFinancialProtectionTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['charter_payments.payment_writes_enabled' => true]);
+    }
+
     public function test_completed_signature_creates_one_reusable_pending_placeholder_and_enables_valid_flow(): void
     {
         $context = $this->makeContext();

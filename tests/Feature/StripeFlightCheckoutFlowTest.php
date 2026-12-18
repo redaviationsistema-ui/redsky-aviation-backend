@@ -27,11 +27,64 @@ class StripeFlightCheckoutFlowTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // This suite explicitly exercises Stripe creation using mocked SDK aliases.
+        config(['charter_payments.payment_writes_enabled' => true]);
+    }
+
     protected function tearDown(): void
     {
         Mockery::close();
 
         parent::tearDown();
+    }
+
+    public function test_closed_charter_write_switch_blocks_checkout_intent_and_wire_creation(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['charter_payments.payment_writes_enabled' => false]);
+
+        foreach ([
+            ['/api/v1/cliente/stripe/payment-intent', []],
+            ['/api/v1/cliente/stripe/checkout/create', [
+                'success_url' => 'https://example.test/success',
+                'cancel_url' => 'https://example.test/cancel',
+            ]],
+            ['/api/v1/cliente/stripe/wire-intent', []],
+        ] as [$path, $extra]) {
+            $this->withToken($context['token'])
+                ->postJson($path, ['flight_request_id' => $context['flightRequest']->id, ...$extra])
+                ->assertStatus(423)
+                ->assertJsonPath('code', 'PAYMENT_WRITES_DISABLED');
+        }
+
+        $this->assertDatabaseMissing('charter_payment_operations', ['reservation_id' => $context['reservation']->id]);
+        $this->assertSame(0, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+    }
+
+    public function test_closed_switch_does_not_replay_uncertain_persisted_operation_to_stripe(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        $service = app(\App\Servicios\Pagos\CharterPaymentOperationService::class);
+        $payload = ['amount' => 1599000, 'currency' => 'usd'];
+        $created = $service->acquire($context['reservation'], $context['flightRequest'], $context['user']->id,
+            'payment_intent', 1599000, 'USD', $payload);
+        self::assertTrue($created['should_call_stripe']);
+        $operation = $created['operation'];
+        $operation->forceFill(['state' => 'uncertain', 'last_attempt_at' => now()->subMinutes(5)])->save();
+
+        config(['charter_payments.payment_writes_enabled' => false]);
+        $recovery = $service->acquire($context['reservation'], $context['flightRequest'], $context['user']->id,
+            'payment_intent', 1599000, 'USD', $payload);
+
+        self::assertSame('PAYMENT_WRITES_DISABLED', $recovery['conflict']);
+        self::assertSame('uncertain', $operation->fresh()->state);
+        self::assertSame(1, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
+        self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
     public function test_create_checkout_returns_checkout_url_and_updates_pending_state(): void

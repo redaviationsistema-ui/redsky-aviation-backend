@@ -19,6 +19,12 @@ class StripeWebhookClientAuditTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['charter_payments.payment_writes_enabled' => true]);
+    }
+
     protected function tearDown(): void
     {
         Mockery::close();
@@ -28,6 +34,7 @@ class StripeWebhookClientAuditTest extends TestCase
 
     public function test_payment_intent_succeeded_webhook_is_idempotent_without_confirming_flight(): void
     {
+        config(['charter_payments.payment_writes_enabled' => false]);
         [$flightRequest, $reservation, $payment] = $this->createPendingReservationContext(
             paymentIntentId: 'pi_webhook_success_001',
             checkoutSessionId: 'cs_webhook_success_001',
