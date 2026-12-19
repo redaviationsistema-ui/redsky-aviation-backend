@@ -11,7 +11,10 @@ class EmptyLeg extends Model
 {
     use SoftDeletes;
 
-    protected $fillable = ['aircraft_id', 'origin_airport_id', 'destination_airport_id', 'departure_at', 'arrival_at'];
+    protected $fillable = [
+        'aircraft_id', 'origin_airport_id', 'destination_airport_id',
+        'origin_timezone', 'destination_timezone', 'departure_at', 'arrival_at',
+    ];
 
     protected $dateFormat = 'Y-m-d H:i:sP';
 

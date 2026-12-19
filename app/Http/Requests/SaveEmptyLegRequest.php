@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
 
 class SaveEmptyLegRequest extends FormRequest
 {
@@ -15,6 +16,8 @@ class SaveEmptyLegRequest extends FormRequest
             'aircraft_id' => [$presence, 'required', 'integer', 'min:1'],
             'origin_airport_id' => [$presence, 'required', 'integer', 'min:1'],
             'destination_airport_id' => [$presence, 'required', 'integer', 'min:1'],
+            'origin_timezone' => ['sometimes', 'nullable', 'string', 'max:100', Rule::in([...\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC), 'UTC'])],
+            'destination_timezone' => ['sometimes', 'nullable', 'string', 'max:100', Rule::in([...\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC), 'UTC'])],
             'departure_at' => [$presence, ...$instant],
             'arrival_at' => [$presence, ...$instant],
             'booking_deadline_at' => [$presence, ...$instant],

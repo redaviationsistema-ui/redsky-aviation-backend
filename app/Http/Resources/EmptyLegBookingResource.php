@@ -5,6 +5,7 @@ namespace App\Http\Resources;
 use App\Enumeraciones\EmptyLegBookingStatus as Status;
 use App\Modelos\Aeropuerto;
 use App\Modelos\EmptyLegBooking;
+use App\Servicios\EmptyLegs\EmptyLegTimezone;
 use DateTimeInterface;
 
 class EmptyLegBookingResource
@@ -46,16 +47,27 @@ class EmptyLegBookingResource
                 'id' => $leg->id,
                 ...($owner ? [] : ['provider_id' => $leg->provider_id]),
                 'aircraft' => $leg->aircraft->only(['id', 'model', 'category', 'capacity']),
-                'origin_airport' => self::airport($leg->originAirport),
-                'destination_airport' => self::airport($leg->destinationAirport),
+                'origin_airport' => self::airport($leg->originAirport, EmptyLegTimezone::effective(
+                    $leg->origin_timezone, $leg->originAirport->timezone,
+                )),
+                'destination_airport' => self::airport($leg->destinationAirport, EmptyLegTimezone::effective(
+                    $leg->destination_timezone, $leg->destinationAirport->timezone,
+                )),
+                'origin_timezone' => EmptyLegTimezone::effective($leg->origin_timezone, $leg->originAirport->timezone),
+                'destination_timezone' => EmptyLegTimezone::effective($leg->destination_timezone, $leg->destinationAirport->timezone),
                 'departure_at' => $leg->departure_at->toISOString(),
                 'arrival_at' => $leg->arrival_at->toISOString(),
             ],
         ];
     }
 
-    private static function airport(Aeropuerto $airport): array
+    private static function airport(Aeropuerto $airport, ?string $effectiveTimezone = null): array
     {
-        return $airport->only(['id', 'iata', 'icao', 'name', 'city', 'country', 'timezone']);
+        $data = $airport->only(['id', 'iata', 'icao', 'name', 'city', 'country', 'timezone']);
+
+        return array_replace($data, [
+            'catalog_timezone' => $airport->timezone,
+            'timezone' => $effectiveTimezone ?? EmptyLegTimezone::effective(null, $airport->timezone),
+        ]);
     }
 }

@@ -9,6 +9,7 @@ use App\Modelos\EmptyLeg;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
 use App\Servicios\EmptyLegs\EmptyLegInventory;
+use App\Servicios\EmptyLegs\EmptyLegTimezone;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -186,8 +187,14 @@ class EmptyLegControlador extends ControladorBase
         $data = [
             'id' => $leg->id,
             'aircraft' => $leg->aircraft->only(['id', 'model', 'category', 'capacity']),
-            'origin_airport' => $this->airport($leg->originAirport),
-            'destination_airport' => $this->airport($leg->destinationAirport),
+            'origin_airport' => $this->airport($leg->originAirport, EmptyLegTimezone::effective(
+                $leg->origin_timezone, $leg->originAirport->timezone,
+            )),
+            'destination_airport' => $this->airport($leg->destinationAirport, EmptyLegTimezone::effective(
+                $leg->destination_timezone, $leg->destinationAirport->timezone,
+            )),
+            'origin_timezone' => EmptyLegTimezone::effective($leg->origin_timezone, $leg->originAirport->timezone),
+            'destination_timezone' => EmptyLegTimezone::effective($leg->destination_timezone, $leg->destinationAirport->timezone),
             'departure_at' => $leg->departure_at->toISOString(),
             'arrival_at' => $leg->arrival_at->toISOString(),
             'deleted_at' => $leg->deleted_at?->toISOString(),
@@ -271,8 +278,13 @@ class EmptyLegControlador extends ControladorBase
         return $leg->publication->status->value;
     }
 
-    private function airport(Aeropuerto $airport): array
+    private function airport(Aeropuerto $airport, ?string $effectiveTimezone = null): array
     {
-        return $airport->only(['id', 'iata', 'icao', 'name', 'city', 'country', 'timezone']);
+        $data = $airport->only(['id', 'iata', 'icao', 'name', 'city', 'country', 'timezone']);
+
+        return array_replace($data, [
+            'catalog_timezone' => $airport->timezone,
+            'timezone' => $effectiveTimezone ?? EmptyLegTimezone::effective(null, $airport->timezone),
+        ]);
     }
 }

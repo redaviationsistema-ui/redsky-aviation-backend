@@ -173,6 +173,52 @@ class EmptyLegPhaseOneTest extends TestCase
         $this->assertDatabaseHas('empty_leg_publications', ['empty_leg_id' => $id, 'status' => 'draft']);
     }
 
+    public function test_persists_per_leg_timezones_without_mutating_the_airport_catalog(): void
+    {
+        [$provider, , $payload] = $this->scenario();
+        $this->login($provider->user);
+
+        $this->postJson(self::OPERATOR, array_replace($payload, ['origin_timezone' => 'Mars/Olympus']))
+            ->assertUnprocessable()->assertJsonValidationErrors('origin_timezone');
+
+        $payload['origin_timezone'] = 'America/Mexico_City';
+        $payload['destination_timezone'] = 'Europe/Madrid';
+        $id = $this->postJson(self::OPERATOR, $payload)->assertCreated()
+            ->assertJsonPath('empty_leg.origin_timezone', 'America/Mexico_City')
+            ->assertJsonPath('empty_leg.destination_timezone', 'Europe/Madrid')
+            ->assertJsonPath('empty_leg.origin_airport.timezone', 'America/Mexico_City')
+            ->assertJsonPath('empty_leg.origin_airport.catalog_timezone', null)
+            ->assertJsonPath('empty_leg.destination_airport.timezone', 'Europe/Madrid')
+            ->json('empty_leg.id');
+
+        $this->assertDatabaseHas('empty_legs', [
+            'id' => $id,
+            'origin_timezone' => 'America/Mexico_City',
+            'destination_timezone' => 'Europe/Madrid',
+        ]);
+        $this->assertDatabaseHas('airports', [
+            'id' => $payload['origin_airport_id'],
+            'timezone' => null,
+        ]);
+
+        $this->patchJson(self::OPERATOR.'/'.$id, ['destination_timezone' => 'Europe/London'])
+            ->assertOk()
+            ->assertJsonPath('empty_leg.destination_timezone', 'Europe/London')
+            ->assertJsonPath('empty_leg.destination_airport.timezone', 'Europe/London');
+
+        $this->getJson(self::OPERATOR.'/'.$id)->assertOk()
+            ->assertJsonPath('empty_leg.origin_timezone', 'America/Mexico_City')
+            ->assertJsonPath('empty_leg.destination_timezone', 'Europe/London');
+
+        $this->login($provider->user);
+        $this->postJson(self::OPERATOR.'/'.$id.'/publish')->assertOk();
+        $this->login(Usuario::factory()->create(['role' => 'client']));
+        $this->getJson(self::CLIENT.'/'.$id)->assertOk()
+            ->assertJsonPath('empty_leg.origin_airport.timezone', 'America/Mexico_City')
+            ->assertJsonPath('empty_leg.origin_airport.catalog_timezone', null)
+            ->assertJsonPath('empty_leg.destination_airport.timezone', 'Europe/London');
+    }
+
     public function test_catalog_filters_and_paginates_only_eligible_publications(): void
     {
         [$provider, , $payload] = $this->scenario();
