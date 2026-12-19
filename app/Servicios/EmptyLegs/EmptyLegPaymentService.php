@@ -98,10 +98,18 @@ class EmptyLegPaymentService
 
         return [
             'booking_id' => (int) $booking->id,
+            // Keep the financial summary available even when the operational switch is off.
+            'payments_enabled' => (bool) config('empty_legs.payments_enabled'),
+            'bookings_enabled' => (bool) config('empty_legs.bookings_enabled'),
+            'payments_available' => $actions !== [],
+            // This service intentionally remains test-mode only. Never return a key that
+            // does not match the server-side test credentials used for PaymentIntents.
+            'stripe_publishable_key' => $this->clientPublishableKey($reasons),
             'booking_status' => $booking->status->value,
             'financial_status' => $booking->financial_status->value,
             'currency' => $booking->currency,
             'total_minor' => (int) $booking->total_minor,
+            'deposit_minor' => (int) $booking->deposit_minor,
             'paid_minor' => (int) $booking->paid_minor,
             'refunded_minor' => (int) $booking->refunded_minor,
             'outstanding_minor' => max(0, (int) $booking->total_minor - (int) $booking->paid_minor),
@@ -115,6 +123,22 @@ class EmptyLegPaymentService
             'unavailable_reasons' => array_values(array_unique($reasons)),
             'active_attempt' => $active ? $this->publicAttempt($active) : null,
         ];
+    }
+
+    private function clientPublishableKey(array $reasons): ?string
+    {
+        if ($reasons !== [] || app()->environment('production')) {
+            return null;
+        }
+
+        $secret = (string) config('services.stripe.secret');
+        $publishable = (string) config('services.stripe.publishable');
+        if (! preg_match('/^(sk|rk)_test_[A-Za-z0-9]+$/', $secret)
+            || ! preg_match('/^pk_test_[A-Za-z0-9]+$/', $publishable)) {
+            return null;
+        }
+
+        return $publishable;
     }
 
     public function createIntent(int $clientId, int $bookingId, Purpose $purpose, string $idempotencyKey): array
@@ -383,6 +407,9 @@ class EmptyLegPaymentService
         if (! $localSimulator) {
             if (! preg_match('/^(sk|rk)_test_/', (string) config('services.stripe.secret'))) {
                 $reasons[] = 'stripe_test_key_required';
+            }
+            if (! preg_match('/^pk_test_[A-Za-z0-9]+$/', (string) config('services.stripe.publishable'))) {
+                $reasons[] = 'stripe_test_publishable_key_required';
             }
             if (! filled(config('services.stripe.webhook_secret'))) {
                 $reasons[] = 'stripe_webhook_secret_required';
