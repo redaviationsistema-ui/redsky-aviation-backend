@@ -16,6 +16,15 @@ Route::prefix('public')->group(function () {
         'success' => true,
         'airports' => Aeropuerto::where('status', 'active')->orderBy('icao')->get(),
     ]));
+    Route::get('/timezones', fn () => response()->json([
+        'success' => true,
+        'timezones' => array_values(array_filter(
+            \DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC),
+            fn (string $timezone): bool => ! str_starts_with($timezone, 'Etc/GMT')
+                && ! in_array($timezone, ['UTC', 'GMT', 'UCT', 'Universal', 'Zulu'], true),
+        )),
+        'source' => 'IANA / PHP DateTimeZone',
+    ]));
     Route::get('/aircraft-preview', [AeronaveControlador::class, 'preview']);
     Route::post('/biometric/detect-face', [BiometricControlador::class, 'detectFace']);
     Route::get('/biometric/selfies/{user}', [BiometricControlador::class, 'showStoredSelfie'])
