@@ -127,14 +127,15 @@ class EmptyLegPaymentService
 
     private function clientPublishableKey(array $reasons): ?string
     {
-        if ($reasons !== [] || app()->environment('production')) {
+        if ($reasons !== []) {
             return null;
         }
 
         $secret = (string) config('services.stripe.secret');
         $publishable = (string) config('services.stripe.publishable');
-        if (! preg_match('/^(sk|rk)_test_[A-Za-z0-9]+$/', $secret)
-            || ! preg_match('/^pk_test_[A-Za-z0-9]+$/', $publishable)) {
+        $mode = app()->environment('production') ? 'live' : 'test';
+        if (! preg_match('/^(sk|rk)_'.$mode.'_[A-Za-z0-9]+$/', $secret)
+            || ! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', $publishable)) {
             return null;
         }
 
@@ -388,11 +389,11 @@ class EmptyLegPaymentService
         if (! config('empty_legs.payments_enabled')) {
             $reasons[] = 'payments_disabled';
         }
+        if (app()->environment('production') && ! config('empty_legs.live_payments_enabled')) {
+            $reasons[] = 'live_payments_not_enabled';
+        }
         if (! config('empty_legs.bookings_enabled')) {
             $reasons[] = 'bookings_disabled';
-        }
-        if (app()->environment('production')) {
-            $reasons[] = 'production_payments_blocked';
         }
         if (DB::getDriverName() !== 'pgsql') {
             $reasons[] = 'postgresql_required';
@@ -405,11 +406,12 @@ class EmptyLegPaymentService
             && LocalFileEmptyLegPaymentGateway::enabledForCurrentTarget()
             && $this->gateway instanceof LocalFileEmptyLegPaymentGateway;
         if (! $localSimulator) {
-            if (! preg_match('/^(sk|rk)_test_/', (string) config('services.stripe.secret'))) {
-                $reasons[] = 'stripe_test_key_required';
+            $mode = app()->environment('production') ? 'live' : 'test';
+            if (! preg_match('/^(sk|rk)_'.$mode.'_[A-Za-z0-9]+$/', (string) config('services.stripe.secret'))) {
+                $reasons[] = 'stripe_'.$mode.'_secret_required';
             }
-            if (! preg_match('/^pk_test_[A-Za-z0-9]+$/', (string) config('services.stripe.publishable'))) {
-                $reasons[] = 'stripe_test_publishable_key_required';
+            if (! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', (string) config('services.stripe.publishable'))) {
+                $reasons[] = 'stripe_'.$mode.'_publishable_key_required';
             }
             if (! filled(config('services.stripe.webhook_secret'))) {
                 $reasons[] = 'stripe_webhook_secret_required';

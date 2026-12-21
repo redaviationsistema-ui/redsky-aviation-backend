@@ -3,6 +3,7 @@
 return [
     'bookings_enabled' => env('EMPTY_LEG_BOOKINGS_ENABLED', false),
     'payments_enabled' => env('EMPTY_LEG_PAYMENTS_ENABLED', false),
+    'live_payments_enabled' => env('EMPTY_LEG_LIVE_PAYMENTS_ENABLED', false),
     'notifications_enabled' => env('EMPTY_LEG_NOTIFICATIONS_ENABLED', false),
     'push_enabled' => env('EMPTY_LEG_PUSH_ENABLED', false),
     'email_enabled' => env('EMPTY_LEG_EMAIL_ENABLED', false),

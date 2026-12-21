@@ -35,7 +35,8 @@ class EmptyLegFinancialPhase6DTest extends TestCase
             $this->markTestSkipped('PostgreSQL required.');
         }
         config(['app.env' => 'testing', 'empty_legs.bookings_enabled' => true, 'empty_legs.payments_enabled' => true,
-            'empty_legs.balance_due_days' => 30, 'services.stripe.secret' => 'sk_test_6d_local_only',
+            'empty_legs.balance_due_days' => 30, 'services.stripe.secret' => 'sk_test_6dLocalOnly',
+            'services.stripe.publishable' => 'pk_test_6dLocalOnly',
             'services.stripe.webhook_secret' => 'whsec_6d_local_only']);
         $this->gateway = new FakeEmptyLegPaymentGateway;
         $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);

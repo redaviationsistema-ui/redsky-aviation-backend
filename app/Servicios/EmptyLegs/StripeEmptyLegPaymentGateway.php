@@ -9,7 +9,8 @@ class StripeEmptyLegPaymentGateway implements EmptyLegPaymentGateway
     private function client(): StripeClient
     {
         $key = (string) config('services.stripe.secret');
-        abort_unless(preg_match('/^(sk|rk)_test_/', $key) === 1, 503, 'Stripe Test Mode no está configurado.');
+        $mode = app()->environment('production') ? 'live' : 'test';
+        abort_unless(preg_match('/^(sk|rk)_'.$mode.'_/', $key) === 1, 503, 'Stripe credentials do not match the application environment.');
 
         return new StripeClient($key);
     }

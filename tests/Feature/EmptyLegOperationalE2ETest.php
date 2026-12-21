@@ -40,7 +40,8 @@ class EmptyLegOperationalE2ETest extends TestCase
             'empty_legs.bookings_enabled' => true,
             'empty_legs.payments_enabled' => true,
             'empty_legs.balance_due_days' => 30,
-            'services.stripe.secret' => 'sk_test_8a3_local_only',
+            'services.stripe.secret' => 'sk_test_8a3LocalOnly',
+            'services.stripe.publishable' => 'pk_test_8a3LocalOnly',
             'services.stripe.webhook_secret' => 'whsec_8a3_local_only',
         ]);
         $this->gateway = new FakeEmptyLegPaymentGateway;
