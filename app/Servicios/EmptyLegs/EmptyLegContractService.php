@@ -1,0 +1,394 @@
+<?php
+
+namespace App\Servicios\EmptyLegs;
+
+use App\Modelos\EmptyLegBooking;
+use App\Modelos\EmptyLegContract;
+use App\Modelos\EmptyLegContractDocument;
+use App\Modelos\EmptyLegContractEvent;
+use App\Modelos\EmptyLegContractTemplate;
+use App\Servicios\Contratos\ContratoPdfServicio;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Throwable;
+
+class EmptyLegContractService
+{
+    public function __construct(
+        private readonly EmptyLegContractTemplateRegistry $templates,
+        private readonly ContratoPdfServicio $pdf,
+    ) {}
+
+    public function approvedTemplateVersion(): ?string
+    {
+        return $this->templates->active()?->version;
+    }
+
+    public function state(EmptyLegBooking $booking): array
+    {
+        $booking->loadMissing(['passengers', 'paymentAttempts', 'financialExceptions', 'refunds', 'contract.documents']);
+        $reasons = [];
+        $status = $booking->effectiveStatus(now('UTC'))->value;
+        $financial = $booking->financial_status?->value ?? (string) $booking->financial_status;
+        if (! in_array($status, ['confirmed', 'completed'], true)) {
+            $reasons[] = 'booking_not_confirmed';
+        }
+        if ($booking->passengers->count() !== (int) $booking->quantity || $booking->passengers->contains(fn ($p) => trim((string) $p->full_name) === '')) {
+            $reasons[] = 'passengers_incomplete';
+        }
+
+        $total = (int) $booking->total_minor;
+        $paid = (int) $booking->paid_minor;
+        $succeeded = (int) $booking->paymentAttempts->filter(function ($attempt): bool {
+            $value = $attempt->status?->value ?? (string) $attempt->status;
+
+            return $value === 'succeeded' && (int) $attempt->amount_received_minor > 0
+                && strtoupper((string) $attempt->amount_received_currency) === strtoupper((string) $attempt->currency);
+        })->sum('amount_received_minor');
+        $successfulRefunds = (int) $booking->refunds->filter(function ($refund): bool {
+            $status = $refund->status?->value ?? (string) $refund->status;
+
+            return $status === 'succeeded';
+        })->sum('amount_minor');
+        if ($financial !== 'paid' || $total <= 0 || (int) $booking->balance_minor !== 0 || $paid < $total || $succeeded < $total) {
+            $reasons[] = 'settlement_not_confirmed';
+        }
+        if ((int) $booking->refunded_minor > 0 || $successfulRefunds > 0 || in_array($financial, ['refund_pending', 'partially_refunded', 'refunded', 'review_required'], true)) {
+            $reasons[] = 'refund_or_financial_review';
+        }
+        if ($booking->financialExceptions->contains(fn ($exception) => in_array((string) $exception->status, ['open', 'unresolved'], true))) {
+            $reasons[] = 'financial_review_open';
+        }
+
+        $template = $this->templates->active();
+        if ($template === null) {
+            $reasons[] = 'approved_template_unavailable';
+        }
+        $reasons = array_values(array_unique($reasons));
+        $contract = $booking->contract;
+        $document = $contract?->documents->first();
+        $documentAvailable = $this->documentIntegrity($document);
+        $signedDocumentAvailable = $this->documentIntegrity($document, true);
+        $contractStatus = $contract?->status;
+        if (! $contractStatus) {
+            $contractStatus = in_array($status, ['cancelled', 'expired'], true) || $financial === 'refunded'
+                ? 'cancelled'
+                : (in_array('settlement_not_confirmed', $reasons, true) || in_array('booking_not_confirmed', $reasons, true)
+                    ? 'pending_settlement'
+                    : ($reasons === [] ? 'available_to_generate' : (count(array_diff($reasons, ['approved_template_unavailable'])) > 0 ? 'pending_requirements' : 'template_pending')));
+        }
+        if ($contract && $reasons === []) {
+            $contractStatus = $contract->status;
+        }
+
+        return [
+            'booking_id' => (int) $booking->id,
+            'contract' => $contract ? ['id' => (int) $contract->id, 'uuid' => $contract->contract_uuid, 'status' => $contractStatus, 'template_version' => $contract->template_version, 'document_version' => (int) $contract->current_document_version] : null,
+            'status' => $contractStatus,
+            'template' => ['status' => $template ? 'active' : $this->latestTemplateStatus(), 'version' => $template?->version],
+            'eligible' => $reasons === [],
+            'generation_status' => $document ? ($document->failure_code ? 'failed' : ($documentAvailable ? 'available' : 'pending')) : 'not_started',
+            'signature_status' => $document?->signature_status ?? 'not_started',
+            'actions' => [
+                'generate' => $reasons === [] && ($contract === null || $contractStatus === 'generation_failed'),
+                'view_document' => $documentAvailable,
+                'download_signed_document' => $signedDocumentAvailable,
+                'sign' => false,
+            ],
+            'reasons' => $reasons,
+            'contract_id' => $contract?->id,
+            'document_available' => $documentAvailable,
+            'signed_document_available' => $signedDocumentAvailable,
+            'snapshot_integrity' => $document ? $this->snapshotIntegrity($document) : null,
+            'generated_at' => $contract?->generated_at?->toIso8601String(),
+            'signed_at' => $contract?->signed_at?->toIso8601String(),
+        ];
+    }
+
+    public function requestGeneration(int $bookingId, int $clientId, int $actorId, string $idempotencyKey): array
+    {
+        $claim = DB::transaction(function () use ($bookingId, $clientId, $actorId, $idempotencyKey): array {
+            $booking = EmptyLegBooking::query()->whereKey($bookingId)->where('client_id', $clientId)->lockForUpdate()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts', 'financialExceptions', 'contract.documents'])->firstOrFail();
+            $template = $this->templates->active();
+            $state = $this->state($booking);
+            if (! $state['eligible'] || ! $template) {
+                $reason = $state['reasons'][0] ?? 'generation_not_available';
+                EmptyLegContractEvent::query()->create([
+                    'contract_id' => $booking->contract?->id, 'empty_leg_booking_id' => $booking->id, 'actor_user_id' => $actorId,
+                    'event' => 'generation_blocked', 'from_status' => $state['status'], 'to_status' => $state['status'],
+                    'reason_code' => $reason, 'idempotency_key_hash' => hash('sha256', $idempotencyKey), 'metadata' => ['eligible' => $state['eligible']],
+                ]);
+
+                return ['blocked' => true, 'state' => $state];
+            }
+
+            $existingContract = $booking->contract;
+            $existingDocument = $existingContract?->documents->first();
+            if ($existingDocument && $this->documentIntegrity($existingDocument)) {
+                return ['existing' => true, 'booking_id' => $booking->id];
+            }
+            if ($existingDocument && ! $existingDocument->failure_code) {
+                return ['in_progress' => true, 'state' => $this->state($booking)];
+            }
+
+            $snapshot = $this->buildSnapshot($booking, $template, $existingContract?->contract_uuid ?? (string) Str::uuid());
+            $contract = $existingContract ?: EmptyLegContract::query()->create([
+                'empty_leg_booking_id' => $booking->id, 'contract_uuid' => $snapshot['document']['contract_uuid'],
+                'status' => 'generating', 'template_version' => $template->version,
+            ]);
+            $version = (int) $contract->current_document_version + 1;
+            $document = EmptyLegContractDocument::query()->create([
+                'contract_id' => $contract->id, 'version' => $version, 'template_version' => $template->version,
+                'snapshot' => $snapshot, 'snapshot_sha256' => $this->snapshotHash($snapshot),
+                'document_name' => 'Contrato Empty Legs '.$booking->folio,
+                'signature_anchor' => '/sig_empty_leg_client/', 'signer_user_id' => $booking->client_id,
+                'signature_status' => 'not_started',
+            ]);
+            $contract->forceFill(['status' => 'generating', 'template_version' => $template->version, 'current_document_version' => $version, 'snapshot' => $snapshot, 'failure_code' => null, 'failure_details' => null])->save();
+            EmptyLegContractEvent::query()->create([
+                'contract_id' => $contract->id, 'empty_leg_booking_id' => $booking->id, 'actor_user_id' => $actorId,
+                'event' => 'generation_started', 'from_status' => $existingContract?->status, 'to_status' => 'generating',
+                'idempotency_key_hash' => hash('sha256', $idempotencyKey), 'metadata' => ['document_version' => $version, 'template_version' => $template->version],
+            ]);
+
+            return ['document_id' => $document->id, 'contract_id' => $contract->id, 'booking_id' => $booking->id, 'contract_uuid' => $contract->contract_uuid, 'version' => $version, 'snapshot' => $snapshot];
+        }, 3);
+
+        if (! empty($claim['blocked']) || ! empty($claim['in_progress'])) {
+            return ['status_code' => 409, 'state' => $claim['state']];
+        }
+        if (! empty($claim['existing'])) {
+            return ['status_code' => 200, 'state' => $this->state(EmptyLegBooking::query()->findOrFail($claim['booking_id']))];
+        }
+
+        try {
+            $stored = $this->pdf->guardarEmptyLegContract($claim['contract_uuid'], $claim['version'], $claim['snapshot']);
+            DB::transaction(function () use ($claim, $stored, $actorId, $idempotencyKey): void {
+                $document = EmptyLegContractDocument::query()->lockForUpdate()->findOrFail($claim['document_id']);
+                $contract = EmptyLegContract::query()->lockForUpdate()->findOrFail($claim['contract_id']);
+                $document->forceFill(['pdf_private_path' => $stored['path'], 'pdf_sha256' => $stored['sha256'], 'generated_at' => now()])->save();
+                $contract->forceFill(['status' => 'document_available', 'generated_at' => now(), 'failure_code' => null, 'failure_details' => null])->save();
+                EmptyLegContractEvent::query()->create([
+                    'contract_id' => $contract->id, 'empty_leg_booking_id' => $claim['booking_id'], 'actor_user_id' => $actorId,
+                    'event' => 'generation_completed', 'from_status' => 'generating', 'to_status' => 'document_available',
+                    'idempotency_key_hash' => hash('sha256', $idempotencyKey), 'metadata' => ['document_version' => $document->version, 'pdf_sha256' => $stored['sha256'], 'snapshot_sha256' => $document->snapshot_sha256],
+                ]);
+            }, 3);
+        } catch (Throwable $exception) {
+            DB::transaction(function () use ($claim, $exception, $actorId, $idempotencyKey): void {
+                $document = EmptyLegContractDocument::query()->lockForUpdate()->find($claim['document_id']);
+                $contract = EmptyLegContract::query()->lockForUpdate()->find($claim['contract_id']);
+                $document?->forceFill(['failure_code' => 'pdf_generation_failed', 'failure_details' => ['exception' => class_basename($exception)]])->save();
+                $contract?->forceFill(['status' => 'generation_failed', 'failure_code' => 'pdf_generation_failed', 'failure_details' => ['exception' => class_basename($exception)]])->save();
+                EmptyLegContractEvent::query()->create([
+                    'contract_id' => $claim['contract_id'], 'empty_leg_booking_id' => $claim['booking_id'], 'actor_user_id' => $actorId,
+                    'event' => 'generation_failed', 'from_status' => 'generating', 'to_status' => 'generation_failed',
+                    'reason_code' => 'pdf_generation_failed', 'idempotency_key_hash' => hash('sha256', $idempotencyKey),
+                ]);
+            }, 3);
+
+            return ['status_code' => 503, 'state' => $this->state(EmptyLegBooking::query()->findOrFail($claim['booking_id']))];
+        }
+
+        return ['status_code' => 201, 'state' => $this->state(EmptyLegBooking::query()->findOrFail($claim['booking_id']))];
+    }
+
+    public function documentPath(EmptyLegBooking $booking, bool $signed = false): ?string
+    {
+        $booking->loadMissing('contract.documents');
+        $document = $booking->contract?->documents->first();
+        $path = $signed ? $document?->signed_pdf_private_path : $document?->pdf_private_path;
+
+        return $this->documentIntegrity($document, $signed) ? $path : null;
+    }
+
+    public function adminState(EmptyLegBooking $booking): array
+    {
+        $state = $this->state($booking);
+        $state['actions'] = [
+            'view' => true,
+            'view_history' => true,
+            'generate' => false,
+            'view_document' => $state['document_available'],
+            'download_signed_document' => $state['signed_document_available'],
+            'sign' => false,
+        ];
+
+        return $state;
+    }
+
+    public function providerState(EmptyLegBooking $booking): array
+    {
+        $state = $this->state($booking);
+        if (is_array($state['contract'])) {
+            unset($state['contract']['uuid'], $state['contract']['id']);
+        }
+        $state['contract_id'] = null;
+        $state['actions'] = [
+            'view' => true,
+            'view_document' => false,
+            'download_signed_document' => false,
+            'generate' => false,
+            'sign' => false,
+        ];
+
+        return $state;
+    }
+
+    public function isDocumentIntegrityValid(?EmptyLegContractDocument $document, bool $signed = false): bool
+    {
+        return $this->documentIntegrity($document, $signed);
+    }
+
+    private function privateFileExists(?string $path): bool
+    {
+        if (! $path || str_starts_with($path, '/') || str_contains($path, '..')) {
+            return false;
+        }
+        foreach (['charter_private', 'private'] as $disk) {
+            try {
+                if (Storage::disk($disk)->exists($path)) {
+                    return true;
+                }
+            } catch (Throwable) { /* Unavailable storage is not document availability. */
+            }
+        }
+
+        return false;
+    }
+
+    private function snapshotIntegrity(EmptyLegContractDocument $document): bool
+    {
+        return $document->snapshot_sha256 !== null
+            && hash_equals($document->snapshot_sha256, $this->snapshotHash($document->snapshot ?? []));
+    }
+
+    private function documentIntegrity(?EmptyLegContractDocument $document, bool $signed = false): bool
+    {
+        if (! $document || ! $this->snapshotIntegrity($document)) {
+            return false;
+        }
+        $path = $signed ? $document->signed_pdf_private_path : $document->pdf_private_path;
+        $expected = $signed ? $document->signed_pdf_sha256 : $document->pdf_sha256;
+        if (! $path || ! $expected) {
+            return false;
+        }
+        foreach (['charter_private', 'private'] as $diskName) {
+            try {
+                $disk = Storage::disk($diskName);
+                if ($disk->exists($path)) {
+                    return hash_equals($expected, hash('sha256', $disk->get($path)));
+                }
+            } catch (Throwable) {
+                continue;
+            }
+        }
+
+        return false;
+    }
+
+    private function latestTemplateStatus(): string
+    {
+        $status = EmptyLegContractTemplate::query()->latest('id')->value('status');
+        if ($status === 'active') {
+            return 'integrity_invalid';
+        }
+
+        return $status ?: 'not_configured';
+    }
+
+    private function buildSnapshot(EmptyLegBooking $booking, EmptyLegContractTemplate $template, string $contractUuid): array
+    {
+        $booking->loadMissing(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts']);
+        $leg = $booking->publication?->emptyLeg;
+        $currency = strtoupper((string) $booking->currency);
+        $succeeded = $booking->paymentAttempts->filter(function ($attempt) use ($currency): bool {
+            $status = $attempt->status?->value ?? (string) $attempt->status;
+
+            return $status === 'succeeded' && strtoupper((string) $attempt->amount_received_currency) === $currency;
+        });
+        $sum = (int) $succeeded->sum('amount_received_minor');
+        $balance = max(0, (int) $booking->total_minor - $sum);
+        $generatedAt = now('UTC');
+
+        return [
+            'document' => [
+                'contract_uuid' => $contractUuid,
+                'contract_code' => 'EL-'.strtoupper(substr(str_replace('-', '', $contractUuid), 0, 12)),
+                'template_version' => $template->version,
+                'generated_at' => $generatedAt->toIso8601String(),
+                'signature_anchor' => '/sig_empty_leg_client/',
+            ],
+            'company' => $template->company_snapshot,
+            'client' => [
+                'name' => (string) ($booking->client?->name ?? ''),
+                'email' => (string) ($booking->client?->email ?? ''),
+                'phone' => (string) ($booking->client?->phone ?? ''),
+            ],
+            'booking' => ['id' => (int) $booking->id, 'folio' => (string) $booking->folio, 'quantity' => (int) $booking->quantity, 'status' => $booking->status?->value ?? (string) $booking->status],
+            'route' => [
+                'origin' => ['city' => (string) ($leg?->originAirport?->city ?: $leg?->originAirport?->name ?: ''), 'name' => (string) ($leg?->originAirport?->name ?? ''), 'code' => (string) ($leg?->originAirport?->iata ?: $leg?->originAirport?->icao ?: '')],
+                'destination' => ['city' => (string) ($leg?->destinationAirport?->city ?: $leg?->destinationAirport?->name ?: ''), 'name' => (string) ($leg?->destinationAirport?->name ?? ''), 'code' => (string) ($leg?->destinationAirport?->iata ?: $leg?->destinationAirport?->icao ?: '')],
+                'departure' => $this->localFlightTime($leg?->departure_at, (string) ($leg?->origin_timezone ?: $leg?->originAirport?->timezone ?: 'UTC')),
+                'arrival' => $this->localFlightTime($leg?->arrival_at, (string) ($leg?->destination_timezone ?: $leg?->destinationAirport?->timezone ?: 'UTC')),
+            ],
+            'aircraft' => ['model' => trim(implode(' ', array_filter([$leg?->aircraft?->manufacturer, $leg?->aircraft?->model]))), 'registration' => (string) ($leg?->aircraft?->registration ?? ''), 'category' => (string) ($leg?->aircraft?->category ?? '')],
+            'passengers' => $booking->passengers->map(fn ($passenger) => ['position' => (int) $passenger->position, 'name' => (string) $passenger->full_name])->values()->all(),
+            'economics' => [
+                'currency' => $currency,
+                'unit_price_minor' => (int) $booking->unit_price_minor,
+                'total_minor' => (int) $booking->total_minor,
+                'deposit_minor' => (int) $booking->deposit_minor,
+                'paid_minor' => $sum,
+                'balance_minor' => $balance,
+                'financial_status' => $booking->financial_status?->value ?? (string) $booking->financial_status,
+                'unit_price_display' => $this->money((int) $booking->unit_price_minor, $currency),
+                'total_display' => $this->money((int) $booking->total_minor, $currency),
+                'deposit_display' => $this->money((int) $booking->deposit_minor, $currency),
+                'paid_display' => $this->money($sum, $currency),
+                'balance_display' => $this->money($balance, $currency),
+                'balance_status' => $balance === 0 ? 'Liquidado' : 'Pendiente',
+                'payments' => $succeeded->map(fn ($attempt) => ['purpose' => $attempt->purpose?->value ?? (string) $attempt->purpose, 'amount_minor' => (int) $attempt->amount_received_minor, 'currency' => $currency, 'confirmed_at' => $attempt->paid_at?->toIso8601String()])->values()->all(),
+            ],
+            'legal_sections' => array_values($template->legal_sections),
+        ];
+    }
+
+    private function localFlightTime(?CarbonImmutable $time, string $timezone): array
+    {
+        try {
+            $zone = new \DateTimeZone($timezone);
+            $local = $time?->setTimezone($zone);
+
+            return ['utc' => $time?->utc()->toIso8601String(), 'local' => $local?->format('Y-m-d H:i T'), 'timezone' => $zone->getName()];
+        } catch (Throwable) {
+            return ['utc' => $time?->utc()->toIso8601String(), 'local' => $time?->utc()->format('Y-m-d H:i T'), 'timezone' => 'UTC'];
+        }
+    }
+
+    private function money(int $minor, string $currency): string
+    {
+        return $currency.' '.number_format($minor / 100, 2, '.', ',');
+    }
+
+    private function snapshotHash(array $snapshot): string
+    {
+        return hash('sha256', json_encode($this->canonicalize($snapshot), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    }
+
+    private function canonicalize(array $value): array
+    {
+        foreach ($value as $key => $item) {
+            if (is_array($item)) {
+                $value[$key] = $this->canonicalize($item);
+            }
+        }
+        if (! array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+
+        return $value;
+    }
+}

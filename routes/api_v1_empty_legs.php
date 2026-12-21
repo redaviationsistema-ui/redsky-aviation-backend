@@ -1,6 +1,9 @@
 <?php
 
 use App\Http\Controladores\EmptyLegBookingControlador;
+use App\Http\Controladores\EmptyLegContractControlador;
+use App\Http\Controladores\EmptyLegContractAdminControlador;
+use App\Http\Controladores\EmptyLegContractTemplateAdminControlador;
 use App\Http\Controladores\EmptyLegControlador;
 use App\Http\Controladores\EmptyLegFinancialControlador;
 use App\Http\Controladores\EmptyLegPaymentControlador;
@@ -42,6 +45,15 @@ Route::prefix('client/empty-legs')->middleware($clientEmptyLegMiddleware)->group
 });
 
 Route::prefix('admin/empty-legs')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/contract-templates', [EmptyLegContractAdminControlador::class, 'templates']);
+    Route::get('/contract-templates/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');
+    Route::get('/contract-templates/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');
+    Route::get('/contracts/summary', [EmptyLegContractAdminControlador::class, 'summary']);
+    Route::get('/contracts', [EmptyLegContractAdminControlador::class, 'contracts']);
+    Route::get('/contracts/{contract}/events', [EmptyLegContractAdminControlador::class, 'contractEvents'])->whereNumber('contract');
+    Route::get('/contracts/{contract}/pdf', [EmptyLegContractAdminControlador::class, 'pdf'])->whereNumber('contract');
+    Route::get('/contracts/{contract}/signed-pdf', [EmptyLegContractAdminControlador::class, 'signedPdf'])->whereNumber('contract');
+    Route::get('/contracts/{contract}', [EmptyLegContractAdminControlador::class, 'contract'])->whereNumber('contract');
     Route::get('/financial-capabilities', [EmptyLegCapabilitiesControlador::class, 'show']);
     Route::post('/{leg}/complete', [EmptyLegOperationalControlador::class, 'completeAdmin'])->whereNumber('leg');
     Route::get('/', [EmptyLegControlador::class, 'adminIndex']);
@@ -80,6 +92,11 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
     Route::post('/{booking}/payment-intents', [EmptyLegPaymentControlador::class, 'createIntent'])
         ->whereNumber('booking')->middleware('throttle:6,1');
     Route::get('/{booking}/payments', [EmptyLegPaymentControlador::class, 'index'])->whereNumber('booking');
+    Route::get('/{booking}/contract', [EmptyLegContractControlador::class, 'show'])->whereNumber('booking');
+    Route::post('/{booking}/contract/generate', [EmptyLegContractControlador::class, 'generate'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
+    Route::get('/{booking}/contract/pdf', [EmptyLegContractControlador::class, 'pdf'])->whereNumber('booking');
+    Route::get('/{booking}/contract/signed-pdf', [EmptyLegContractControlador::class, 'signedPdf'])->whereNumber('booking');
     Route::get('/{booking}/payments/{payment}', [EmptyLegPaymentControlador::class, 'show'])->whereNumber('booking');
     Route::post('/{booking}/payments/{payment}/reconcile', [EmptyLegPaymentControlador::class, 'reconcile'])
         ->whereNumber('booking')->middleware('throttle:6,1');
@@ -89,6 +106,8 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
 
 Route::get('/operator/empty-leg-bookings/{booking}', [EmptyLegBookingControlador::class, 'providerShow'])
     ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+Route::get('/operator/empty-leg-bookings/{booking}/contract', [EmptyLegContractControlador::class, 'providerShow'])
+    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
 Route::post('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'createRescheduleProposal'])
     ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
 Route::get('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'providerProposals'])
@@ -97,6 +116,26 @@ Route::get('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [Empty
 Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/', [EmptyLegBookingControlador::class, 'adminIndex']);
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'adminShow'])->whereNumber('booking');
+});
+
+Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/', [EmptyLegContractAdminControlador::class, 'templates']);
+    Route::get('/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');
+    Route::get('/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');
+    Route::post('/', [EmptyLegContractTemplateAdminControlador::class, 'store']);
+    Route::post('/{template}/submit', [EmptyLegContractTemplateAdminControlador::class, 'submit'])->whereNumber('template');
+    Route::post('/{template}/approve', [EmptyLegContractTemplateAdminControlador::class, 'approve'])->whereNumber('template');
+    Route::post('/{template}/activate', [EmptyLegContractTemplateAdminControlador::class, 'activate'])->whereNumber('template');
+    Route::post('/{template}/retire', [EmptyLegContractTemplateAdminControlador::class, 'retire'])->whereNumber('template');
+});
+
+Route::prefix('admin/empty-leg-contracts')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/summary', [EmptyLegContractAdminControlador::class, 'summary']);
+    Route::get('/', [EmptyLegContractAdminControlador::class, 'contracts']);
+    Route::get('/{contract}/events', [EmptyLegContractAdminControlador::class, 'contractEvents'])->whereNumber('contract');
+    Route::get('/{contract}/pdf', [EmptyLegContractAdminControlador::class, 'pdf'])->whereNumber('contract');
+    Route::get('/{contract}/signed-pdf', [EmptyLegContractAdminControlador::class, 'signedPdf'])->whereNumber('contract');
+    Route::get('/{contract}', [EmptyLegContractAdminControlador::class, 'contract'])->whereNumber('contract');
 });
 
 Route::prefix('operator')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {

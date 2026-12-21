@@ -28,16 +28,48 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use Mockery;
 use Tests\Support\TestDatabaseIsolationGuard;
+use Tests\Support\A1PreparedSchemaGuard;
 use Tests\TestCase;
 
 class CharterPaymentOperationConcurrencyTest extends TestCase
 {
     use RefreshDatabase;
 
+    /** @var array<int, array<string, int>> */
+    private array $syntheticReservationContexts = [];
+
+    /** @var array<int, string> */
+    private array $syntheticTemporaryDirectories = [];
+
     protected function setUp(): void
     {
         parent::setUp();
         config(['charter_payments.payment_writes_enabled' => true]);
+    }
+
+    protected function tearDown(): void
+    {
+        $cleanupErrors = [];
+        foreach (array_reverse($this->syntheticReservationContexts) as $context) {
+            try {
+                $this->deleteReservationContext($context);
+            } catch (\Throwable $exception) {
+                $cleanupErrors[] = $exception->getMessage();
+            }
+        }
+        foreach (array_reverse($this->syntheticTemporaryDirectories) as $directory) {
+            try {
+                $this->removeSyntheticDirectory($directory);
+            } catch (\Throwable $exception) {
+                $cleanupErrors[] = $exception->getMessage();
+            }
+        }
+
+        parent::tearDown();
+
+        if ($cleanupErrors !== []) {
+            throw new \RuntimeException('Synthetic Charter fixture cleanup failed: '.implode('; ', $cleanupErrors));
+        }
     }
 
     protected function beginDatabaseTransaction(): void
@@ -79,6 +111,24 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
 
         $this->deleteReservationContext($sameChannel);
         $this->deleteReservationContext($crossChannel);
+    }
+
+    public function test_synthetic_fixture_cleanup_runs_after_a_controlled_exception(): void
+    {
+        $context = $this->createReservationContext('A6-CLEANUP-EXCEPTION');
+        $reservationId = $context['reservation_id'];
+
+        try {
+            try {
+                throw new \RuntimeException('controlled fixture failure');
+            } catch (\RuntimeException $exception) {
+                self::assertSame('controlled fixture failure', $exception->getMessage());
+            }
+        } finally {
+            $this->deleteReservationContext($context);
+        }
+
+        $this->assertDatabaseMissing('reservations', ['id' => $reservationId]);
     }
 
     public function test_independent_webhook_workers_converge_on_one_charter_payment(): void
@@ -332,6 +382,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         if (! mkdir($storageRoot, 0700, true) && ! is_dir($storageRoot)) {
             throw new \RuntimeException('Could not prepare temporary fake storage root.');
         }
+        $this->syntheticTemporaryDirectories[] = $storageRoot;
 
         $workers = [
             ['ids' => $ids, 'action' => 'http_docusign', 'contract_id' => $contract->id,
@@ -356,16 +407,13 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         self::assertNotEmpty($contract->fresh()->signed_pdf_path);
         self::assertFileExists($storageRoot.'/'.$contract->fresh()->signed_pdf_path);
         self::assertSame('%PDF-concurrent-http-completion', file_get_contents($storageRoot.'/'.$contract->fresh()->signed_pdf_path));
-        self::assertSame(1, DB::table('audit_logs')->where('action', 'docusign_contract_completed')->count());
-        self::assertSame(1, DB::table('audit_logs')->where('action', 'docusign_completed_duplicate')->count());
+        self::assertSame(1, DB::table('audit_logs')->where('entity', 'reservation_contract')
+            ->where('entity_id', (string) $contract->id)->where('action', 'docusign_contract_completed')->count());
+        self::assertSame(1, DB::table('audit_logs')->where('entity', 'reservation_contract')
+            ->where('entity_id', (string) $contract->id)->where('action', 'docusign_completed_duplicate')->count());
 
-        foreach (glob($storageRoot.'/*') ?: [] as $directory) {
-            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
-                $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
-            }
-            rmdir($directory);
-        }
-        rmdir($storageRoot);
+        $this->removeSyntheticDirectory($storageRoot);
+        $this->forgetSyntheticDirectory($storageRoot);
         $this->deleteReservationContext($ids);
     }
 
@@ -483,6 +531,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
     {
         $directory = sys_get_temp_dir().'/charter-webhook-race-'.bin2hex(random_bytes(8));
         mkdir($directory, 0700);
+        $this->syntheticTemporaryDirectories[] = $directory;
         $barrier = $directory.'/go';
         $children = [];
         foreach ($workers as $index => $worker) {
@@ -490,12 +539,16 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             if ($pid === -1) throw new \RuntimeException('Unable to fork webhook worker.');
             if ($pid === 0) {
                 try {
+                    putenv('CHARTER_PAYMENT_WRITES_ENABLED=true');
                     DB::disconnect('pgsql'); DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
+                    A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
-                    $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
+                    if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
+                    $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
                     if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
+                        || $identity->host !== '127.0.0.1'
                         || (int) $identity->port !== 55433 || $identity->data_dir !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
                         throw new \RuntimeException('Webhook worker connected to an unexpected database.');
                     }
@@ -611,10 +664,12 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $deadline = microtime(true) + 10;
         while (count(glob($directory.'/ready-*') ?: []) < count($workers) && microtime(true) < $deadline) usleep(10000);
         touch($barrier);
+        $workerExitedSuccessfully = [];
         foreach ($children as $pid) {
             pcntl_waitpid($pid, $status);
-            self::assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0, 'Webhook worker failed.');
+            $workerExitedSuccessfully[] = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
         }
+        self::assertSame(array_fill(0, count($children), true), $workerExitedSuccessfully, 'Webhook worker failed.');
         $results = [];
         foreach (array_keys($workers) as $index) {
             $decoded = json_decode((string) file_get_contents($directory.'/result-'.$index.'.json'), true, flags: JSON_THROW_ON_ERROR);
@@ -623,6 +678,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         }
         foreach (glob($directory.'/*') ?: [] as $path) unlink($path);
         rmdir($directory);
+        $this->forgetSyntheticDirectory($directory);
         return $results;
     }
 
@@ -631,6 +687,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $token = bin2hex(random_bytes(8));
         $directory = sys_get_temp_dir().'/charter-payment-race-'.$token;
         mkdir($directory, 0700);
+        $this->syntheticTemporaryDirectories[] = $directory;
         $barrier = $directory.'/go';
         $children = [];
 
@@ -641,16 +698,20 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             }
             if ($pid === 0) {
                 try {
+                    putenv('CHARTER_PAYMENT_WRITES_ENABLED=true');
                     DB::disconnect('pgsql');
                     DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
+                    A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
+                    if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
                     $identity = DB::connection('pgsql')->selectOne(
-                        'SELECT current_database() AS db, current_user AS usr, inet_server_port() AS port, current_setting(\'data_directory\') AS data_dir'
+                        'SELECT current_database() AS db, current_user AS usr, host(inet_server_addr()) AS host, inet_server_port() AS port, current_setting(\'data_directory\') AS data_dir'
                     );
                     if ($identity->db !== 'skygroup_a1_charter_test_fresh'
                         || $identity->usr !== 'skygroup_a1_test'
+                        || $identity->host !== '127.0.0.1'
                         || (int) $identity->port !== 55433
                         || $identity->data_dir !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
                         throw new \RuntimeException('Worker connected to an unexpected database.');
@@ -721,10 +782,12 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             usleep(10000);
         }
         touch($barrier);
+        $workerExitedSuccessfully = [];
         foreach ($children as $pid) {
             pcntl_waitpid($pid, $status);
-            self::assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0, 'Concurrency worker failed.');
+            $workerExitedSuccessfully[] = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
         }
+        self::assertSame(array_fill(0, count($children), true), $workerExitedSuccessfully, 'Concurrency worker failed.');
 
         $results = [];
         foreach (array_keys($workers) as $index) {
@@ -737,12 +800,14 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             unlink($path);
         }
         rmdir($directory);
+        $this->forgetSyntheticDirectory($directory);
 
         return $results;
     }
 
     private function createReservationContext(string $code): array
     {
+        $code .= '-'.strtolower(\Illuminate\Support\Str::random(8));
         $client = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT, 'status' => 'active']);
         $providerUser = Usuario::factory()->create(['role' => Usuario::ROLE_PROVIDER, 'status' => 'active']);
         $provider = Proveedor::query()->create([
@@ -775,7 +840,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             'commercial_snapshot_hash' => hash('sha256', 'snapshot-'.$code),
         ]);
 
-        return [
+        $context = [
             'reservation_id' => $reservation->id,
             'flight_request_id' => $flightRequest->id,
             'user_id' => $client->id,
@@ -784,6 +849,9 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             'aircraft_id' => $aircraft->id,
             'quote_id' => $quote->id,
         ];
+        $this->syntheticReservationContexts[] = $context;
+
+        return $context;
     }
 
     private function createManualRaceContext(string $code): array
@@ -797,12 +865,28 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         ]);
         $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $admin->syncRoles(['admin'], 'admin');
-        return $ids + ['admin_id' => $admin->id];
+        $ids['admin_id'] = $admin->id;
+        $this->syntheticReservationContexts[array_key_last($this->syntheticReservationContexts)] = $ids;
+        return $ids;
     }
 
     private function deleteReservationContext(array $ids): void
     {
+        $contractIds = ContratoReserva::query()->where('reservation_id', $ids['reservation_id'])->pluck('id');
+        $paymentIds = Pago::query()->where('reservation_id', $ids['reservation_id'])->pluck('id');
+        $refundIds = CharterRefund::query()->where('reservation_id', $ids['reservation_id'])->pluck('id');
         $receiptIds = \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->pluck('id');
+        foreach ([
+            'reservation_contract' => $contractIds,
+            // Webhook audit records are keyed to reservation_id first, not payment_id.
+            'charter_payment_webhook' => collect([$ids['reservation_id']])->merge($paymentIds),
+            'charter_manual_payment_receipts' => $receiptIds,
+            'charter_refund' => $refundIds,
+        ] as $entity => $entityIds) {
+            if ($entityIds->isNotEmpty()) {
+                DB::table('audit_logs')->where('entity', $entity)->whereIn('entity_id', $entityIds->map(fn ($id) => (string) $id))->delete();
+            }
+        }
         DB::table('charter_manual_payment_identity_claims')->whereIn('receipt_id', $receiptIds)->delete();
         \App\Modelos\CharterManualPaymentReceipt::query()->whereIn('id', $receiptIds)->update(['payment_id' => null]);
         \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->delete();
@@ -819,5 +903,22 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         Usuario::query()->whereKey($ids['user_id'])->delete();
         Usuario::query()->whereKey($ids['provider_user_id'])->delete();
         if (isset($ids['admin_id'])) Usuario::query()->whereKey($ids['admin_id'])->delete();
+    }
+
+    private function removeSyntheticDirectory(string $directory): void
+    {
+        if (! is_dir($directory)) return;
+        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($directory);
+    }
+
+    private function forgetSyntheticDirectory(string $directory): void
+    {
+        $this->syntheticTemporaryDirectories = array_values(array_filter(
+            $this->syntheticTemporaryDirectories,
+            static fn (string $path): bool => $path !== $directory,
+        ));
     }
 }

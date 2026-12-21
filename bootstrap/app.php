@@ -18,6 +18,7 @@ use App\Consola\Comandos\MigrarAlmacenamientoIdentidadComando;
 use App\Consola\Comandos\NormalizarDatosLegacySobrecargoComando;
 use App\Consola\Comandos\PerfilarFlotaAeronavesAdminComando;
 use App\Consola\Comandos\PrepararEmptyLegs8a1FixturesComando;
+use App\Consola\Comandos\PrepararEmptyLegsA1FixturesComando;
 use App\Consola\Comandos\PrepararIntegracionEmptyLegsComando;
 use App\Consola\Comandos\ProcesarEventosEmptyLegComando;
 use App\Consola\Comandos\ReintentarDevolucionesEmptyLegComando;
@@ -121,6 +122,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ExpirarEmptyLegBookingsComando::class,
         PrepararIntegracionEmptyLegsComando::class,
         PrepararEmptyLegs8a1FixturesComando::class,
+        PrepararEmptyLegsA1FixturesComando::class,
         ReintentarDevolucionesEmptyLegComando::class,
         ProcesarEventosEmptyLegComando::class,
         DetectarRecordatoriosEmptyLegComando::class,

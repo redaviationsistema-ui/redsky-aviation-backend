@@ -1,0 +1,144 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enumeraciones\EmptyLegPublicationStatus;
+use App\Modelos\EmptyLegContract;
+use App\Modelos\EmptyLegContractDocument;
+use App\Modelos\EmptyLegContractEvent;
+use App\Modelos\EmptyLegContractTemplate;
+use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\Usuario;
+use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use App\Servicios\EmptyLegs\EmptyLegService;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Str;
+use Symfony\Component\Process\Process;
+use Tests\Support\EmptyLegBookingFixtures;
+use Tests\TestCase;
+
+class EmptyLegContractConcurrencyTest extends TestCase
+{
+    use EmptyLegBookingFixtures;
+
+    public function test_two_simultaneous_generation_claims_create_only_one_document(): void
+    {
+        if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+            $this->markTestSkipped('Requires PostgreSQL and process support.');
+        }
+        $identity = DB::selectOne('SELECT current_database() db, current_user usr, inet_server_port() port, current_setting(\'data_directory\') data_dir');
+        $this->assertSame('skygroup_a1_charter_test_fresh', $identity->db);
+        $this->assertSame('skygroup_a1_test', $identity->usr);
+        $this->assertSame(55433, (int) $identity->port);
+        $this->assertSame('/tmp/skygroup_charter_a1_pgdata_fresh', $identity->data_dir);
+
+        $client = $this->client();
+        $leg = $this->leg();
+        $providerUserId = $leg->provider?->user_id;
+        app(EmptyLegService::class)->transition($leg->provider_id, $leg->id, EmptyLegPublicationStatus::Published, 'Synthetic concurrent contract test');
+        $publication = $leg->publication()->firstOrFail();
+        $booking = $publication->bookings()->create([
+            'folio' => (string) Str::uuid(), 'client_id' => $client->id, 'quantity' => 1, 'status' => 'confirmed',
+            'unit_price_minor' => $publication->price_per_seat_minor, 'currency' => $publication->currency,
+            'total_minor' => $publication->price_per_seat_minor, 'deposit_percent' => 100,
+            'deposit_minor' => $publication->price_per_seat_minor, 'balance_minor' => 0, 'expires_at' => now()->addDay(),
+            'paid_minor' => $publication->price_per_seat_minor, 'financial_status' => 'paid',
+        ]);
+        $booking->passengers()->create(['position' => 1, 'full_name' => 'Synthetic Passenger']);
+        $booking->paymentAttempts()->create([
+            'uuid' => (string) Str::uuid(), 'purpose' => 'full', 'status' => 'succeeded', 'currency' => $booking->currency,
+            'amount_requested_minor' => $booking->total_minor, 'amount_received_minor' => $booking->total_minor,
+            'amount_received_currency' => $booking->currency, 'idempotency_key_hash' => hash('sha256', 'contract-race-attempt-'.$booking->id),
+            'request_fingerprint' => hash('sha256', 'contract-race-fingerprint-'.$booking->id),
+            'stripe_idempotency_key' => 'contract-race-'.Str::random(24), 'stripe_status' => 'succeeded', 'paid_at' => now(),
+        ]);
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $template = $registry->createDraft([
+            'version' => 'race-'.Str::lower(Str::random(10)),
+            'company_snapshot' => ['legal_name' => 'Synthetic Company', 'identification' => 'SYNTHETIC', 'contact' => 'synthetic@example.test'],
+            'legal_sections' => [['title' => 'Fixture only', 'body' => 'Synthetic fixture content; no legal terms are approved by this test.']],
+        ], $client->id);
+        $template = $registry->submit($template, $client->id);
+        $reviewer = $this->client();
+        $template = $registry->approve($template, $reviewer->id, 'concurrency-fixture-reference');
+        $registry->activate($template);
+
+        $raceDirectory = sys_get_temp_dir().'/empty-leg-contract-race-'.bin2hex(random_bytes(8));
+        mkdir($raceDirectory, 0700);
+        $storageRoot = storage_path('framework/testing/empty-leg-contract-race-'.Str::uuid());
+        mkdir($storageRoot, 0770, true);
+        $processes = [];
+        try {
+            foreach ([1, 2] as $worker) {
+                $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_contract_generation_worker.php')], base_path());
+                $process->setEnv([
+                    'APP_ENV' => 'testing', 'A1_PGSQL_ISOLATED' => '1', 'DB_CONNECTION' => 'pgsql',
+                    'DB_HOST' => '127.0.0.1', 'DB_PORT' => '55433', 'DB_DATABASE' => 'skygroup_a1_charter_test_fresh',
+                    'DB_USERNAME' => 'skygroup_a1_test', 'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
+                    'DB_URL' => '', 'DATABASE_URL' => '', 'CHARTER_PRIVATE_STORAGE_DRIVER' => 'local',
+                ]);
+                $process->setInput(json_encode([
+                    'worker_name' => 'empty-leg-contract-worker-'.$worker.'-'.Str::random(6),
+                    'booking_id' => $booking->id, 'client_id' => $client->id,
+                    'idempotency_key' => 'race-worker-'.$worker.'-'.Str::random(12),
+                    'ready_path' => $raceDirectory.'/ready-'.$worker, 'go_path' => $raceDirectory.'/go',
+                    'storage_root' => $storageRoot,
+                ], JSON_THROW_ON_ERROR));
+                $process->start();
+                $processes[] = $process;
+            }
+            $deadline = microtime(true) + 15;
+            while ((! file_exists($raceDirectory.'/ready-1') || ! file_exists($raceDirectory.'/ready-2')) && microtime(true) < $deadline) {
+                usleep(10000);
+            }
+            $this->assertFileExists($raceDirectory.'/ready-1');
+            $this->assertFileExists($raceDirectory.'/ready-2');
+            file_put_contents($raceDirectory.'/go', 'go');
+            $results = [];
+            foreach ($processes as $process) {
+                $this->assertSame(0, $process->wait(), $process->getErrorOutput());
+                $results[] = json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+            }
+            $statuses = array_column($results, 'status_code');
+            $this->assertSame(1, count(array_filter($statuses, fn ($status) => $status === 201)));
+            $this->assertContains($statuses[0] === 201 ? $statuses[1] : $statuses[0], [200, 409]);
+            $this->assertSame(1, EmptyLegContract::query()->where('empty_leg_booking_id', $booking->id)->count());
+            $this->assertSame(1, EmptyLegContractDocument::query()->whereHas('contract', fn ($query) => $query->where('empty_leg_booking_id', $booking->id))->count());
+            $this->assertSame(2, EmptyLegContractEvent::query()->where('empty_leg_booking_id', $booking->id)->count());
+            $this->assertDatabaseCount('empty_leg_contract_templates', 1);
+        } finally {
+            foreach ($processes as $process) {
+                if ($process->isRunning()) {
+                    $process->stop(1);
+                }
+            }
+            $contractIds = EmptyLegContract::query()->where('empty_leg_booking_id', $booking->id)->pluck('id');
+            EmptyLegContractEvent::query()->where('empty_leg_booking_id', $booking->id)->delete();
+            EmptyLegContractDocument::query()->whereIn('contract_id', $contractIds)->delete();
+            EmptyLegContract::query()->whereIn('id', $contractIds)->delete();
+            EmptyLegContractTemplate::query()->whereKey($template->id)->delete();
+            EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->delete();
+            $booking->passengers()->delete();
+            $publicationId = $booking->publication_id;
+            $booking->delete();
+            $legId = $leg->id;
+            $aircraftId = $leg->aircraft_id;
+            $providerId = $leg->provider_id;
+            $airportIds = [$leg->origin_airport_id, $leg->destination_airport_id];
+            DB::table('empty_leg_event_outbox')->where('aggregate_id', $legId)->delete();
+            DB::table('aircraft_availability_blocks')->where('empty_leg_id', $legId)->delete();
+            DB::table('empty_leg_publications')->where('id', $publicationId)->delete();
+            DB::table('empty_legs')->where('id', $legId)->delete();
+            DB::table('aircraft_availability')->where('aircraft_id', $aircraftId)->delete();
+            DB::table('aircraft')->where('id', $aircraftId)->delete();
+            DB::table('providers')->where('id', $providerId)->delete();
+            DB::table('airports')->whereIn('id', $airportIds)->delete();
+            if ($providerUserId !== null) Usuario::query()->whereKey($providerUserId)->delete();
+            Usuario::query()->whereKey($client->id)->delete();
+            Usuario::query()->whereKey($reviewer->id)->delete();
+            File::deleteDirectory($raceDirectory);
+            File::deleteDirectory($storageRoot);
+        }
+    }
+}

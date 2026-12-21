@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class EmptyLegBooking extends Model
 {
@@ -61,6 +62,11 @@ class EmptyLegBooking extends Model
     public function refunds(): HasMany
     {
         return $this->hasMany(EmptyLegRefund::class, 'booking_id');
+    }
+
+    public function contract(): HasOne
+    {
+        return $this->hasOne(EmptyLegContract::class, 'empty_leg_booking_id');
     }
 
     public function effectiveStatus(DateTimeInterface $now): Status

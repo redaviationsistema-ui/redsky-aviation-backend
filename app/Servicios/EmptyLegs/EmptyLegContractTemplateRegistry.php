@@ -1,0 +1,136 @@
+<?php
+
+namespace App\Servicios\EmptyLegs;
+
+use App\Modelos\EmptyLegContractTemplate;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+
+class EmptyLegContractTemplateRegistry
+{
+    public function active(): ?EmptyLegContractTemplate
+    {
+        $template = EmptyLegContractTemplate::query()->where('status', 'active')->first();
+        if (! $template || ! $template->approved_at || ! $template->approval_reference) {
+            return null;
+        }
+
+        return $this->integrityValid($template) ? $template : null;
+    }
+
+    public function createDraft(array $data, int $actorId): EmptyLegContractTemplate
+    {
+        Validator::make($data, [
+            'version' => ['required', 'string', 'max:80', 'regex:/^[A-Za-z0-9._-]+$/'],
+            'company_snapshot' => ['required', 'array'],
+            'company_snapshot.legal_name' => ['required', 'string', 'max:200'],
+            'company_snapshot.identification' => ['required', 'string', 'max:120'],
+            'company_snapshot.contact' => ['required', 'string', 'max:300'],
+            'legal_sections' => ['required', 'array', 'min:1'],
+            'legal_sections.*.title' => ['required', 'string', 'max:160'],
+            'legal_sections.*.body' => ['required', 'string', 'min:20', 'max:12000'],
+        ])->validate();
+        $path = resource_path('views/pdf/empty_leg_contract.blade.php');
+        abort_unless(is_file($path), 500, 'empty_leg_contract_view_missing');
+
+        return EmptyLegContractTemplate::query()->create([
+            'version' => $data['version'], 'status' => 'draft', 'view_name' => 'pdf.empty_leg_contract',
+            'view_sha256' => hash_file('sha256', $path), 'company_snapshot' => $data['company_snapshot'],
+            'company_snapshot_sha256' => $this->canonicalHash($data['company_snapshot']),
+            'legal_sections' => array_values($data['legal_sections']), 'created_by_user_id' => $actorId,
+        ]);
+    }
+
+    public function submit(EmptyLegContractTemplate $template, int $actorId): EmptyLegContractTemplate
+    {
+        return DB::transaction(function () use ($template, $actorId) {
+            $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
+            abort_unless($locked->status === 'draft', 409, 'template_not_draft');
+            $locked->forceFill([
+                'status' => 'pending_approval', 'submitted_by_user_id' => $actorId,
+                'submitted_at' => now(), 'legal_content_sha256' => $this->legalHash($locked->legal_sections),
+            ])->save();
+
+            return $locked->fresh();
+        }, 3);
+    }
+
+    public function approve(EmptyLegContractTemplate $template, int $actorId, string $reference): EmptyLegContractTemplate
+    {
+        Validator::make(['reference' => $reference], ['reference' => ['required', 'string', 'min:8', 'max:160']])->validate();
+
+        return DB::transaction(function () use ($template, $actorId, $reference) {
+            $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
+            abort_unless($locked->status === 'pending_approval' && $locked->submitted_at, 409, 'template_not_pending_approval');
+            abort_unless((int) $locked->submitted_by_user_id !== $actorId, 403, 'template_submitter_cannot_approve');
+            abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');
+            $locked->forceFill(['status' => 'approved', 'approved_by_user_id' => $actorId, 'approval_reference' => trim($reference), 'approved_at' => now()])->save();
+
+            return $locked->fresh();
+        }, 3);
+    }
+
+    public function activate(EmptyLegContractTemplate $template): EmptyLegContractTemplate
+    {
+        return DB::transaction(function () use ($template) {
+            $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
+            abort_unless($locked->status === 'approved' && $locked->approved_at && $locked->approval_reference, 409, 'template_not_approved');
+            abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');
+            EmptyLegContractTemplate::query()->where('status', 'active')->lockForUpdate()->update(['status' => 'superseded', 'updated_at' => now()]);
+            $locked->forceFill(['status' => 'active', 'activated_at' => now()])->save();
+
+            return $locked->fresh();
+        }, 3);
+    }
+
+    public function retire(EmptyLegContractTemplate $template): EmptyLegContractTemplate
+    {
+        return DB::transaction(function () use ($template) {
+            $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
+            abort_unless(in_array($locked->status, ['active', 'approved'], true), 409, 'template_not_retirable');
+            $locked->forceFill(['status' => 'retired', 'retired_at' => now()])->save();
+
+            return $locked->fresh();
+        }, 3);
+    }
+
+    private function legalHash(array $sections): string
+    {
+        return $this->canonicalHash($sections);
+    }
+
+    private function canonicalHash(array $value): string
+    {
+        $canonicalize = function (array $items) use (&$canonicalize): array {
+            foreach ($items as $key => $item) {
+                if (is_array($item)) {
+                    $items[$key] = $canonicalize($item);
+                }
+            }
+            if (! array_is_list($items)) {
+                ksort($items, SORT_STRING);
+            }
+
+            return $items;
+        };
+
+        return hash('sha256', json_encode($canonicalize($value), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    }
+
+    public function integrityValid(EmptyLegContractTemplate $template): bool
+    {
+        $viewPath = resource_path('views/'.str_replace('.', '/', $template->view_name).'.blade.php');
+        if (! is_file($viewPath) || ! $template->view_sha256 || ! hash_equals($template->view_sha256, hash_file('sha256', $viewPath))) {
+            return false;
+        }
+        if (! is_array($template->legal_sections) || $template->legal_sections === [] || ! $template->legal_content_sha256) {
+            return false;
+        }
+        if (! hash_equals($template->legal_content_sha256, $this->legalHash($template->legal_sections))) {
+            return false;
+        }
+
+        return $template->company_snapshot_sha256 !== null
+            && hash_equals($template->company_snapshot_sha256, $this->canonicalHash($template->company_snapshot ?? []));
+    }
+}

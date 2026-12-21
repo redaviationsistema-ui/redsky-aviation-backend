@@ -102,9 +102,10 @@ class EmptyLegPaymentService
             'payments_enabled' => (bool) config('empty_legs.payments_enabled'),
             'bookings_enabled' => (bool) config('empty_legs.bookings_enabled'),
             'payments_available' => $actions !== [],
-            // This service intentionally remains test-mode only. Never return a key that
-            // does not match the server-side test credentials used for PaymentIntents.
-            'stripe_publishable_key' => $this->clientPublishableKey($reasons),
+            // Keep Stripe's public configuration available for an existing attempt
+            // even when a booking-level reason (such as payment_attempt_in_progress)
+            // blocks creation of another PaymentIntent.
+            'stripe_publishable_key' => $this->clientPublishableKey($reasons, $active !== null),
             'booking_status' => $booking->status->value,
             'financial_status' => $booking->financial_status->value,
             'currency' => $booking->currency,
@@ -125,17 +126,17 @@ class EmptyLegPaymentService
         ];
     }
 
-    private function clientPublishableKey(array $reasons): ?string
+    private function clientPublishableKey(array $reasons, bool $hasActiveAttempt): ?string
     {
-        if ($reasons !== []) {
+        if ($reasons !== [] && ! $hasActiveAttempt) {
             return null;
         }
-
         $secret = (string) config('services.stripe.secret');
         $publishable = (string) config('services.stripe.publishable');
         $mode = app()->environment('production') ? 'live' : 'test';
         if (! preg_match('/^(sk|rk)_'.$mode.'_[A-Za-z0-9]+$/', $secret)
-            || ! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', $publishable)) {
+            || ! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', $publishable)
+            || ! filled(config('services.stripe.webhook_secret'))) {
             return null;
         }
 

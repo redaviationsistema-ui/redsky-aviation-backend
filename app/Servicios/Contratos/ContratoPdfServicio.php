@@ -27,6 +27,29 @@ class ContratoPdfServicio
         return $relativePath;
     }
 
+    /** Render an Empty Legs document into private storage without touching Charter contract paths. */
+    public function guardarEmptyLegContract(string $contractUuid, int $version, array $snapshot, bool $demo = false): array
+    {
+        $safeUuid = preg_replace('/[^A-Za-z0-9_-]/', '', $contractUuid) ?: throw new \InvalidArgumentException('Invalid Empty Legs contract identifier.');
+        if ($version < 1) {
+            throw new \InvalidArgumentException('Invalid Empty Legs contract document version.');
+        }
+        $pdf = Pdf::setOption([
+            'isRemoteEnabled' => false,
+            'isHtml5ParserEnabled' => true,
+            'defaultFont' => 'DejaVu Sans',
+            'dpi' => 96,
+        ])->loadView('pdf.empty_leg_contract', ['snapshot' => $snapshot, 'documentVersion' => $version, 'demo' => $demo])->setPaper('a4');
+        $contents = $pdf->output();
+        $relativePath = sprintf('contracts/empty-legs/%s/v%d_%s.pdf', $safeUuid, $version, Str::uuid());
+        $disk = Storage::disk('charter_private');
+        if ($disk->exists($relativePath) || $disk->put($relativePath, $contents) !== true) {
+            throw new \RuntimeException('No fue posible guardar el PDF Empty Legs en almacenamiento privado.');
+        }
+
+        return ['path' => $relativePath, 'sha256' => hash('sha256', $contents)];
+    }
+
     public function guardarContratoReservaDesdeHtml(string $contractCode, int $reservationId, string $html): string
     {
         $relativePath = sprintf(

@@ -21,12 +21,13 @@ echo 'PostgreSQL isolated target verified.'
 
 export APP_ENV=testing
 export DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_PORT=55433
-export DB_DATABASE=skygroup_a1_charter_test_fresh DB_USERNAME=skygroup_a1_test
+export DB_DATABASE=skygroup_a1_charter_test_fresh DB_USERNAME=skygroup_a1_test DB_PASSWORD
 export DB_URL= DATABASE_URL=
 export EMPTY_LEG_BOOKINGS_ENABLED=true EMPTY_LEG_PAYMENTS_ENABLED=true
 export EMPTY_LEG_LIVE_PAYMENTS_ENABLED=false EMPTY_LEG_BALANCE_DUE_DAYS=3
-export STRIPE_KEY="$STRIPE_PUBLISHABLE_KEY" STRIPE_SECRET_KEY
+export STRIPE_PUBLISHABLE_KEY STRIPE_SECRET_KEY
 export STRIPE_API_KEY="$STRIPE_SECRET_KEY"
+export A1_PGSQL_ISOLATED=1
 export APP_DEBUG=false
 
 # Stripe CLI creates this signing secret for its local forwarding session.
@@ -34,6 +35,7 @@ export STRIPE_WEBHOOK_SECRET="$(stripe listen --print-secret)"
 [[ "$STRIPE_WEBHOOK_SECRET" == whsec_* ]] || { echo 'Stripe CLI did not return a webhook signing secret.' >&2; exit 4; }
 
 echo 'Starting Laravel on 0.0.0.0:8000; webhook: /api/v1/webhooks/stripe'
+php artisan tinker --execute='if (!str_starts_with((string)config("services.stripe.secret"), "sk_test_") || !str_starts_with((string)config("services.stripe.publishable"), "pk_test_") || !str_starts_with((string)config("services.stripe.webhook_secret"), "whsec_") || config("empty_legs.payments_enabled") !== true || config("empty_legs.live_payments_enabled") !== false) { fwrite(STDERR, "Effective local Stripe configuration failed validation.\n"); exit(6); } echo "Effective Stripe config verified: test mode, webhook configured, live disabled.\n";'
 php artisan serve --host=0.0.0.0 --port=8000 &
 LARAVEL_PID=$!
 cleanup() {

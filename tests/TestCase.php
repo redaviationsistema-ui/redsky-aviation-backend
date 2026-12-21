@@ -4,6 +4,7 @@ namespace Tests;
 
 use App\Modelos\Usuario;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\TestDatabaseIsolationGuard;
 
 abstract class TestCase extends BaseTestCase
@@ -11,6 +12,7 @@ abstract class TestCase extends BaseTestCase
     public function createApplication()
     {
         $app = require __DIR__.'/../bootstrap/app.php';
+        A1PreparedSchemaGuard::installConsoleKernel($app);
         $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 
         $target = TestDatabaseIsolationGuard::assertAllowed(
@@ -53,6 +55,10 @@ abstract class TestCase extends BaseTestCase
                 || (int) $identity->port !== 55433
                 || $identity->data_directory !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
                 throw new \RuntimeException('Tests blocked: PostgreSQL server identity does not match the disposable A.1 cluster.');
+            }
+
+            if (A1PreparedSchemaGuard::enabled()) {
+                A1PreparedSchemaGuard::assertLaravelApplication($app);
             }
 
             // The historical July migration searches for any CHECK definition

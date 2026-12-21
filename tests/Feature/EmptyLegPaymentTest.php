@@ -122,6 +122,11 @@ class EmptyLegPaymentTest extends TestCase
         $created = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'phase6a-key-001'])->assertCreated();
         $same = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'phase6a-key-001'])->assertCreated();
         $this->assertSame($created->json('payment.id'), $same->json('payment.id'));
+        $this->getJson($url.'/payment-availability')->assertOk()
+            ->assertJsonPath('availability.payments_available', false)
+            ->assertJsonPath('availability.actions', [])
+            ->assertJsonPath('availability.stripe_publishable_key', 'pk_test_phase6alocalonly')
+            ->assertJsonFragment(['payment_attempt_in_progress']);
         $this->postJson($url.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'phase6a-key-001'])->assertConflict()
             ->assertJsonPath('code', 'IDEMPOTENCY_KEY_REUSED');
         $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'phase6a-key-002'])->assertConflict()
@@ -200,13 +205,13 @@ class EmptyLegPaymentTest extends TestCase
             ->assertJsonPath('availability.stripe_publishable_key', null);
         $this->postJson($url.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'phase6a-disabled'])->assertServiceUnavailable()
             ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE');
-        $this->assertSame(0, EmptyLegPaymentAttempt::query()->count());
+        $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->count());
 
         config(['empty_legs.payments_enabled' => true]);
         config(['services.stripe.secret' => 'sk_live_must_never_be_used']);
         $this->postJson($url.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'phase6a-live-key-rejected'])->assertServiceUnavailable()
             ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE');
-        $this->assertSame(0, EmptyLegPaymentAttempt::query()->count());
+        $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->count());
         config(['services.stripe.secret' => 'sk_test_phase6alocalonly']);
         $this->putJson($url.'/passengers', ['passengers' => [['full_name' => 'Pasajero Uno']]])->assertOk();
 

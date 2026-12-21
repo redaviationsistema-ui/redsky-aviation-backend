@@ -17,14 +17,30 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
+use Tests\Support\A1PreparedSchemaGuard;
+use Tests\Support\TestDatabaseIsolationGuard;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
+A1PreparedSchemaGuard::installConsoleKernel($app);
 $app->make(ConsoleKernel::class)->bootstrap();
 
-$target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, inet_server_addr() is null as socket');
+$target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, inet_server_addr() is null as socket');
 $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
-if (! $app->environment('testing') || $target->name !== $expectedDatabase || ! $target->socket) {
+if (A1PreparedSchemaGuard::enabled()) {
+    try {
+        TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
+        A1PreparedSchemaGuard::assertLaravelApplication($app);
+    } catch (\Throwable) {
+        exit(2);
+    }
+}
+$tcpA1 = getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1';
+if (! $app->environment('testing') || $target->name !== $expectedDatabase
+    || ($tcpA1 && ($target->name !== 'skygroup_a1_charter_test_fresh' || $target->user_name !== 'skygroup_a1_test'
+        || $target->host !== '127.0.0.1' || (int) $target->port !== 55433
+        || $target->data_directory !== '/tmp/skygroup_charter_a1_pgdata_fresh' || $target->socket))
+    || (! $tcpA1 && ! $target->socket)) {
     exit(2);
 }
 if ($expectedDatabase === 'phase_g_empty_legs_concurrency'
@@ -43,7 +59,8 @@ if (getenv('EMPTY_LEG_PAYMENT_RACE_FAKE') === 'true') {
         'empty_legs.bookings_enabled' => true,
         'empty_legs.payments_enabled' => true,
         'empty_legs.balance_due_days' => 30,
-        'services.stripe.secret' => 'sk_test_concurrency_fake',
+        'services.stripe.secret' => 'sk_test_concurrencyfake',
+        'services.stripe.publishable' => 'pk_test_concurrencyfake',
         'services.stripe.webhook_secret' => 'whsec_concurrency_fake',
     ]);
     app()->instance(EmptyLegPaymentGateway::class, new ConcurrentFakeEmptyLegPaymentGateway);
@@ -100,6 +117,7 @@ if (isset($input['payment_booking_id'])) {
         'payment_id' => $body['payment']['id'] ?? null,
         'code' => $body['code'] ?? null,
         'message' => $body['message'] ?? null,
+        'reasons' => $body['reasons'] ?? [],
     ]);
 
     exit;

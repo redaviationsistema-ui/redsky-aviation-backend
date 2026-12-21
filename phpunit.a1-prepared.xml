@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/bootstrap-a1-prepared.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="A1 prepared Charter and Empty Legs regression">
+            <file>tests/Unit/A1PreparedSchemaGuardTest.php</file>
+            <file>tests/Feature/EmptyLegA1FixtureCommandTest.php</file>
+            <file>tests/Feature/CharterPaymentOperationConcurrencyTest.php</file>
+            <file>tests/Feature/DocuSignEnvelopeLifecycleTest.php</file>
+            <file>tests/Feature/EmptyLegContractAdminApiTest.php</file>
+            <file>tests/Feature/EmptyLegContractTest.php</file>
+            <file>tests/Feature/EmptyLegContractConcurrencyTest.php</file>
+            <file>tests/Feature/EmptyLegPaymentTest.php</file>
+            <file>tests/Feature/EmptyLegBookingTest.php</file>
+            <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>
+            <file>tests/Feature/EmptyLegOperationalE2ETest.php</file>
+        </testsuite>
+    </testsuites>
+    <php>
+        <env name="APP_ENV" value="testing" force="true"/>
+        <env name="A1_PGSQL_ISOLATED" value="1" force="true"/>
+        <env name="A1_PGSQL_PREPARED_SCHEMA" value="1" force="true"/>
+        <env name="CHARTER_PAYMENT_WRITES_ENABLED" value="true" force="true"/>
+        <env name="BCRYPT_ROUNDS" value="4" force="true"/>
+        <env name="CACHE_STORE" value="array" force="true"/>
+        <env name="DB_CONNECTION" value="pgsql" force="true"/>
+        <env name="DB_HOST" value="127.0.0.1" force="true"/>
+        <env name="DB_PORT" value="55433" force="true"/>
+        <env name="DB_DATABASE" value="skygroup_a1_charter_test_fresh" force="true"/>
+        <env name="DB_USERNAME" value="skygroup_a1_test" force="true"/>
+        <env name="DB_URL" value="" force="true"/>
+        <env name="DATABASE_URL" value="" force="true"/>
+        <env name="QUEUE_CONNECTION" value="sync" force="true"/>
+        <env name="MAIL_MAILER" value="array" force="true"/>
+        <env name="FILESYSTEM_DISK" value="local" force="true"/>
+        <env name="STRIPE_SECRET_KEY" value="" force="true"/>
+        <env name="STRIPE_PUBLISHABLE_KEY" value="" force="true"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="" force="true"/>
+        <env name="DOCUSIGN_INTEGRATION_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_USER_ID" value="" force="true"/>
+        <env name="DOCUSIGN_ACCOUNT_ID" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY_PATH" value="" force="true"/>
+        <env name="DOCUSIGN_BASE_PATH" value="http://127.0.0.1:9" force="true"/>
+        <env name="DOCUSIGN_OAUTH_BASE_PATH" value="127.0.0.1:9" force="true"/>
+    </php>
+</phpunit>

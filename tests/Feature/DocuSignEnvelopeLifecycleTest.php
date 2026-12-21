@@ -171,6 +171,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->once()->andReturn('contracts/retry.pdf');
         $pdf->shouldReceive('rutaAbsoluta')->andReturn('/tmp/nonexistent-retry.pdf');
+        $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
         $this->app->instance(ContratoPdfServicio::class, $pdf);
 
         $path = '/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign';
@@ -199,6 +200,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->andReturn('contracts/reservations/fake-lifecycle.pdf');
         $pdf->shouldReceive('rutaAbsoluta')->andReturn('/tmp/uberaviones-nonexistent-fake.pdf');
+        $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
         $this->app->instance(ContratoPdfServicio::class, $pdf);
     }
 

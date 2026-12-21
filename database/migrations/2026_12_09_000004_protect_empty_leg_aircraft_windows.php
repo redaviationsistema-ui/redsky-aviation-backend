@@ -19,7 +19,7 @@ return new class extends Migration
         }
 
         DB::unprepared(<<<'SQL'
-            CREATE FUNCTION guard_empty_leg_aircraft_window() RETURNS trigger
+            CREATE OR REPLACE FUNCTION guard_empty_leg_aircraft_window() RETURNS trigger
             LANGUAGE plpgsql AS $$
             DECLARE
                 zone text := TG_ARGV[0];

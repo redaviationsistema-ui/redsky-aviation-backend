@@ -8,6 +8,7 @@ use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\Proveedor;
 use App\Modelos\EmptyLegRefund;
 use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
@@ -21,12 +22,27 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
 use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
+use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\TestCase;
 
 class EmptyLegConcurrencyTest extends TestCase
 {
-    use EmptyLegBookingFixtures;
+    use EmptyLegBookingFixtures {
+        provider as private createProviderFixture;
+        leg as private createLegFixture;
+        client as private createClientFixture;
+    }
+
+    private array $fixtureLegIds = [];
+    private array $fixtureAircraftIds = [];
+    private array $fixtureProviderIds = [];
+    private array $fixtureProviderUserIds = [];
+    private array $fixtureAirportIds = [];
+    private array $fixtureUserIds = [];
+    private array $fixtureBookingIds = [];
+    private array $fixtureReservationIds = [];
+    private array $fixtureFlightRequestIds = [];
 
     protected function setUp(): void
     {
@@ -36,16 +52,66 @@ class EmptyLegConcurrencyTest extends TestCase
         }
         config(['empty_legs.bookings_enabled' => true]);
 
-        $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, inet_server_addr() is null as socket');
+        $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, inet_server_addr() is null as socket');
         $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
         $this->assertSame($expectedDatabase, $target->name);
+        if (getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1') {
+            $this->assertTrue(A1PreparedSchemaGuard::enabled());
+            A1PreparedSchemaGuard::assertLaravelApplication($this->app);
+            $this->assertSame('skygroup_a1_charter_test_fresh', $target->name);
+            $this->assertSame('skygroup_a1_test', $target->user_name);
+            $this->assertSame('127.0.0.1', $target->host);
+            $this->assertSame(55433, (int) $target->port);
+            $this->assertSame('/tmp/skygroup_charter_a1_pgdata_fresh', $target->data_directory);
+            $this->assertFalse($target->socket);
+        } else {
+            $this->assertTrue($target->socket);
+        }
         if ($expectedDatabase === 'phase_g_empty_legs_concurrency') {
             $this->assertSame('phase_g_test', $target->user_name);
             $this->assertSame(55434, (int) $target->port);
             $this->assertSame('/tmp/phase_g_uber_20261217_pgdata', $target->data_directory);
         }
-        $this->assertTrue($target->socket);
         $this->assertTrue(app()->environment('testing'));
+    }
+
+    protected function tearDown(): void
+    {
+        try {
+            $this->deleteSyntheticFixtures();
+        } finally {
+            parent::tearDown();
+        }
+    }
+
+    protected function provider(): Proveedor
+    {
+        $provider = $this->createProviderFixture();
+        $this->fixtureProviderIds[] = (int) $provider->id;
+        if ($provider->user_id !== null) $this->fixtureProviderUserIds[] = (int) $provider->user_id;
+
+        return $provider;
+    }
+
+    protected function leg(int $seats = 3, int $deposit = 50, int $price = 245000): EmptyLeg
+    {
+        $leg = $this->createLegFixture($seats, $deposit, $price);
+        $this->fixtureLegIds[] = (int) $leg->id;
+        $this->fixtureAircraftIds[] = (int) $leg->aircraft_id;
+        $this->fixtureProviderIds[] = (int) $leg->provider_id;
+        $this->fixtureAirportIds = array_merge($this->fixtureAirportIds, [
+            (int) $leg->origin_airport_id, (int) $leg->destination_airport_id,
+        ]);
+
+        return $leg;
+    }
+
+    protected function client(): Usuario
+    {
+        $client = $this->createClientFixture();
+        $this->fixtureUserIds[] = (int) $client->id;
+
+        return $client;
     }
 
     public static function seatRaces(): array
@@ -115,8 +181,8 @@ class EmptyLegConcurrencyTest extends TestCase
         [$sameLeft, $sameRight] = $this->race($leg,
             $this->paymentPayload($bookingId, $token, 'payment-race-same-key', 'deposit'),
             $this->paymentPayload($bookingId, $token, 'payment-race-same-key', 'deposit'));
-        $this->assertSame(201, $sameLeft['status']);
-        $this->assertSame(201, $sameRight['status']);
+        $this->assertSame(201, $sameLeft['status'], json_encode($sameLeft, JSON_THROW_ON_ERROR));
+        $this->assertSame(201, $sameRight['status'], json_encode($sameRight, JSON_THROW_ON_ERROR));
         $this->assertSame($sameLeft['payment_id'], $sameRight['payment_id']);
         $this->assertSame(1, DB::table('empty_leg_payment_attempts')->where('booking_id', $bookingId)
             ->whereIn('status', ['creating', 'pending', 'requires_action', 'processing'])->count());
@@ -304,6 +370,7 @@ class EmptyLegConcurrencyTest extends TestCase
             'financial_status' => 'paid', 'status' => 'confirmed']);
 
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->fixtureUserIds[] = (int) $admin->id;
         $adminToken = TokenApi::issue($admin);
         $payload = fn (string $key) => ['refund_payment_uuid' => $attempt->uuid, 'booking_id' => $bookingId,
             'amount_minor' => 300000, 'financial_admin_user_id' => $admin->id, 'token' => $adminToken, 'key' => $key];
@@ -371,12 +438,88 @@ class EmptyLegConcurrencyTest extends TestCase
             'status' => 'quoted', 'currency' => 'MXN',
         ]);
 
-        return Reserva::query()->create([
+        $reservation = Reserva::query()->create([
             'client_id' => $client->id, 'flight_request_id' => $flight->id,
             'provider_id' => $leg->provider_id, 'aircraft_id' => $leg->aircraft_id,
             'reservation_code' => 'RACE-'.Str::random(12), 'status' => 'pending_payment',
             'total_amount' => 100, 'currency' => 'MXN',
         ]);
+        $this->fixtureFlightRequestIds[] = (int) $flight->id;
+        $this->fixtureReservationIds[] = (int) $reservation->id;
+
+        return $reservation;
+    }
+
+    private function deleteSyntheticFixtures(): void
+    {
+        $legIds = array_values(array_unique($this->fixtureLegIds));
+        $aircraftIds = array_values(array_unique($this->fixtureAircraftIds));
+        $providerIds = array_values(array_unique($this->fixtureProviderIds));
+        $providerUserIds = array_values(array_unique($this->fixtureProviderUserIds));
+        $airportIds = array_values(array_unique($this->fixtureAirportIds));
+        $userIds = array_values(array_unique([...$this->fixtureUserIds, ...$providerUserIds]));
+        $reservationIds = array_values(array_unique($this->fixtureReservationIds));
+        $flightRequestIds = array_values(array_unique($this->fixtureFlightRequestIds));
+        $publicationIds = $legIds === [] ? [] : DB::table('empty_leg_publications')->whereIn('empty_leg_id', $legIds)->pluck('id')->all();
+        $bookingIds = $publicationIds === [] ? [] : DB::table('empty_leg_bookings')->whereIn('publication_id', $publicationIds)->pluck('id')->all();
+        $bookingIds = array_values(array_unique([...$bookingIds, ...$this->fixtureBookingIds]));
+        $attemptIds = $bookingIds === [] ? [] : DB::table('empty_leg_payment_attempts')->whereIn('booking_id', $bookingIds)->pluck('id')->all();
+
+        if ($bookingIds !== []) {
+            DB::table('empty_leg_bookings')->whereIn('id', $bookingIds)->update(['status' => 'cancelled']);
+        }
+        if ($legIds !== []) {
+            // Release only the synthetic inventory after its bookings are terminal.
+            DB::table('aircraft_availability_blocks')->whereIn('empty_leg_id', $legIds)->update([
+                'status' => 'expired', 'released_at' => now(),
+            ]);
+        }
+        if ($bookingIds !== []) {
+            DB::table('empty_leg_financial_audits')->whereIn('booking_id', $bookingIds)->delete();
+            DB::table('empty_leg_refunds')->whereIn('booking_id', $bookingIds)->delete();
+            if ($attemptIds !== []) {
+                DB::table('empty_leg_payment_reconciliations')->whereIn('payment_attempt_id', $attemptIds)->delete();
+            }
+            DB::table('empty_leg_financial_exceptions')->whereIn('booking_id', $bookingIds)->delete();
+            DB::table('empty_leg_reschedule_proposals')->whereIn('booking_id', $bookingIds)->delete();
+            DB::table('empty_leg_passengers')->whereIn('booking_id', $bookingIds)->delete();
+        }
+        if ($attemptIds !== []) {
+            DB::table('empty_leg_payment_attempts')->whereIn('id', $attemptIds)->delete();
+        }
+        if ($bookingIds !== []) {
+            DB::table('empty_leg_bookings')->whereIn('id', $bookingIds)->delete();
+            DB::table('empty_leg_event_outbox')->whereIn('aggregate_id', array_map('strval', $bookingIds))->delete();
+        }
+        if ($legIds !== []) {
+            DB::table('empty_leg_event_outbox')->whereIn('aggregate_id', array_map('strval', $legIds))->delete();
+            DB::table('empty_leg_operational_completions')->whereIn('empty_leg_id', $legIds)->delete();
+            DB::table('audit_logs')->where('action', 'empty_leg.permanently_deleted')
+                ->whereIn('entity_id', array_map('strval', $legIds))->delete();
+            DB::table('aircraft_availability_blocks')->whereIn('empty_leg_id', $legIds)->delete();
+            DB::table('empty_leg_publications')->whereIn('id', $publicationIds)->delete();
+            DB::table('empty_legs')->whereIn('id', $legIds)->delete();
+        }
+        if ($aircraftIds !== []) {
+            DB::table('aircraft_availability_blocks')->whereIn('aircraft_id', $aircraftIds)->delete();
+            DB::table('aircraft_availability')->whereIn('aircraft_id', $aircraftIds)->delete();
+        }
+        if ($reservationIds !== []) {
+            DB::table('aircraft_availability_blocks')->whereIn('reservation_id', $reservationIds)->delete();
+            DB::table('reservations')->whereIn('id', $reservationIds)->delete();
+        }
+        if ($flightRequestIds !== []) {
+            DB::table('flight_requests')->whereIn('id', $flightRequestIds)->delete();
+        }
+        if ($aircraftIds !== []) DB::table('aircraft')->whereIn('id', $aircraftIds)->delete();
+        if ($providerIds !== []) DB::table('providers')->whereIn('id', $providerIds)->delete();
+        if ($airportIds !== []) DB::table('airports')->whereIn('id', $airportIds)->delete();
+        if ($userIds !== []) {
+            DB::table('api_tokens')->whereIn('user_id', $userIds)->delete();
+            DB::table('idempotency_keys')->whereIn('user_id', $userIds)->delete();
+            DB::table('user_roles')->whereIn('user_id', $userIds)->delete();
+            DB::table('users')->whereIn('id', $userIds)->delete();
+        }
     }
 
     private function race(EmptyLeg $leg, array $first, array $second): array
@@ -408,6 +551,9 @@ class EmptyLegConcurrencyTest extends TestCase
                     'DB_URL' => '',
                     'DATABASE_URL' => '',
                     'EMPTY_LEG_CONCURRENCY_DATABASE' => getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency',
+                    'EMPTY_LEG_CONCURRENCY_TCP_A1' => getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') ?: '',
+                    'A1_PGSQL_ISOLATED' => getenv('A1_PGSQL_ISOLATED') ?: '',
+                    'A1_PGSQL_PREPARED_SCHEMA' => getenv('A1_PGSQL_PREPARED_SCHEMA') ?: '',
                     'EMPTY_LEG_BOOKINGS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENTS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENT_RACE_FAKE' => 'true',
@@ -454,6 +600,7 @@ class EmptyLegConcurrencyTest extends TestCase
             'Idempotency-Key' => 'payment-race-hold-'.Str::uuid(),
         ])->assertCreated();
         $bookingId = (int) $response->json('booking.id');
+        $this->fixtureBookingIds[] = $bookingId;
         $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers', [
             'passengers' => [['full_name' => 'Prueba Uno'], ['full_name' => 'Prueba Dos']],
         ], ['Authorization' => 'Bearer '.$token])->assertOk();

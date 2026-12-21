@@ -9,6 +9,7 @@ use App\Http\Resources\EmptyLegBookingResource;
 use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegBooking;
 use App\Servicios\EmptyLegs\EmptyLegBookingService;
+use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\Reservas\IdempotencyService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -21,6 +22,7 @@ class EmptyLegBookingControlador extends ControladorBase
     public function __construct(
         private readonly EmptyLegBookingService $bookings,
         private readonly IdempotencyService $idempotency,
+        private readonly EmptyLegContractService $contracts,
     ) {}
 
     public function store(CreateEmptyLegBookingRequest $request, int $leg): JsonResponse
@@ -121,7 +123,9 @@ class EmptyLegBookingControlador extends ControladorBase
 
     public function adminShow(int $booking): JsonResponse
     {
-        return $this->detail($this->bookings->query()->findOrFail($booking));
+        $record = $this->bookings->query()->findOrFail($booking);
+
+        return $this->detail($record, contractState: $this->contracts->adminState($record));
     }
 
     private function forClient(Request $request): Builder
@@ -138,13 +142,18 @@ class EmptyLegBookingControlador extends ControladorBase
         ]);
     }
 
-    private function detail(EmptyLegBooking $booking, bool $owner = false): JsonResponse
+    private function detail(EmptyLegBooking $booking, bool $owner = false, ?array $contractState = null): JsonResponse
     {
         $now = now('UTC')->toImmutable();
 
-        return $this->ok([
+        $data = [
             'booking' => EmptyLegBookingResource::make($booking, $now, $owner),
             'server_time' => $now->toISOString(),
-        ]);
+        ];
+        if ($contractState !== null) {
+            $data['contract_state'] = $contractState;
+        }
+
+        return $this->ok($data);
     }
 }
