@@ -50,6 +50,11 @@ final class A1PreparedSchemaGuard
         'empty_leg_contract_events' => ['id', 'contract_id', 'event'],
         'empty_leg_test_accounts' => ['id', 'user_id', 'authorized_by', 'active', 'reason'],
         'empty_leg_test_providers' => ['id', 'provider_id', 'authorized_by', 'active', 'reason'],
+        'financial_permissions' => ['id', 'code', 'product', 'action', 'description', 'is_active', 'created_at', 'updated_at'],
+        'user_financial_permissions' => [
+            'id', 'user_id', 'financial_permission_id', 'granted_by_user_id', 'reason', 'granted_at', 'is_active',
+            'revoked_by_user_id', 'revoked_reason', 'revoked_at', 'created_at', 'updated_at',
+        ],
     ];
 
     private const REQUIRED_INDEXES = [
@@ -71,6 +76,17 @@ final class A1PreparedSchemaGuard
         'aircraft_scope_identity_uq',
         'empty_legs_scope_identity_uq',
         'empty_leg_publications_scope_identity_uq',
+        'financial_permissions_code_unique',
+        'financial_permissions_is_active_index',
+        'financial_permissions_product_index',
+        'user_financial_permissions_financial_permission_id_is_active_in',
+        'user_financial_permissions_granted_by_user_id_granted_at_index',
+        'user_financial_permissions_one_active_idx',
+        'user_financial_permissions_user_id_is_active_index',
+        'user_financial_permissions_financial_permission_id_foreign',
+        'user_financial_permissions_granted_by_user_id_foreign',
+        'user_financial_permissions_revoked_by_user_id_foreign',
+        'user_financial_permissions_user_id_foreign',
     ];
 
     private const REQUIRED_TRIGGERS = [

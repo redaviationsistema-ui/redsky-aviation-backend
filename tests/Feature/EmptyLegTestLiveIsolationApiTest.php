@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\Support\FakeEmptyLegPaymentGateway;
+use Tests\Support\FinancialPermissionTestSupport;
 use Tests\TestCase;
 
 /** Uses the prepared A1 schema and never invokes Laravel migrations. */
@@ -29,6 +30,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
 {
     use DatabaseTransactions;
     use EmptyLegBookingFixtures;
+    use FinancialPermissionTestSupport;
 
     private FakeEmptyLegPaymentGateway $gateway;
 
@@ -267,6 +269,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->assertDatabaseCount('payments', 0);
         $this->assertDatabaseCount('reservations', 0);
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->grantAllEmptyLegPermissions($admin);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-summary')->assertOk()
             ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.MXN.received_minor', 0);
@@ -371,6 +374,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             now('UTC')->timestamp, 'test_webhook', null, false);
 
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->grantAllEmptyLegPermissions($admin);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $this->withToken(TokenApi::issue($admin))->postJson('/api/v1/admin/empty-leg-payments/'.$created['id'].'/refunds',
             ['amount_minor' => (int) $created['amount_requested_minor'], 'reason' => 'Cancelación de prueba autorizada'],

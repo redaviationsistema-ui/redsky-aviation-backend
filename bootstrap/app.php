@@ -1,6 +1,7 @@
 <?php
 
 use App\Consola\Comandos\BillingHealthComando;
+use App\Consola\Comandos\BootstrapFinancialPermissionsAdminCommand;
 use App\Consola\Comandos\BillingReconcileComando;
 use App\Consola\Comandos\CrearOperacionSmokeSobrecargoComando;
 use App\Consola\Comandos\DetectarRecordatoriosEmptyLegComando;
@@ -116,6 +117,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ['middleware' => ['auth.token']]
     )
     ->withCommands([
+        BootstrapFinancialPermissionsAdminCommand::class,
         ExpirarCotizacionesComando::class,
         ExpirarDemosComando::class,
         ExpirarAircraftHoldsComando::class,
@@ -148,6 +150,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->alias([
             'empty-leg.financial-admin' => RequireEmptyLegFinancialPermission::class,
+            'financial.permission' => \App\Http\Intermediarios\RequirePersistedFinancialPermission::class,
             'charter.financial-admin' => \App\Http\Intermediarios\RequireCharterFinancialPermission::class,
             'auth.token' => TokenApiIntermediario::class,
             'audit.log' => AuditoriaIntermediario::class,

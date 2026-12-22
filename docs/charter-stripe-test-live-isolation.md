@@ -46,9 +46,11 @@ Las acciones quedan en `audit_logs`. La revocación impide adquirir nuevas gener
 
 ## Migración y A1
 
-La migración `2026_12_22_000002_add_charter_stripe_mode_isolation` no se ha ejecutado. Añade marcadores con default `false`, autorización de cuentas, ámbito opcional en filas financieras y ledger, checks/índices PostgreSQL. Los registros Stripe existentes conservan `stripe_mode=NULL` y `livemode=NULL`; no hay backfill de modo. `down()` es forward-only para no borrar trazabilidad financiera.
+Estado histórico: esta migración sí fue aplicada al PostgreSQL A1 preparado (batch 3 en el baseline confirmado de Fase 5C.5.2D.3C.1). Añade marcadores con default `false`, autorización de cuentas, ámbito opcional en filas financieras y ledger, checks/índices PostgreSQL. Los registros Stripe existentes conservan `stripe_mode=NULL` y `livemode=NULL`; no hubo backfill de modo. `down()` es forward-only para no borrar trazabilidad financiera. Esto no confirma estado ni autorización de producción.
 
 Lectura realizada en esta MacBook: `skygroup_a1_charter_test_fresh`, usuario `skygroup_a1_test`, `127.0.0.1:55433`, PostgreSQL 18.3, directorio `/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data`. La migración nueva no figura en el ledger y las tablas Charter de operaciones, pagos, excepciones y reembolsos tenían cero filas. Huellas de solo lectura de esta comprobación: ledger `9729ff810438d1a5a17907cb22cb6d69`; esquema `bad12f4940a3375e30eb514dbab7c8d2`; datos `21e8f0c82693781d165251217f17afe75124a38db2e2466593cf07a44058e29a`.
+
+> Nota histórica: esas huellas son anteriores a que la migración Charter `2026_12_22_000002_add_charter_stripe_mode_isolation` se registrara en A1 y no representan el baseline aprobado más reciente. La referencia confirmada antes de la migración financiera fue ledger `e114bb95bf5c74885b0443e45aaa3ad6`, esquema `c0e254aa96ba961e61d09246481e775f` y datos `c074ddd85ddda1d58272301d729686c80aa7115cbd2e2466593cf07a44058e29a`.
 
 Antes de aplicar la migración, se debe solicitar autorización expresa y guardar identidad, ledger, huella del esquema y huella de datos. Usar exclusivamente `.env.integration` con el runner A1 existente y una operación de migración limitada a la ruta exacta:
 

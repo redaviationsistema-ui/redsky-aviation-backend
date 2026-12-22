@@ -34,8 +34,7 @@ class EmptyLegTestAuthorization
 
     public function authorizedAdmin(int|Usuario $actor): bool
     {
-        $id = $actor instanceof Usuario ? (int) $actor->id : $actor;
-        return in_array($id, array_map('intval', config('empty_legs.financial_admin_user_ids', [])), true);
+        return $actor instanceof Usuario && $actor->status === 'active' && $actor->hasRole(Usuario::ROLE_ADMIN);
     }
 
     public function enabled(): bool

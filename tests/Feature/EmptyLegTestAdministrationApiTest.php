@@ -13,11 +13,13 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
+use Tests\Support\FinancialPermissionTestSupport;
 
 /** Requires the explicitly prepared A1 schema; deliberately uses no migration trait. */
 class EmptyLegTestAdministrationApiTest extends TestCase
 {
     use DatabaseTransactions;
+    use FinancialPermissionTestSupport;
     protected function setUp(): void
     {
         parent::setUp();
@@ -30,6 +32,7 @@ class EmptyLegTestAdministrationApiTest extends TestCase
     {
         $actor = Usuario::factory()->create(['role' => Usuario::ROLE_ADMIN]);
         config(['empty_legs.financial_admin_user_ids' => $allowed ? [(int) $actor->id] : []]);
+        if ($allowed) $this->grantAllEmptyLegPermissions($actor);
         config(['empty_legs.test_payments_enabled' => true]);
         return $actor;
     }

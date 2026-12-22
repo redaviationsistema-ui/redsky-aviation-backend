@@ -8,14 +8,11 @@ use Symfony\Component\HttpFoundation\Response;
 
 class RequireEmptyLegFinancialPermission
 {
-    public function handle(Request $request, Closure $next): Response
+    public function __construct(private readonly RequirePersistedFinancialPermission $permissionMiddleware) {}
+
+    public function handle(Request $request, Closure $next, string $permission = ''): Response
     {
-        $userId = (int) ($request->user()?->id ?? 0);
-        $allowed = collect(config('empty_legs.financial_admin_user_ids', []))
-            ->map(fn ($id) => (int) $id)->filter()->contains($userId);
-
-        abort_unless($userId > 0 && $allowed, 403, 'financial_permission_required');
-
-        return $next($request);
+        abort_if($permission === '', 500, 'empty_leg_financial_permission_not_configured');
+        return $this->permissionMiddleware->handle($request, $next, $permission);
     }
 }

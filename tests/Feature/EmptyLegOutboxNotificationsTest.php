@@ -73,7 +73,7 @@ class EmptyLegOutboxNotificationsTest extends TestCase
 
         $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-capabilities')
-            ->assertOk()->assertJsonPath('capabilities.can_view_financials', true)
+            ->assertOk()->assertJsonPath('capabilities.can_view_financials', false)
             ->assertJsonPath('capabilities.can_request_refunds', false)
             ->assertJsonPath('availability.production_financial_writes_enabled', false)
             ->assertJsonMissingPath('authorized_user_ids');

@@ -8,6 +8,12 @@ use App\Http\Controladores\RedAviation\FlightMembershipAdminControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'catalog'])->middleware('financial.permission:financial_permissions.read');
+    Route::get('/financial-permissions/admins', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'administrators'])->middleware('financial.permission:financial_permissions.read');
+    Route::get('/users/{user}/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'forUser'])->middleware('financial.permission:financial_permissions.read');
+    Route::post('/users/{user}/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'assign'])->middleware('financial.permission:financial_permissions.assign');
+    Route::post('/users/{user}/financial-permissions/{permission}/revoke', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'revoke'])->middleware('financial.permission:financial_permissions.revoke')->where('permission', '[a-z0-9_.]+');
+    Route::get('/users/{user}/financial-permissions/audit', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'audit'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/charter-test-payment-authorizations', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'index'])->middleware('charter.financial-admin:test_payment_admin');
     Route::put('/charter-test-payment-authorizations/{user}', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'authorizeUser'])->middleware('charter.financial-admin:test_payment_admin');
     Route::delete('/charter-test-payment-authorizations/{user}', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'revokeUser'])->middleware('charter.financial-admin:test_payment_admin');

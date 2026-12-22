@@ -46,14 +46,14 @@ Route::prefix('client/empty-legs')->middleware($clientEmptyLegMiddleware)->group
 });
 
 Route::prefix('admin/empty-legs')->middleware(['auth.token', 'role:admin'])->group(function () {
-    Route::get('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'accounts']);
-    Route::get('/test-access/accounts/{account}', [EmptyLegTestAdminControlador::class, 'account'])->whereNumber('account');
-    Route::post('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'authorizeAccount']);
-    Route::post('/test-access/accounts/{account}/revoke', [EmptyLegTestAdminControlador::class, 'revokeAccount'])->whereNumber('account');
-    Route::get('/test-access/providers', [EmptyLegTestAdminControlador::class, 'providers']);
-    Route::post('/test-access/providers', [EmptyLegTestAdminControlador::class, 'associateProvider']);
-    Route::post('/test-access/providers/{provider}/revoke', [EmptyLegTestAdminControlador::class, 'revokeProvider'])->whereNumber('provider');
-    Route::get('/test-access/audit', [EmptyLegTestAdminControlador::class, 'audit']);
+    Route::get('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'accounts'])->middleware('empty-leg.financial-admin:empty_legs.test_access.accounts.read');
+    Route::get('/test-access/accounts/{account}', [EmptyLegTestAdminControlador::class, 'account'])->whereNumber('account')->middleware('empty-leg.financial-admin:empty_legs.test_access.accounts.read');
+    Route::post('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'authorizeAccount'])->middleware('empty-leg.financial-admin:empty_legs.test_access.accounts.authorize');
+    Route::post('/test-access/accounts/{account}/revoke', [EmptyLegTestAdminControlador::class, 'revokeAccount'])->whereNumber('account')->middleware('empty-leg.financial-admin:empty_legs.test_access.accounts.revoke');
+    Route::get('/test-access/providers', [EmptyLegTestAdminControlador::class, 'providers'])->middleware('empty-leg.financial-admin:empty_legs.test_access.providers.read');
+    Route::post('/test-access/providers', [EmptyLegTestAdminControlador::class, 'associateProvider'])->middleware('empty-leg.financial-admin:empty_legs.test_access.providers.authorize');
+    Route::post('/test-access/providers/{provider}/revoke', [EmptyLegTestAdminControlador::class, 'revokeProvider'])->whereNumber('provider')->middleware('empty-leg.financial-admin:empty_legs.test_access.providers.revoke');
+    Route::get('/test-access/audit', [EmptyLegTestAdminControlador::class, 'audit'])->middleware('empty-leg.financial-admin:empty_legs.test_access.audit.read');
     Route::get('/contract-templates', [EmptyLegContractAdminControlador::class, 'templates']);
     Route::get('/contract-templates/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');
     Route::get('/contract-templates/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');
@@ -157,19 +157,17 @@ Route::prefix('operator')->middleware(['auth.token', 'role:provider', 'operator.
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/empty-leg-reschedule-proposals', [EmptyLegOperationalControlador::class, 'adminProposals']);
     Route::get('/empty-leg-completions', [EmptyLegOperationalControlador::class, 'adminCompletions']);
-    Route::get('/empty-legs/financial-summary', [EmptyLegFinancialControlador::class, 'adminSummary']);
-    Route::get('/empty-leg-payments', [EmptyLegFinancialControlador::class, 'adminPayments']);
-    Route::get('/empty-leg-payments/{payment}', [EmptyLegFinancialControlador::class, 'adminPayment']);
-    Route::get('/empty-leg-refunds', [EmptyLegFinancialControlador::class, 'adminRefunds']);
-    Route::get('/empty-leg-refunds/{refund}', [EmptyLegFinancialControlador::class, 'adminRefund']);
-    Route::get('/empty-leg-financial-exceptions', [EmptyLegFinancialControlador::class, 'adminExceptions']);
-    Route::get('/empty-leg-financial-exceptions/{exception}', [EmptyLegFinancialControlador::class, 'adminException']);
-    Route::get('/charter-payment-exceptions', [EmptyLegFinancialControlador::class, 'charterExceptions']);
-    Route::middleware('empty-leg.financial-admin')->group(function () {
-        Route::post('/charter-payment-exceptions/{exception}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileCharterException'])->whereNumber('exception')->middleware('throttle:12,1');
-        Route::post('/empty-leg-payments/{payment}/refunds', [EmptyLegFinancialControlador::class, 'createRefund'])->middleware('throttle:6,1');
-        Route::post('/empty-leg-payments/{payment}/reconcile', [EmptyLegFinancialControlador::class, 'reconcilePayment'])->middleware('throttle:12,1');
-        Route::post('/empty-leg-refunds/{refund}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileRefund'])->middleware('throttle:12,1');
-        Route::post('/empty-leg-financial-exceptions/{exception}/resolve', [EmptyLegFinancialControlador::class, 'resolveException'])->middleware('throttle:6,1');
-    });
+    Route::get('/empty-legs/financial-summary', [EmptyLegFinancialControlador::class, 'adminSummary'])->middleware('empty-leg.financial-admin:empty_legs.financial_reports.read');
+    Route::get('/empty-leg-payments', [EmptyLegFinancialControlador::class, 'adminPayments'])->middleware('empty-leg.financial-admin:empty_legs.payments.read');
+    Route::get('/empty-leg-payments/{payment}', [EmptyLegFinancialControlador::class, 'adminPayment'])->middleware('empty-leg.financial-admin:empty_legs.payments.read');
+    Route::get('/empty-leg-refunds', [EmptyLegFinancialControlador::class, 'adminRefunds'])->middleware('empty-leg.financial-admin:empty_legs.refunds.read');
+    Route::get('/empty-leg-refunds/{refund}', [EmptyLegFinancialControlador::class, 'adminRefund'])->middleware('empty-leg.financial-admin:empty_legs.refunds.read');
+    Route::get('/empty-leg-financial-exceptions', [EmptyLegFinancialControlador::class, 'adminExceptions'])->middleware('empty-leg.financial-admin:empty_legs.exceptions.read');
+    Route::get('/empty-leg-financial-exceptions/{exception}', [EmptyLegFinancialControlador::class, 'adminException'])->middleware('empty-leg.financial-admin:empty_legs.exceptions.read');
+    Route::get('/charter-payment-exceptions', [EmptyLegFinancialControlador::class, 'charterExceptions'])->middleware('charter.financial-admin');
+    Route::post('/charter-payment-exceptions/{exception}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileCharterException'])->whereNumber('exception')->middleware(['charter.financial-admin:reconciliation', 'throttle:12,1']);
+    Route::post('/empty-leg-payments/{payment}/refunds', [EmptyLegFinancialControlador::class, 'createRefund'])->middleware(['empty-leg.financial-admin:empty_legs.refunds.create', 'throttle:6,1']);
+    Route::post('/empty-leg-payments/{payment}/reconcile', [EmptyLegFinancialControlador::class, 'reconcilePayment'])->middleware(['empty-leg.financial-admin:empty_legs.payments.reconcile', 'throttle:12,1']);
+    Route::post('/empty-leg-refunds/{refund}/reconcile', [EmptyLegFinancialControlador::class, 'reconcileRefund'])->middleware(['empty-leg.financial-admin:empty_legs.refunds.reconcile', 'throttle:12,1']);
+    Route::post('/empty-leg-financial-exceptions/{exception}/resolve', [EmptyLegFinancialControlador::class, 'resolveException'])->middleware(['empty-leg.financial-admin:empty_legs.exceptions.resolve', 'throttle:6,1']);
 });

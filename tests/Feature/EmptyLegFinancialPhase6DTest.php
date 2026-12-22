@@ -19,12 +19,14 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\Support\FakeEmptyLegPaymentGateway;
+use Tests\Support\FinancialPermissionTestSupport;
 use Tests\TestCase;
 
 class EmptyLegFinancialPhase6DTest extends TestCase
 {
     use DatabaseTransactions;
     use EmptyLegBookingFixtures;
+    use FinancialPermissionTestSupport;
 
     private FakeEmptyLegPaymentGateway $gateway;
 
@@ -48,6 +50,7 @@ class EmptyLegFinancialPhase6DTest extends TestCase
     {
         [$booking, $attempt, $client] = $this->paidBooking();
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->grantAllEmptyLegPermissions($admin);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $token = TokenApi::issue($admin);
         $path = '/api/v1/admin/empty-leg-payments/'.$attempt->uuid.'/refunds';
@@ -117,6 +120,7 @@ class EmptyLegFinancialPhase6DTest extends TestCase
             ->groupBy('currency')->get()->keyBy('currency');
         [$booking, $attempt] = $this->paidBooking();
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->grantAllEmptyLegPermissions($admin);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-summary')->assertOk()
             ->assertJsonPath('currencies.MXN.booking_count', (int) ($before->get('MXN')->booking_count ?? 0) + 1)
@@ -189,6 +193,7 @@ class EmptyLegFinancialPhase6DTest extends TestCase
     {
         [$booking, $attempt] = $this->paidBooking();
         $admin = Usuario::factory()->create(['role' => 'admin']);
+        $this->grantAllEmptyLegPermissions($admin);
         config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
         $row = EmptyLegRefund::query()->create(['uuid' => (string) Str::uuid(),
             'payment_attempt_id' => $attempt->id, 'booking_id' => $booking->id, 'amount_minor' => 10000,
