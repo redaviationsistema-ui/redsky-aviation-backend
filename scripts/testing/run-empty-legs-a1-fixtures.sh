@@ -3,6 +3,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+if [[ ! -f .env.integration ]]; then
+    echo 'A1 fixture runner is blocked: local .env.integration is missing.' >&2
+    exit 2
+fi
+set -a
+# Use the authorized local synthetic key/settings, never the normal .env values.
+source .env.integration
+set +a
+
 if [[ ! -f "$HOME/.pgpass" ]]; then
     echo 'A1 fixture runner is blocked: ~/.pgpass is missing.' >&2
     exit 2
@@ -16,7 +25,6 @@ fi
 export APP_ENV=testing
 export APP_DEBUG=false
 export APP_URL=http://127.0.0.1:8000
-export APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 export DB_CONNECTION=pgsql
 export DB_HOST=127.0.0.1
 export DB_PORT=55433
@@ -25,6 +33,7 @@ export DB_USERNAME=skygroup_a1_test
 export DB_PASSWORD="$db_password"
 export DB_URL=
 export DATABASE_URL=
+export DB_SSLMODE=disable
 export QUEUE_CONNECTION=sync
 export MAIL_MAILER=log
 export EMPTY_LEG_A1_FIXTURES=1

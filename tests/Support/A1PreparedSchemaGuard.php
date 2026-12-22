@@ -17,7 +17,7 @@ final class A1PreparedSchemaGuard
     private const USER = 'skygroup_a1_test';
     private const HOST = '127.0.0.1';
     private const PORT = 55433;
-    private const DATA_DIRECTORY = '/tmp/skygroup_charter_a1_pgdata_fresh';
+    private const DATA_DIRECTORY = '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data';
 
     private const REQUIRED_COLUMNS = [
         'users' => ['id', 'email', 'role'],

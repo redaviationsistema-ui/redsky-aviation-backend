@@ -31,7 +31,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
         $this->assertSame('skygroup_a1_charter_test_fresh', $identity->db);
         $this->assertSame('skygroup_a1_test', $identity->usr);
         $this->assertSame(55433, (int) $identity->port);
-        $this->assertSame('/tmp/skygroup_charter_a1_pgdata_fresh', $identity->data_dir);
+        $this->assertSame('/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data', $identity->data_dir);
 
         $client = $this->client();
         $leg = $this->leg();

@@ -3,7 +3,37 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-expected_identity='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/tmp/skygroup_charter_a1_pgdata_fresh'
+if [[ ! -f .env.integration ]]; then
+    echo 'Blocked: local .env.integration is missing.' >&2
+    exit 2
+fi
+set -a
+# This file is created locally, ignored by Git, and contains synthetic settings only.
+source .env.integration
+set +a
+# Keep the local synthetic APP_KEY and service settings while enforcing test mode.
+export APP_ENV=testing
+export APP_DEBUG=false
+export CACHE_STORE=array
+export SESSION_DRIVER=array
+export BROADCAST_CONNECTION=null
+export MAIL_MAILER=array
+export QUEUE_CONNECTION=sync
+export FILESYSTEM_DISK=local
+export CHARTER_PAYMENT_WRITES_ENABLED=true
+export DB_CONNECTION=pgsql
+export DB_HOST=127.0.0.1
+export DB_PORT=55433
+export DB_DATABASE=skygroup_a1_charter_test_fresh
+export DB_USERNAME=skygroup_a1_test
+export DB_PERSISTENT=false
+export DB_URL=
+export DATABASE_URL=
+export EMPTY_LEG_CONCURRENCY_DATABASE=skygroup_a1_charter_test_fresh
+export EMPTY_LEG_CONCURRENCY_TCP_A1=1
+export EMPTY_LEG_CONCURRENCY_TEST=1
+
+expected_identity='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data'
 read_identity() {
     psql -X -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
         "select current_database()||'|'||current_user||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||(select setting from pg_settings where name='data_directory')"

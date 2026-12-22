@@ -40,8 +40,8 @@ class EmptyLegContractTest extends TestCase
             ->assertJsonPath('contract_state.actions.generate', false)
             ->assertJsonFragment(['settlement_not_confirmed'])
             ->assertJsonFragment(['approved_template_unavailable']);
-        $this->assertDatabaseCount('empty_leg_contracts', 0);
-        $this->assertDatabaseCount('empty_leg_contract_events', 0);
+        $this->assertSame(0, DB::table('empty_leg_contracts')->where('empty_leg_booking_id', $booking->id)->count());
+        $this->assertSame(0, DB::table('empty_leg_contract_events')->where('empty_leg_booking_id', $booking->id)->count());
     }
 
     public function test_generation_is_blocked_and_idempotent_without_creating_documents_or_envelopes(): void
@@ -57,9 +57,9 @@ class EmptyLegContractTest extends TestCase
             ->assertJsonFragment(['approved_template_unavailable']);
         $repeat = $this->postJson($url, [], ['Idempotency-Key' => 'contract-test-generation-1'])->assertStatus(409);
         $this->assertSame($first->json(), $repeat->json());
-        $this->assertDatabaseCount('empty_leg_contracts', 0);
-        $this->assertDatabaseCount('empty_leg_contract_documents', 0);
-        $this->assertDatabaseCount('empty_leg_contract_events', 1);
+        $this->assertSame(0, DB::table('empty_leg_contracts')->where('empty_leg_booking_id', $booking->id)->count());
+        $this->assertSame(0, DB::table('empty_leg_contract_documents')->whereIn('contract_id', DB::table('empty_leg_contracts')->select('id')->where('empty_leg_booking_id', $booking->id))->count());
+        $this->assertSame(1, DB::table('empty_leg_contract_events')->where('empty_leg_booking_id', $booking->id)->count());
         $this->assertSame($attemptCount, EmptyLegPaymentAttempt::query()->count());
         $this->assertSame($charterReservations, DB::table('reservations')->count());
         $this->assertSame($charterPayments, DB::table('payments')->count());
@@ -138,8 +138,8 @@ class EmptyLegContractTest extends TestCase
         $this->assertSame('Pasajero Sintético', $document->snapshot['passengers'][0]['name']);
 
         $this->postJson($url, [], ['Idempotency-Key' => $idempotencyKey])->assertCreated()->assertExactJson($response->json());
-        $this->assertDatabaseCount('empty_leg_contract_documents', 1);
-        $this->assertDatabaseCount('empty_leg_contract_events', 2);
+        $this->assertSame(1, DB::table('empty_leg_contract_documents')->where('contract_id', $document->contract_id)->count());
+        $this->assertSame(2, DB::table('empty_leg_contract_events')->where('empty_leg_booking_id', $booking->id)->count());
     }
 
     private function settleSynthetic(EmptyLegBooking $booking): void

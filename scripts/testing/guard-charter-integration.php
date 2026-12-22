@@ -31,7 +31,7 @@ try {
             'SELECT current_database() AS database_name, current_user AS user_name, inet_server_port() AS port, current_setting(\'data_directory\') AS data_directory'
         );
         $expectedIdentities = match ($target) {
-            'pgsql' => [['skygroup_a1_charter_test_fresh', 'skygroup_a1_test', 55433, '/tmp/skygroup_charter_a1_pgdata_fresh']],
+            'pgsql' => [['skygroup_a1_charter_test_fresh', 'skygroup_a1_test', 55433, '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data']],
             'phase-g-pgsql' => array_map(fn ($database) => [$database, 'phase_g_test', 55434, '/tmp/phase_g_uber_20261217_pgdata'], [
                 'phase_g_empty_legs_concurrency', 'phase_g_full_regression', 'phase_g_laravel_regression', 'phase_g_original_migrations',
             ]),

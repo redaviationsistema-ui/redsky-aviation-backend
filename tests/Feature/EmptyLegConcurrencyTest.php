@@ -62,7 +62,7 @@ class EmptyLegConcurrencyTest extends TestCase
             $this->assertSame('skygroup_a1_test', $target->user_name);
             $this->assertSame('127.0.0.1', $target->host);
             $this->assertSame(55433, (int) $target->port);
-            $this->assertSame('/tmp/skygroup_charter_a1_pgdata_fresh', $target->data_directory);
+            $this->assertSame('/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data', $target->data_directory);
             $this->assertFalse($target->socket);
         } else {
             $this->assertTrue($target->socket);

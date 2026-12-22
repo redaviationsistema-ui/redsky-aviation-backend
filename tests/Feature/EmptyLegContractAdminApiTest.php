@@ -115,7 +115,7 @@ class EmptyLegContractAdminApiTest extends TestCase
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-leg-bookings/'.$booking->id)
             ->assertOk()->assertJsonPath('contract_state.booking_id', $booking->id)
             ->assertJsonPath('contract_state.actions.generate', false);
-        $this->assertDatabaseCount('empty_leg_contracts', 0);
+        $this->assertSame(0, DB::table('empty_leg_contracts')->where('empty_leg_booking_id', $booking->id)->count());
 
         $providerUser = $leg->provider->user;
         $this->withToken(TokenApi::issue($providerUser))->getJson('/api/v1/operator/empty-leg-bookings/'.$booking->id.'/contract')

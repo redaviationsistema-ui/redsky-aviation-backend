@@ -39,7 +39,7 @@ $tcpA1 = getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1';
 if (! $app->environment('testing') || $target->name !== $expectedDatabase
     || ($tcpA1 && ($target->name !== 'skygroup_a1_charter_test_fresh' || $target->user_name !== 'skygroup_a1_test'
         || $target->host !== '127.0.0.1' || (int) $target->port !== 55433
-        || $target->data_directory !== '/tmp/skygroup_charter_a1_pgdata_fresh' || $target->socket))
+        || $target->data_directory !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data' || $target->socket))
     || (! $tcpA1 && ! $target->socket)) {
     exit(2);
 }

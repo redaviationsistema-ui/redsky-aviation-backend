@@ -46,7 +46,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'testing', [
                 'database' => 'production', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/tmp/skygroup_charter_a1_pgdata_fresh',
+                'port' => 55433, 'data_directory' => '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data',
             ]);
         });
     }
@@ -62,7 +62,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'testing', [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/tmp/skygroup_charter_a1_pgdata_fresh',
+                'port' => 55433, 'data_directory' => '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data',
             ]);
             $this->assertTrue(true);
         });
@@ -80,7 +80,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'production', [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/tmp/skygroup_charter_a1_pgdata_fresh',
+                'port' => 55433, 'data_directory' => '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data',
             ]);
         });
     }
@@ -110,7 +110,7 @@ class A1PreparedSchemaGuardTest extends TestCase
             ];
             $identity = [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/tmp/skygroup_charter_a1_pgdata_fresh',
+                'port' => 55433, 'data_directory' => '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data',
             ];
             if ($target === 'config') $config['connections']['pgsql'][$field] = $value;
             else $identity[$field] = $value;

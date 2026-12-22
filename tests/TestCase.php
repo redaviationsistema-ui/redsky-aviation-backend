@@ -53,7 +53,7 @@ abstract class TestCase extends BaseTestCase
             if ($identity->database_name !== 'skygroup_a1_charter_test_fresh'
                 || $identity->user_name !== 'skygroup_a1_test'
                 || (int) $identity->port !== 55433
-                || $identity->data_directory !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
+                || $identity->data_directory !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
                 throw new \RuntimeException('Tests blocked: PostgreSQL server identity does not match the disposable A.1 cluster.');
             }
 
@@ -80,7 +80,7 @@ abstract class TestCase extends BaseTestCase
                     if ($check->database_name !== 'skygroup_a1_charter_test_fresh'
                         || $check->user_name !== 'skygroup_a1_test'
                         || (int) $check->port !== 55433
-                        || $check->data_directory !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
+                        || $check->data_directory !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
                         throw new \RuntimeException('Refusing test-only migration preparation outside the disposable PostgreSQL cluster.');
                     }
                     $connection->statement('ALTER TABLE flight_requests DROP CONSTRAINT IF EXISTS flight_requests_workflow_status_check');

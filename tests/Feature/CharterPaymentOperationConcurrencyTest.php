@@ -549,7 +549,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
                     if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
                         || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55433 || $identity->data_dir !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
+                        || (int) $identity->port !== 55433 || $identity->data_dir !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
                         throw new \RuntimeException('Webhook worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -669,7 +669,16 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             pcntl_waitpid($pid, $status);
             $workerExitedSuccessfully[] = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
         }
-        self::assertSame(array_fill(0, count($children), true), $workerExitedSuccessfully, 'Webhook worker failed.');
+        $workerDiagnostics = [];
+        foreach (array_keys($workers) as $index) {
+            $resultPath = $directory.'/result-'.$index.'.json';
+            if (is_file($resultPath)) $workerDiagnostics[] = (string) file_get_contents($resultPath);
+        }
+        self::assertSame(
+            array_fill(0, count($children), true),
+            $workerExitedSuccessfully,
+            'Webhook worker failed: '.implode('; ', $workerDiagnostics),
+        );
         $results = [];
         foreach (array_keys($workers) as $index) {
             $decoded = json_decode((string) file_get_contents($directory.'/result-'.$index.'.json'), true, flags: JSON_THROW_ON_ERROR);
@@ -713,7 +722,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                         || $identity->usr !== 'skygroup_a1_test'
                         || $identity->host !== '127.0.0.1'
                         || (int) $identity->port !== 55433
-                        || $identity->data_dir !== '/tmp/skygroup_charter_a1_pgdata_fresh') {
+                        || $identity->data_dir !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
                         throw new \RuntimeException('Worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -787,7 +796,16 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             pcntl_waitpid($pid, $status);
             $workerExitedSuccessfully[] = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
         }
-        self::assertSame(array_fill(0, count($children), true), $workerExitedSuccessfully, 'Concurrency worker failed.');
+        $workerDiagnostics = [];
+        foreach (array_keys($workers) as $index) {
+            $resultPath = $directory.'/result-'.$index.'.json';
+            if (is_file($resultPath)) $workerDiagnostics[] = (string) file_get_contents($resultPath);
+        }
+        self::assertSame(
+            array_fill(0, count($children), true),
+            $workerExitedSuccessfully,
+            'Concurrency worker failed: '.implode('; ', $workerDiagnostics),
+        );
 
         $results = [];
         foreach (array_keys($workers) as $index) {
