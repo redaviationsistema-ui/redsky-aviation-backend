@@ -113,6 +113,7 @@ class Aeronave extends Model
     protected function casts(): array
     {
         return [
+            'is_test' => 'boolean',
             'model_year' => 'integer',
             'capacity' => 'integer',
             'range_km' => 'integer',

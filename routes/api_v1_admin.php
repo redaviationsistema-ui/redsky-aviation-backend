@@ -8,6 +8,11 @@ use App\Http\Controladores\RedAviation\FlightMembershipAdminControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/charter-test-payment-authorizations', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'index'])->middleware('charter.financial-admin:test_payment_admin');
+    Route::put('/charter-test-payment-authorizations/{user}', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'authorizeUser'])->middleware('charter.financial-admin:test_payment_admin');
+    Route::delete('/charter-test-payment-authorizations/{user}', [\App\Http\Controladores\CharterTestPaymentAdminControlador::class, 'revokeUser'])->middleware('charter.financial-admin:test_payment_admin');
+    Route::post('/charter-test-fixtures', [\App\Http\Controladores\CharterTestFixtureAdminControlador::class, 'store'])
+        ->middleware('charter.financial-admin:test_payment_admin');
     Route::get('/charter-financial-capabilities', [\App\Http\Controladores\CharterManualPaymentAdminControlador::class, 'capabilities']);
     Route::get('/reservations/{reservation}/financial-summary', [\App\Http\Controladores\CharterFinancialSummaryAdminControlador::class, 'show'])->middleware('charter.financial-admin');
     Route::get('/charter-finance/reservations', [\App\Http\Controladores\CharterFinanceAdminControlador::class, 'index'])->middleware('charter.financial-admin');

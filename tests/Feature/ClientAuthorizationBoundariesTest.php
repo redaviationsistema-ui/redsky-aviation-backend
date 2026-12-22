@@ -56,6 +56,7 @@ class ClientAuthorizationBoundariesTest extends TestCase
 
         config()->set('services.stripe.secret', 'sk_test_auth_boundary');
         config()->set('services.stripe.publishable', 'pk_test_auth_boundary');
+        config()->set('charter_payments.payment_writes_enabled', true);
         Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldReceive('create')->never();
 
         $this->withHeader('Authorization', 'Bearer '.$otherToken)

@@ -16,11 +16,11 @@ class CharterReconciliationService
     public function resolveStripeException(int $exceptionId, Usuario $admin, string $reason): array
     {
         if (! config('charter_payments.reconciliation_enabled')) abort(503, 'charter_reconciliation_disabled');
-        $key = (string) config('services.stripe.secret');
-        if (preg_match('/^(sk|rk)_test_/', $key) !== 1) abort(503, 'charter_reconciliation_test_key_required');
         return DB::transaction(function () use ($exceptionId, $admin, $reason) {
         $exception = DB::table('charter_payment_exceptions')->where('id', $exceptionId)->lockForUpdate()->first();
         abort_unless($exception, 404);
+        abort_unless(in_array($exception->stripe_mode, ['test', 'live'], true)
+            && $exception->livemode === ($exception->stripe_mode === 'live'), 409, 'charter_exception_scope_unverified');
         if ($exception->status !== 'open') return ['idempotent' => true, 'status' => $exception->status];
         abort_unless(in_array($exception->code, [
             'charter_webhook_identity_unresolved', 'charter_webhook_invalid_metadata',
@@ -28,14 +28,20 @@ class CharterReconciliationService
         ], true), 422, 'exception_code_requires_specialized_reconciliation');
         $intentId = (string) $exception->stripe_payment_intent_id;
         abort_unless(preg_match('/^pi_[A-Za-z0-9]+$/', $intentId) === 1, 422, 'exception_has_no_retrievable_payment_intent');
-        try { $intent = $this->stripe->retrievePaymentIntent($intentId); }
+        try { $intent = $this->stripe->retrievePaymentIntent($intentId, (string) $exception->stripe_mode); }
         catch (Throwable $e) { report($e); abort(503, 'stripe_evidence_unavailable_exception_remains_open'); }
+        $metadata = $intent->metadata ?? null;
+        abort_unless(($intent->livemode ?? null) === $exception->livemode
+            && (string) ($metadata->financial_product ?? '') === 'charter_reservation'
+            && (string) ($metadata->payment_mode ?? '') === (string) $exception->stripe_mode,
+            409, 'charter_reconciliation_scope_mismatch');
         $currency = strtoupper((string) ($intent->currency ?? ''));
         $amountReceived = (int) ($intent->amount_received ?? 0);
         $exceptionAmount = (int) $exception->amount_minor;
         $exceptionCurrency = strtoupper((string) $exception->currency);
         $payment = Pago::query()->where('provider', 'stripe')->where('payment_type', 'reservation')
-            ->where('stripe_payment_intent_id', $intentId)->first();
+            ->where('stripe_payment_intent_id', $intentId)->where('stripe_mode', $exception->stripe_mode)
+            ->where('livemode', $exception->livemode)->first();
         $outcome = null;
         if (($intent->status ?? null) === 'succeeded' && $amountReceived === $exceptionAmount
             && $currency === $exceptionCurrency && $payment

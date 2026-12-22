@@ -38,6 +38,7 @@ class EmptyLegPaymentGatewayBindingTest extends TestCase
                 (new LocalFileEmptyLegPaymentGateway($path))->createPaymentIntent(
                     ['amount' => 100, 'currency' => 'mxn', 'metadata' => []],
                     'negative-test',
+                    'test',
                 );
                 $this->fail('The local simulator must reject non-local targets.');
             } catch (RuntimeException $exception) {

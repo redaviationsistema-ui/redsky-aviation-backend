@@ -44,7 +44,11 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['charter_payments.payment_writes_enabled' => true]);
+        config([
+            'charter_payments.payment_writes_enabled' => true,
+            'charter_payments.live_payments_enabled' => true,
+        ]);
+        $this->bindSyntheticLiveModeResolver();
     }
 
     protected function tearDown(): void
@@ -92,6 +96,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             ['ids' => $sameChannel, 'channel' => 'checkout', 'marker' => 'worker-b'],
         ]);
         self::assertCount(2, $sameResults);
+        self::assertCount(0, array_filter($sameResults, fn (array $result) => isset($result['conflict']) || ! array_key_exists('should_call_stripe', $result)));
         self::assertTrue($sameResults[0]['should_call_stripe']);
         self::assertTrue($sameResults[1]['should_call_stripe']);
         self::assertSame($sameResults[0]['operation_id'], $sameResults[1]['operation_id']);
@@ -140,19 +145,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             self::markTestSkipped('pcntl is required to create simultaneous independent PHP processes.');
         }
         $ids = $this->createReservationContext('A3-WEBHOOK');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'pending',
-            'stripe_payment_intent_id' => 'pi_a3_concurrent']);
-        $operation = CharterPaymentOperation::query()->create([
-            'reservation_id' => $ids['reservation_id'], 'flight_request_id' => $ids['flight_request_id'],
-            'user_id' => $ids['user_id'], 'payment_id' => $payment->id,
-            'obligation_fingerprint' => hash('sha256', 'a3-concurrent-'.$ids['reservation_id']),
-            'channel' => 'payment_intent', 'state' => 'pending', 'generation' => 1,
-            'stripe_idempotency_key' => 'a3-concurrent-'.$ids['reservation_id'],
-            'amount_minor' => 1599000, 'currency' => 'USD', 'request_payload' => [],
-            'stripe_payment_intent_id' => 'pi_a3_concurrent',
-        ]);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a3_concurrent');
         $results = $this->raceWebhook([
             ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id, 'event_id' => 'evt_a3_concurrent_a'],
             ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id, 'event_id' => 'evt_a3_concurrent_b'],
@@ -164,24 +157,38 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $this->deleteReservationContext($ids);
     }
 
+    public function test_concurrent_scope_mismatch_webhooks_create_one_review_exception(): void
+    {
+        if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+            self::markTestSkipped('Concurrent exception persistence requires isolated PostgreSQL and pcntl.');
+        }
+        $ids = $this->createReservationContext('A3-EXCEPTION-RACE');
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a3_exception_race');
+        $results = $this->raceWebhook([
+            ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id,
+                'event_id' => 'evt_a3_exception_scope_a', 'mode' => 'test', 'livemode' => false],
+            ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id,
+                'event_id' => 'evt_a3_exception_scope_b', 'mode' => 'test', 'livemode' => false],
+        ]);
+
+        self::assertSame([true, true], array_values($results));
+        self::assertSame(1, DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', 'pi_a3_exception_race')->count());
+        $exception = DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', 'pi_a3_exception_race')->first();
+        self::assertSame('test', $exception->stripe_mode);
+        self::assertFalse((bool) $exception->livemode);
+        self::assertSame('open', $exception->status);
+        self::assertSame('pending', $payment->fresh()->status);
+        self::assertSame('pending', $operation->fresh()->state);
+        $this->deleteReservationContext($ids);
+    }
+
     public function test_concurrent_failed_and_successful_events_cannot_leave_payment_failed(): void
     {
         if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
             self::markTestSkipped('This concurrency test requires isolated PostgreSQL and pcntl.');
         }
         $ids = $this->createReservationContext('A3-MIXED-EVENTS');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'pending',
-            'stripe_payment_intent_id' => 'pi_a3_concurrent']);
-        $operation = CharterPaymentOperation::query()->create([
-            'reservation_id' => $ids['reservation_id'], 'flight_request_id' => $ids['flight_request_id'],
-            'user_id' => $ids['user_id'], 'payment_id' => $payment->id,
-            'obligation_fingerprint' => hash('sha256', 'a3-mixed-'.$ids['reservation_id']),
-            'channel' => 'payment_intent', 'state' => 'pending', 'generation' => 1,
-            'stripe_idempotency_key' => 'a3-mixed-'.$ids['reservation_id'], 'amount_minor' => 1599000,
-            'currency' => 'USD', 'request_payload' => [], 'stripe_payment_intent_id' => 'pi_a3_concurrent',
-        ]);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a3_concurrent');
 
         $this->raceWebhook([
             ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id,
@@ -229,18 +236,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             Reserva::query()->findOrFail($ids['reservation_id'])
         );
         $contract = $this->createSignedContractContext($ids, $reservation, 'env-a4-stripe-race');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'pending', 'stripe_payment_intent_id' => 'pi_a4_race']);
-        $operation = CharterPaymentOperation::query()->create([
-            'reservation_id' => $ids['reservation_id'], 'flight_request_id' => $ids['flight_request_id'],
-            'user_id' => $ids['user_id'], 'payment_id' => $payment->id,
-            'obligation_fingerprint' => hash('sha256', 'a4-stripe-race-'.$ids['reservation_id']),
-            'channel' => 'payment_intent', 'state' => 'pending', 'generation' => 1,
-            'stripe_idempotency_key' => 'a4-stripe-race-'.$ids['reservation_id'],
-            'amount_minor' => 1599000, 'currency' => 'USD', 'request_payload' => [],
-            'stripe_payment_intent_id' => 'pi_a4_race',
-        ]);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a4_race');
 
         $this->raceWebhook([
             ['ids' => $ids, 'action' => 'docusign', 'contract_id' => $contract->id, 'envelope_id' => 'env-a4-stripe-race'],
@@ -293,21 +289,25 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $ids = $this->createManualRaceContext('A5-TWO-ADMINS');
         $secondAdmin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $secondAdmin->syncRoles(['admin'], 'admin');
-        $evidenceRoot = sys_get_temp_dir().'/charter-manual-admin-race-'.bin2hex(random_bytes(8));
-        mkdir($evidenceRoot, 0700);
-        $evidenceFile = $evidenceRoot.'/receipt.pdf';
-        file_put_contents($evidenceFile, "%PDF-1.4\nSame transfer receipt\n");
-        $this->race([
-            ['action' => 'manual', 'ids' => $ids, 'admin_id' => $ids['admin_id'], 'evidence_file' => $evidenceFile, 'private_root' => $evidenceRoot.'/private', 'key' => 'manual-admin-a-123'],
-            ['action' => 'manual', 'ids' => $ids, 'admin_id' => $secondAdmin->id, 'evidence_file' => $evidenceFile, 'private_root' => $evidenceRoot.'/private', 'key' => 'manual-admin-b-123'],
-        ]);
-        self::assertSame(1, Pago::query()->where('reservation_id', $ids['reservation_id'])->where('provider', 'manual')->where('status', 'paid')->count());
-        self::assertSame(1, \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->where('status', 'confirmed')->count());
-        self::assertSame(1, \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->where('status', 'review_required')->count());
-        self::assertDatabaseHas('charter_payment_exceptions', ['reservation_id' => $ids['reservation_id'], 'status' => 'open']);
-        $this->deleteReservationContext($ids);
-        Usuario::query()->whereKey($secondAdmin->id)->delete();
-        File::deleteDirectory($evidenceRoot);
+        $evidenceRoot = null;
+        try {
+            $evidenceRoot = sys_get_temp_dir().'/charter-manual-admin-race-'.bin2hex(random_bytes(8));
+            mkdir($evidenceRoot, 0700);
+            $evidenceFile = $evidenceRoot.'/receipt.pdf';
+            file_put_contents($evidenceFile, "%PDF-1.4\nSame transfer receipt\n");
+            $this->race([
+                ['action' => 'manual', 'ids' => $ids, 'admin_id' => $ids['admin_id'], 'evidence_file' => $evidenceFile, 'private_root' => $evidenceRoot.'/private', 'key' => 'manual-admin-a-123'],
+                ['action' => 'manual', 'ids' => $ids, 'admin_id' => $secondAdmin->id, 'evidence_file' => $evidenceFile, 'private_root' => $evidenceRoot.'/private', 'key' => 'manual-admin-b-123'],
+            ]);
+            self::assertSame(1, Pago::query()->where('reservation_id', $ids['reservation_id'])->where('provider', 'manual')->where('status', 'paid')->count());
+            self::assertSame(1, \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->where('status', 'confirmed')->count());
+            self::assertSame(1, \App\Modelos\CharterManualPaymentReceipt::query()->where('reservation_id', $ids['reservation_id'])->where('status', 'review_required')->count());
+            self::assertDatabaseHas('charter_payment_exceptions', ['reservation_id' => $ids['reservation_id'], 'status' => 'open']);
+        } finally {
+            $this->deleteReservationContext($ids);
+            Usuario::query()->whereKey($secondAdmin->id)->delete();
+            if ($evidenceRoot) File::deleteDirectory($evidenceRoot);
+        }
     }
 
     public function test_two_independent_admin_refunds_cannot_reserve_more_than_the_original_capture(): void
@@ -318,21 +318,22 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $ids = $this->createReservationContext('C-REFUND-RACE');
         $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $admin->syncRoles(['admin'], 'admin');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_charter_refund_race']);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_charter_refund_race');
+        $payment->forceFill(['status' => 'paid'])->save();
 
-        $results = $this->race([
-            ['action' => 'refund', 'ids' => $ids, 'payment_id' => $payment->id, 'admin_id' => $admin->id, 'key' => 'charter-refund-race-a'],
-            ['action' => 'refund', 'ids' => $ids, 'payment_id' => $payment->id, 'admin_id' => $admin->id, 'key' => 'charter-refund-race-b'],
-        ]);
-
-        self::assertCount(1, array_filter($results, fn ($result) => ($result['status'] ?? null) === 'processing'));
-        self::assertCount(1, array_filter($results, fn ($result) => ($result['status'] ?? null) === 409));
-        self::assertSame(1, CharterRefund::query()->where('payment_id', $payment->id)->count());
-        self::assertSame(1200000, (int) CharterRefund::query()->where('payment_id', $payment->id)->sum('amount_minor'));
-        $this->deleteReservationContext($ids);
-        Usuario::query()->whereKey($admin->id)->delete();
+        try {
+            $results = $this->race([
+                ['action' => 'refund', 'ids' => $ids, 'payment_id' => $payment->id, 'admin_id' => $admin->id, 'key' => 'charter-refund-race-a'],
+                ['action' => 'refund', 'ids' => $ids, 'payment_id' => $payment->id, 'admin_id' => $admin->id, 'key' => 'charter-refund-race-b'],
+            ]);
+            self::assertCount(1, array_filter($results, fn ($result) => ($result['status'] ?? null) === 'processing'));
+            self::assertCount(1, array_filter($results, fn ($result) => ($result['status'] ?? null) === 409));
+            self::assertSame(1, CharterRefund::query()->where('payment_id', $payment->id)->count());
+            self::assertSame(1200000, (int) CharterRefund::query()->where('payment_id', $payment->id)->sum('amount_minor'));
+        } finally {
+            $this->deleteReservationContext($ids);
+            Usuario::query()->whereKey($admin->id)->delete();
+        }
     }
 
     public function test_independent_manual_receipt_races_stripe_webhook_without_hiding_late_charge(): void
@@ -341,16 +342,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             self::markTestSkipped('Manual/webhook concurrency requires isolated PostgreSQL and pcntl.');
         }
         $ids = $this->createManualRaceContext('A5-WEBHOOK');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'pending', 'stripe_payment_intent_id' => 'pi_a5_race']);
-        $operation = CharterPaymentOperation::query()->create([
-            'reservation_id' => $ids['reservation_id'], 'flight_request_id' => $ids['flight_request_id'], 'user_id' => $ids['user_id'],
-            'payment_id' => $payment->id, 'obligation_fingerprint' => hash('sha256', 'a5-webhook-'.$ids['reservation_id']),
-            'channel' => 'payment_intent', 'state' => 'pending', 'generation' => 1,
-            'stripe_idempotency_key' => 'a5-webhook-'.$ids['reservation_id'], 'amount_minor' => 1599000,
-            'currency' => 'USD', 'request_payload' => [], 'stripe_payment_intent_id' => 'pi_a5_race',
-        ]);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a5_race');
         $evidenceRoot = sys_get_temp_dir().'/charter-manual-webhook-'.bin2hex(random_bytes(8));
         mkdir($evidenceRoot, 0700);
         $evidenceFile = $evidenceRoot.'/receipt.pdf';
@@ -436,17 +428,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             self::markTestSkipped('This concurrency test requires isolated PostgreSQL and pcntl.');
         }
         $ids = $this->createReservationContext('A3-LATE-CREATE');
-        $payment = Pago::query()->create(['user_id' => $ids['user_id'], 'reservation_id' => $ids['reservation_id'],
-            'flight_request_id' => $ids['flight_request_id'], 'payment_type' => 'reservation', 'amount' => '15990.00',
-            'currency' => 'USD', 'provider' => 'stripe', 'status' => 'pending']);
-        $operation = CharterPaymentOperation::query()->create([
-            'reservation_id' => $ids['reservation_id'], 'flight_request_id' => $ids['flight_request_id'],
-            'user_id' => $ids['user_id'], 'payment_id' => $payment->id,
-            'obligation_fingerprint' => hash('sha256', 'a3-late-create-'.$ids['reservation_id']),
-            'channel' => 'payment_intent', 'state' => 'creating', 'generation' => 1,
-            'stripe_idempotency_key' => 'a3-late-create-'.$ids['reservation_id'], 'amount_minor' => 1599000,
-            'currency' => 'USD', 'request_payload' => [],
-        ]);
+        [$operation, $payment] = $this->createPendingPayment($ids, 'pi_a3_concurrent', false);
 
         $this->raceWebhook([
             ['ids' => $ids, 'operation_id' => $operation->id, 'payment_id' => $payment->id,
@@ -473,6 +455,9 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $acquired = app(CharterPaymentOperationService::class)->acquire(
             $reservation, $flight, $ids['user_id'], 'payment_intent', 1599000, 'USD', []
         );
+        self::assertArrayNotHasKey('conflict', $acquired, 'Payment acquisition rejected: '.($acquired['conflict'] ?? ''));
+        self::assertArrayHasKey('operation', $acquired, 'Payment acquisition did not return an approved operation.');
+        self::assertTrue($acquired['should_call_stripe'] ?? false, 'Payment acquisition was not approved for the synthetic Stripe call.');
         $operation = $acquired['operation'];
         $operation->forceFill(['state' => 'uncertain', 'stripe_payment_intent_id' => 'pi_a3_concurrent',
             'last_attempt_at' => now()->subHour()])->save();
@@ -504,6 +489,9 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $acquired = app(CharterPaymentOperationService::class)->acquire(
             $reservation, $flight, $ids['user_id'], 'payment_intent', 1599000, 'USD', []
         );
+        self::assertArrayNotHasKey('conflict', $acquired, 'Payment acquisition rejected: '.($acquired['conflict'] ?? ''));
+        self::assertArrayHasKey('operation', $acquired, 'Payment acquisition did not return an approved operation.');
+        self::assertTrue($acquired['should_call_stripe'] ?? false, 'Payment acquisition was not approved for the synthetic Stripe call.');
         $oldOperation = $acquired['operation'];
         $oldOperation->forceFill(['state' => 'confirmed_not_chargeable',
             'stripe_payment_intent_id' => 'pi_a3_concurrent', 'safe_retry_evidence' => 'payment_intent_canceled'])->save();
@@ -544,8 +532,15 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $application = require base_path('bootstrap/app.php');
                     A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                    config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
                     if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
+                    app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
+                    {
+                        public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
+                        public function forStoredOperation(CharterPaymentOperation $operation, bool $requireActiveTestAuthorization = false): array
+                        { return ['mode' => (string) $operation->stripe_mode, 'livemode' => (bool) $operation->livemode, 'authorization_id' => null]; }
+                    });
                     $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
                     if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
                         || $identity->host !== '127.0.0.1'
@@ -617,16 +612,10 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     } else {
                         $operation = CharterPaymentOperation::query()->findOrFail($worker['operation_id']);
                         $stripeIntentId = (string) ($operation->stripe_payment_intent_id ?: 'pi_a3_concurrent');
+                        $metadata = (array) data_get($operation->request_payload, 'metadata', []);
+                        $metadata['charter_payment_id'] = (string) $worker['payment_id'];
                         $object = (object) ['id' => $stripeIntentId, 'status' => 'succeeded', 'amount' => 1599000,
-                            'amount_received' => 1599000, 'currency' => 'usd', 'metadata' => (object) [
-                                'charter_payment_operation_id' => (string) $operation->id,
-                                'charter_payment_generation' => (string) $operation->generation,
-                                'charter_obligation_fingerprint' => $operation->obligation_fingerprint,
-                                'charter_payment_id' => (string) $worker['payment_id'],
-                                'reservation_id' => (string) $worker['ids']['reservation_id'],
-                                'flight_request_id' => (string) $worker['ids']['flight_request_id'],
-                                'client_id' => (string) $worker['ids']['user_id'],
-                            ]];
+                            'amount_received' => 1599000, 'currency' => 'usd', 'livemode' => true, 'metadata' => (object) $metadata];
                     if (($worker['action'] ?? '') === 'complete') {
                         app(CharterPaymentOperationService::class)->complete(
                             $operation, $stripeIntentId, ['id' => $stripeIntentId, 'status' => 'requires_payment_method']
@@ -649,7 +638,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                         };
                         $object->amount_received = $eventType === 'payment_intent.succeeded' ? 1599000 : 0;
                         $result = app(\App\Servicios\Pagos\CharterPaymentWebhookService::class)
-                            ->handle($eventType, $object, $worker['event_id']);
+                            ->handle($eventType, $object, $worker['event_id'], $worker['mode'] ?? 'live', $worker['livemode'] ?? true);
                     }
                     }
                     file_put_contents($directory.'/result-'.$index.'.json', json_encode(['result' => $result], JSON_THROW_ON_ERROR));
@@ -713,8 +702,15 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $application = require base_path('bootstrap/app.php');
                     A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                    config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
                     if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
+                    app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
+                    {
+                        public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
+                        public function forStoredOperation(CharterPaymentOperation $operation, bool $requireActiveTestAuthorization = false): array
+                        { return ['mode' => (string) $operation->stripe_mode, 'livemode' => (bool) $operation->livemode, 'authorization_id' => null]; }
+                    });
                     $identity = DB::connection('pgsql')->selectOne(
                         'SELECT current_database() AS db, current_user AS usr, host(inet_server_addr()) AS host, inet_server_port() AS port, current_setting(\'data_directory\') AS data_dir'
                     );
@@ -771,10 +767,14 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                             $reservation, $flightRequest, $worker['ids']['user_id'], $worker['channel'], 1599000,
                             'USD', ['amount' => 1599000, 'currency' => 'usd', 'marker' => $worker['marker']],
                         );
-                        $serializable = isset($result['conflict'])
-                            ? ['conflict' => $result['conflict']]
-                            : ['should_call_stripe' => $result['should_call_stripe'], 'operation_id' => $result['operation']->id,
+                        if (isset($result['conflict'])) {
+                            $serializable = ['conflict' => $result['conflict']];
+                        } elseif (! array_key_exists('should_call_stripe', $result) || ! isset($result['operation'])) {
+                            throw new \RuntimeException('Operation acquisition returned no approval or conflict reason.');
+                        } else {
+                            $serializable = ['should_call_stripe' => $result['should_call_stripe'], 'operation_id' => $result['operation']->id,
                                 'idempotency_key' => $result['operation']->stripe_idempotency_key, 'request_payload' => $result['operation']->request_payload];
+                        }
                     }
                     file_put_contents($directory.'/result-'.$index.'.json', json_encode($serializable, JSON_THROW_ON_ERROR));
                     exit(0);
@@ -857,6 +857,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
             'total_amount' => 15990, 'currency' => 'USD',
             'commercial_snapshot_hash' => hash('sha256', 'snapshot-'.$code),
         ]);
+        $reservation = app(CommercialSnapshotService::class)->persistIfMissing($reservation);
 
         $context = [
             'reservation_id' => $reservation->id,
@@ -870,6 +871,51 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $this->syntheticReservationContexts[] = $context;
 
         return $context;
+    }
+
+    /** @return array{0:CharterPaymentOperation,1:Pago} */
+    private function createPendingPayment(array $ids, string $intentId, bool $complete = true): array
+    {
+        $reservation = Reserva::query()->findOrFail($ids['reservation_id']);
+        $flight = SolicitudVuelo::query()->findOrFail($ids['flight_request_id']);
+        $acquired = app(CharterPaymentOperationService::class)->acquire(
+            $reservation, $flight, $ids['user_id'], 'payment_intent', 1599000, 'USD',
+            ['amount' => 1599000, 'currency' => 'usd', 'metadata' => ['source' => 'a1_synthetic_concurrency_test']],
+        );
+        if (isset($acquired['conflict']) || ! isset($acquired['operation'], $acquired['should_call_stripe'])
+            || $acquired['should_call_stripe'] !== true) {
+            throw new \RuntimeException('Synthetic payment acquisition was rejected: '.($acquired['conflict'] ?? 'unexpected_result'));
+        }
+        $operation = $acquired['operation'];
+        if ($complete) {
+            app(CharterPaymentOperationService::class)->complete($operation, $intentId, [
+                'id' => $intentId,
+                'status' => 'requires_action',
+                'amount' => 1599000,
+                'currency' => 'usd',
+                'metadata' => (array) data_get($operation->request_payload, 'metadata', []),
+            ]);
+            $operation = $operation->fresh();
+        }
+
+        return [$operation, Pago::query()->findOrFail($operation->payment_id)];
+    }
+
+    private function bindSyntheticLiveModeResolver(): void
+    {
+        $this->app->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
+        {
+            public function forNewOperation(Reserva $reservation, int $userId): array
+            {
+                return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null];
+            }
+
+            public function forStoredOperation(CharterPaymentOperation $operation, bool $requireActiveTestAuthorization = false): array
+            {
+                return ['mode' => (string) $operation->stripe_mode, 'livemode' => (bool) $operation->livemode,
+                    'authorization_id' => $operation->test_authorization_id ? (int) $operation->test_authorization_id : null];
+            }
+        });
     }
 
     private function createManualRaceContext(string $code): array

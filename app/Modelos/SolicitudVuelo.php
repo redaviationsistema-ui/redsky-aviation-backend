@@ -83,6 +83,7 @@ class SolicitudVuelo extends Model
     protected function casts(): array
     {
         return [
+            'is_test' => 'boolean',
             'departure_date' => 'date',
             'return_date' => 'date',
             'departure_datetime' => 'datetime',

@@ -13,7 +13,7 @@ class CharterRefund extends Model
 
     protected function casts(): array
     {
-        return ['provider_evidence' => 'array', 'confirmed_at' => 'datetime', 'manual_reference_encrypted' => 'encrypted'];
+        return ['provider_evidence' => 'array', 'confirmed_at' => 'datetime', 'manual_reference_encrypted' => 'encrypted', 'livemode' => 'boolean'];
     }
 
     public function payment(): BelongsTo { return $this->belongsTo(Pago::class, 'payment_id'); }

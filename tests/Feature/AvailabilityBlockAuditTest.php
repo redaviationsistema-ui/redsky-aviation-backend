@@ -15,11 +15,22 @@ use App\Modelos\Usuario;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Mockery;
+use Tests\Support\MocksStripeWebhookVerifier;
 use Tests\TestCase;
 
 class AvailabilityBlockAuditTest extends TestCase
 {
     use RefreshDatabase;
+    use MocksStripeWebhookVerifier;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config([
+            'services.stripe.secret' => 'sk_live_availability_fakeonly',
+            'services.stripe.webhook_secret_mode' => 'live',
+        ]);
+    }
 
     protected function tearDown(): void
     {
@@ -37,6 +48,7 @@ class AvailabilityBlockAuditTest extends TestCase
             'id' => 'evt_refund_001',
             'type' => 'charge.refunded',
             'created' => Carbon::parse('2026-07-04 12:00:00', 'UTC')->timestamp,
+            'livemode' => true,
             'data' => (object) [
                 'object' => (object) [
                     'id' => 'ch_refund_001',
@@ -51,7 +63,7 @@ class AvailabilityBlockAuditTest extends TestCase
             ],
         ];
 
-        $webhookAlias = Mockery::mock('alias:Stripe\Webhook');
+        $webhookAlias = $this->mockStripeWebhookVerifier();
         $webhookAlias
             ->shouldReceive('constructEvent')
             ->once()
@@ -88,6 +100,7 @@ class AvailabilityBlockAuditTest extends TestCase
             'id' => 'evt_refund_partial_001',
             'type' => 'charge.refunded',
             'created' => Carbon::parse('2026-07-04 12:10:00', 'UTC')->timestamp,
+            'livemode' => true,
             'data' => (object) [
                 'object' => (object) [
                     'id' => 'ch_refund_partial_001',
@@ -102,7 +115,7 @@ class AvailabilityBlockAuditTest extends TestCase
             ],
         ];
 
-        $webhookAlias = Mockery::mock('alias:Stripe\Webhook');
+        $webhookAlias = $this->mockStripeWebhookVerifier();
         $webhookAlias
             ->shouldReceive('constructEvent')
             ->once()

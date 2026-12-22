@@ -26,6 +26,8 @@ class Pago extends Model
         'paid_at',
         'failure_reason',
         'gateway_response',
+        'stripe_mode',
+        'livemode',
     ];
 
     protected function casts(): array
@@ -34,6 +36,7 @@ class Pago extends Model
             'amount' => 'decimal:2',
             'paid_at' => 'datetime',
             'gateway_response' => 'array',
+            'livemode' => 'boolean',
         ];
     }
 

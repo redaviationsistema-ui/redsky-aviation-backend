@@ -44,6 +44,7 @@ class EmptyLegOperationalE2ETest extends TestCase
             'services.stripe.secret' => 'sk_live_8a3LocalOnly',
             'services.stripe.publishable' => 'pk_live_8a3LocalOnly',
             'services.stripe.webhook_secret' => 'whsec_live_8a3_local_only',
+            'services.stripe.webhook_secret_mode' => 'live',
         ]);
         $this->gateway = new FakeEmptyLegPaymentGateway;
         $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);

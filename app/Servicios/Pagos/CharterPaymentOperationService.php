@@ -11,6 +11,7 @@ use Illuminate\Support\Str;
 
 class CharterPaymentOperationService
 {
+    public function __construct(private readonly CharterStripeModeResolver $modeResolver) {}
     public function acquire(
         Reserva $reservation,
         SolicitudVuelo $flightRequest,
@@ -22,6 +23,16 @@ class CharterPaymentOperationService
     ): array {
         return DB::transaction(function () use ($reservation, $flightRequest, $userId, $channel, $amountMinor, $currency, $requestPayload) {
             $lockedReservation = Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+            $currency = strtoupper(trim($currency));
+            $snapshotAmount = (int) round(((float) data_get($lockedReservation->commercial_snapshot, 'total_amount', 0)) * 100);
+            $snapshotCurrency = strtoupper((string) data_get($lockedReservation->commercial_snapshot, 'currency', ''));
+            if ($amountMinor < 1 || ! preg_match('/^[A-Z]{3}$/', $currency)
+                || $amountMinor !== $snapshotAmount || $currency !== $snapshotCurrency
+                || (int) $lockedReservation->flight_request_id !== (int) $flightRequest->id
+                || (int) $lockedReservation->client_id !== $userId
+                || (int) $flightRequest->client_id !== $userId) {
+                return ['conflict' => 'CHARTER_OBLIGATION_AMOUNT_CURRENCY_OR_IDENTITY_INVALID'];
+            }
             if (DB::table('charter_payment_exceptions')->where('reservation_id', $lockedReservation->id)
                 ->where('status', 'open')->exists()) {
                 return ['conflict' => 'FINANCIAL_REVIEW_REQUIRED'];
@@ -38,6 +49,7 @@ class CharterPaymentOperationService
                 strtoupper($currency),
             ]));
 
+            $createdNewOperation = false;
             $operation = CharterPaymentOperation::query()
                 ->where('reservation_id', $lockedReservation->id)
                 ->where('obligation_fingerprint', $obligationFingerprint)
@@ -48,6 +60,11 @@ class CharterPaymentOperationService
             if (! $operation) {
                 if (! CharterPaymentWriteSwitch::enabled()) {
                     return ['conflict' => 'PAYMENT_WRITES_DISABLED'];
+                }
+                try {
+                    $scope = $this->modeResolver->forNewOperation($lockedReservation, $userId);
+                } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+                    return ['conflict' => (string) $exception->getMessage()];
                 }
                 $otherActiveOperation = CharterPaymentOperation::query()
                     ->where('reservation_id', $lockedReservation->id)
@@ -68,8 +85,24 @@ class CharterPaymentOperationService
                     $currency,
                     $requestPayload,
                     1,
+                    $scope,
                 );
-            } elseif (in_array($operation->state, ['creating', 'uncertain'], true)) {
+                $createdNewOperation = true;
+            } else {
+                try {
+                    $scope = $this->modeResolver->forStoredOperation($operation);
+                } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+                    return ['conflict' => (string) $exception->getMessage(), 'operation' => $operation];
+                }
+                if ((int) $operation->user_id !== $userId || (int) $operation->reservation_id !== (int) $lockedReservation->id
+                    || (int) $operation->flight_request_id !== (int) $flightRequest->id
+                    || (int) $operation->amount_minor !== $amountMinor
+                    || strtoupper((string) $operation->currency) !== strtoupper($currency)) {
+                    return ['conflict' => 'PAYMENT_OPERATION_IDENTITY_MISMATCH', 'operation' => $operation];
+                }
+            }
+
+            if ($operation && ! $createdNewOperation && in_array($operation->state, ['creating', 'uncertain'], true)) {
                 // Replaying a persisted Stripe request can still create a charge. Never recover
                 // by calling Stripe while the server-side write switch is closed.
                 if (! CharterPaymentWriteSwitch::enabled()) {
@@ -86,15 +119,20 @@ class CharterPaymentOperationService
                 $operation->forceFill(['state' => 'creating', 'last_attempt_at' => now(), 'last_error' => null])->save();
 
                 return ['operation' => $operation->fresh(), 'should_call_stripe' => true];
-            } elseif ($operation->state === 'pending') {
+            } elseif (! $createdNewOperation && $operation->state === 'pending') {
                 if ($operation->channel !== $channel) {
                     return ['conflict' => 'PAYMENT_CHANNEL_ALREADY_ACTIVE', 'operation' => $operation];
                 }
 
                 return ['operation' => $operation, 'should_call_stripe' => false];
-            } elseif ($operation->state === 'confirmed_not_chargeable') {
+            } elseif (! $createdNewOperation && $operation->state === 'confirmed_not_chargeable') {
                 if (! CharterPaymentWriteSwitch::enabled()) {
                     return ['conflict' => 'PAYMENT_WRITES_DISABLED', 'operation' => $operation];
+                }
+                try {
+                    $scope = $this->modeResolver->forNewOperation($lockedReservation, $userId);
+                } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+                    return ['conflict' => (string) $exception->getMessage(), 'operation' => $operation];
                 }
                 $nextOperation = $this->newOperation(
                     $lockedReservation,
@@ -106,6 +144,7 @@ class CharterPaymentOperationService
                     $currency,
                     $requestPayload,
                     $operation->generation + 1,
+                    $scope,
                 );
 
                 $payment = Pago::query()->create([
@@ -117,6 +156,8 @@ class CharterPaymentOperationService
                     'currency' => strtoupper($currency),
                     'provider' => 'stripe',
                     'status' => 'pending',
+                    'stripe_mode' => $nextOperation->stripe_mode,
+                    'livemode' => $nextOperation->livemode,
                     'gateway_response' => ['charter_operation_id' => $nextOperation->id, 'generation' => $nextOperation->generation],
                 ]);
                 $nextOperation->forceFill(['payment_id' => $payment->id])->save();
@@ -124,7 +165,7 @@ class CharterPaymentOperationService
                 $nextOperation->forceFill(['request_payload' => $nextPayload])->save();
 
                 return ['operation' => $nextOperation->fresh(), 'should_call_stripe' => true];
-            } else {
+            } elseif (! $createdNewOperation) {
                 return ['conflict' => 'PAYMENT_OPERATION_REQUIRES_RECONCILIATION', 'operation' => $operation];
             }
 
@@ -141,6 +182,8 @@ class CharterPaymentOperationService
             if ($payment) {
                 $payment->forceFill([
                     'provider' => 'stripe',
+                    'stripe_mode' => $operation->stripe_mode,
+                    'livemode' => $operation->livemode,
                     'transaction_reference' => null,
                     'gateway_response' => [
                         ...((array) $payment->gateway_response),
@@ -159,6 +202,8 @@ class CharterPaymentOperationService
                     'currency' => strtoupper($currency),
                     'provider' => 'stripe',
                     'status' => 'pending',
+                    'stripe_mode' => $operation->stripe_mode,
+                    'livemode' => $operation->livemode,
                     'gateway_response' => ['charter_operation_id' => $operation->id, 'generation' => $operation->generation],
                 ]);
             }
@@ -194,6 +239,8 @@ class CharterPaymentOperationService
             $payment->forceFill([
                 $field => $stripeObjectId,
                 'transaction_reference' => $stripeObjectId,
+                'stripe_mode' => $locked->stripe_mode,
+                'livemode' => $locked->livemode,
                 'gateway_response' => [
                     ...(array) $payment->gateway_response,
                     ...array_diff_key($responsePayload, array_flip(['client_secret', 'publishable_key'])),
@@ -264,6 +311,7 @@ class CharterPaymentOperationService
         string $currency,
         array $requestPayload,
         int $generation,
+        array $scope,
     ): CharterPaymentOperation {
         return CharterPaymentOperation::query()->create([
             'reservation_id' => $reservation->id,
@@ -276,6 +324,9 @@ class CharterPaymentOperationService
             'stripe_idempotency_key' => $this->stripeKey($reservation->id),
             'amount_minor' => $amountMinor,
             'currency' => strtoupper($currency),
+            'stripe_mode' => $scope['mode'],
+            'livemode' => $scope['livemode'],
+            'test_authorization_id' => $scope['authorization_id'],
             'request_payload' => $requestPayload,
             'last_attempt_at' => now(),
         ]);
@@ -296,6 +347,9 @@ class CharterPaymentOperationService
             'reservation_id' => (string) $operation->reservation_id,
             'flight_request_id' => (string) $operation->flight_request_id,
             'client_id' => (string) $operation->user_id,
+            'financial_product' => 'charter_reservation',
+            'payment_mode' => (string) $operation->stripe_mode,
+            'livemode' => $operation->livemode ? 'true' : 'false',
         ];
         $payload['metadata'] = [...(array) ($payload['metadata'] ?? []), ...$identity];
         if (isset($payload['payment_intent_data']) && is_array($payload['payment_intent_data'])) {

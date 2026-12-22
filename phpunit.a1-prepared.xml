@@ -6,6 +6,12 @@
     <testsuites>
         <testsuite name="A1 prepared Charter and Empty Legs regression">
             <file>tests/Unit/A1PreparedSchemaGuardTest.php</file>
+            <file>tests/Unit/CharterStripeModeResolverTest.php</file>
+            <file>tests/Feature/CharterTestPaymentAdminApiTest.php</file>
+            <file>tests/Feature/CharterTestFixtureAdminApiTest.php</file>
+            <file>tests/Feature/CharterTestFixtureConcurrencyA1Test.php</file>
+            <file>tests/Feature/StripeWebhookClientAuditTest.php</file>
+            <file>tests/Feature/EmptyLegOutboxNotificationsTest.php</file>
             <file>tests/Feature/EmptyLegA1FixtureCommandTest.php</file>
             <file>tests/Feature/CharterPaymentOperationConcurrencyTest.php</file>
             <file>tests/Feature/DocuSignEnvelopeLifecycleTest.php</file>

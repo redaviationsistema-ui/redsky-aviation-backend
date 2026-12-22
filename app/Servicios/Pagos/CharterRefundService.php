@@ -17,11 +17,12 @@ class CharterRefundService
     public function request(Pago $payment, int $adminId, int $amountMinor, string $reason, string $idempotencyKey): CharterRefund
     {
         if (! config('charter_payments.refunds_enabled')) abort(503, 'charter_refunds_disabled');
-        $secret = (string) config('services.stripe.secret');
-        if (preg_match('/^(sk|rk)_test_/', $secret) !== 1) abort(503, 'charter_refunds_test_key_required');
+        abort_unless(in_array($payment->stripe_mode, ['test', 'live'], true)
+            && $payment->livemode === ($payment->stripe_mode === 'live'), 409, 'charter_refund_payment_scope_unverified');
+        $mode = (string) $payment->stripe_mode;
         $idemHash = hash('sha256', $adminId.'|'.$idempotencyKey);
         try {
-        $refund = DB::transaction(function () use ($payment, $adminId, $amountMinor, $reason, $idemHash) {
+        $refund = DB::transaction(function () use ($payment, $adminId, $amountMinor, $reason, $idemHash, $mode) {
             $existing = CharterRefund::query()->where('idempotency_key_hash', $idemHash)->first();
             if ($existing) {
                 abort_unless((int) $existing->payment_id === (int) $payment->id && (int) $existing->amount_minor === $amountMinor
@@ -38,7 +39,8 @@ class CharterRefundService
                 return $existing;
             }
             abort_unless($lockedPayment->provider === 'stripe' && $lockedPayment->payment_type === 'reservation'
-                && $lockedPayment->status === 'paid' && $lockedPayment->stripe_payment_intent_id, 422, 'refund_source_not_verified');
+                && $lockedPayment->status === 'paid' && $lockedPayment->stripe_payment_intent_id
+                && $lockedPayment->stripe_mode === $mode && $lockedPayment->livemode === ($mode === 'live'), 422, 'refund_source_not_verified');
             abort_if(Pago::query()->where('provider', 'stripe')->where('payment_type', 'reservation')
                 ->where('stripe_payment_intent_id', $lockedPayment->stripe_payment_intent_id)->count() !== 1,
                 409, 'refund_source_identity_ambiguous');
@@ -61,6 +63,7 @@ class CharterRefundService
                 'requested_by' => $adminId, 'amount_minor' => $amountMinor,
                 'currency' => strtoupper((string) $lockedPayment->currency), 'reason' => $reason,
                 'status' => 'processing', 'idempotency_key_hash' => $idemHash,
+                'stripe_mode' => $mode, 'livemode' => $mode === 'live',
             ]);
         });
         } catch (QueryException $exception) {
@@ -76,8 +79,15 @@ class CharterRefundService
             $stripeRefund = $this->stripe->createRefund([
                 'payment_intent' => $payment->stripe_payment_intent_id,
                 'amount' => $refund->amount_minor,
-                'metadata' => ['charter_refund_id' => (string) $refund->id, 'reservation_id' => (string) $refund->reservation_id],
-            ], 'charter-refund-'.$refund->id.'-'.$refund->idempotency_key_hash);
+                'metadata' => ['charter_refund_id' => (string) $refund->id, 'reservation_id' => (string) $refund->reservation_id,
+                    'financial_product' => 'charter_reservation', 'payment_mode' => (string) $refund->stripe_mode],
+            ], 'charter-refund-'.$refund->id.'-'.$refund->idempotency_key_hash, (string) $refund->stripe_mode);
+            abort_unless(($stripeRefund->livemode ?? null) === $refund->livemode
+                && (int) ($stripeRefund->amount ?? 0) === (int) $refund->amount_minor
+                && strtoupper((string) ($stripeRefund->currency ?? '')) === strtoupper((string) $refund->currency)
+                && (string) data_get($stripeRefund, 'metadata.charter_refund_id') === (string) $refund->id
+                && (string) data_get($stripeRefund, 'metadata.payment_mode') === (string) $refund->stripe_mode,
+                409, 'charter_refund_provider_response_mismatch');
             $status = match ((string) ($stripeRefund->status ?? '')) {
                 'succeeded' => 'succeeded', 'failed', 'canceled' => 'failed', default => 'processing',
             };

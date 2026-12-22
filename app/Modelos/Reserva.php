@@ -33,6 +33,7 @@ class Reserva extends Model
         return [
             'total_amount' => 'decimal:2',
             'commercial_snapshot' => 'array',
+            'is_test' => 'boolean',
             'confirmed_at' => 'datetime',
             'cancelled_at' => 'datetime',
         ];

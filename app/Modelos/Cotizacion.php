@@ -35,6 +35,7 @@ class Cotizacion extends Model
     protected function casts(): array
     {
         return [
+            'is_test' => 'boolean',
             'subtotal' => 'decimal:2',
             'taxes' => 'decimal:2',
             'fees' => 'decimal:2',

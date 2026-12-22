@@ -34,6 +34,7 @@ class ContratoReserva extends Model
     {
         return [
             'terms_snapshot' => 'array',
+            'is_test' => 'boolean',
             'generated_at' => 'datetime',
             'sent_at' => 'datetime',
             'signed_at' => 'datetime',

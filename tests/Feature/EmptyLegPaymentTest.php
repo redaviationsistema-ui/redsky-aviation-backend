@@ -44,9 +44,11 @@ class EmptyLegPaymentTest extends TestCase
             'services.stripe.secret' => 'sk_live_phase6afakeonly',
             'services.stripe.publishable' => 'pk_live_phase6afakeonly',
             'services.stripe.webhook_secret' => 'whsec_live_phase6a_fakeonly',
+            'services.stripe.webhook_secret_mode' => 'live',
             'services.stripe.test_secret' => 'sk_test_phase6afakeonly',
             'services.stripe.test_publishable' => 'pk_test_phase6afakeonly',
             'services.stripe.test_webhook_secret' => 'whsec_test_phase6a_fakeonly',
+            'services.stripe.test_webhook_secret_mode' => 'test',
         ]);
         $this->gateway = new FakeEmptyLegPaymentGateway;
         $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);
@@ -237,6 +239,86 @@ class EmptyLegPaymentTest extends TestCase
         $this->getJson($this->bookingUrl($small).'/payment-availability')->assertOk()
             ->assertJsonPath('availability.actions', [])
             ->assertJsonFragment(['amount_below_or_above_stripe_limit']);
+    }
+
+    public function test_live_disabled_rejects_new_attempt_without_calling_gateway(): void
+    {
+        [$booking, $client] = $this->heldBooking(1, 50);
+        $this->withToken(TokenApi::issue($client));
+        config(['empty_legs.live_payments_enabled' => false]);
+
+        $this->postJson($this->bookingUrl($booking).'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'd1-live-new-disabled'])->assertServiceUnavailable()
+            ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE');
+
+        $this->assertSame([], $this->gateway->createdParameters);
+        $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->count());
+    }
+
+    public function test_live_disabled_blocks_idempotent_replay_of_creating_attempt_before_stripe_io(): void
+    {
+        [$booking, $client] = $this->heldBooking(1, 50);
+        $this->withToken(TokenApi::issue($client));
+        $key = 'd1-live-replay-disabled';
+        $attempt = EmptyLegPaymentAttempt::query()->create([
+            'uuid' => (string) Str::uuid(), 'booking_id' => $booking->id, 'purpose' => 'deposit', 'status' => 'creating',
+            'currency' => $booking->currency, 'amount_requested_minor' => (int) $booking->deposit_minor,
+            'amount_received_minor' => 0, 'idempotency_key_hash' => hash('sha256', $key),
+            'request_fingerprint' => hash('sha256', json_encode([$booking->id, 'deposit'], JSON_THROW_ON_ERROR)),
+            'stripe_idempotency_key' => 'empty-leg-payment-intent:'.$booking->id.':'.Str::uuid(),
+            'livemode' => true, 'stripe_mode' => 'live', 'financial_scope' => 'live',
+        ]);
+        $booking->forceFill(['financial_status' => EmptyLegFinancialStatus::Processing])->save();
+        config(['empty_legs.live_payments_enabled' => false]);
+
+        $this->postJson($this->bookingUrl($booking).'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => $key])->assertServiceUnavailable()
+            ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE')
+            ->assertJsonMissingPath('client_secret');
+
+        $this->assertSame(0, count($this->gateway->intents));
+        $this->assertSame('creating', $attempt->fresh()->status->value);
+    }
+
+    public function test_live_disabled_blocks_existing_intent_replay_and_recovery_secret_delivery(): void
+    {
+        [$booking, $client] = $this->heldBooking(1, 50);
+        $this->withToken(TokenApi::issue($client));
+        $url = $this->bookingUrl($booking);
+        $key = 'd1-live-existing-intent';
+        $created = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key])
+            ->assertCreated();
+        $attemptId = $created->json('payment.id');
+        $this->assertNotNull($created->json('client_secret'));
+        $this->assertCount(1, $this->gateway->createdParameters);
+        config(['empty_legs.live_payments_enabled' => false]);
+
+        $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key])
+            ->assertServiceUnavailable()->assertJsonMissingPath('client_secret');
+        $this->postJson($url.'/payments/'.$attemptId.'/recover')
+            ->assertServiceUnavailable()->assertJsonMissingPath('client_secret');
+
+        $this->assertCount(1, $this->gateway->createdParameters);
+        $this->assertSame(\App\Enumeraciones\EmptyLegPaymentAttemptStatus::RequiresAction,
+            EmptyLegPaymentAttempt::query()->where('uuid', $attemptId)->firstOrFail()->status);
+    }
+
+    public function test_live_disabled_does_not_block_reconciliation_of_a_previously_confirmed_payment(): void
+    {
+        [$booking, $client] = $this->heldBooking(1, 50);
+        $this->withToken(TokenApi::issue($client));
+        $url = $this->bookingUrl($booking);
+        $created = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'd1-reconcile-disabled'])->assertCreated();
+        $attemptId = $created->json('payment.id');
+        $intent = $this->gateway->retrievePaymentIntent((string) EmptyLegPaymentAttempt::query()->where('uuid', $attemptId)->value('stripe_payment_intent_id'));
+        $intent->status = 'succeeded';
+        $intent->amount_received = (int) $booking->deposit_minor;
+        config(['empty_legs.live_payments_enabled' => false]);
+
+        $this->postJson($url.'/payments/'.$attemptId.'/reconcile')->assertOk()
+            ->assertJsonPath('payment.status', 'succeeded');
+        $this->assertSame((int) $booking->deposit_minor, (int) $booking->fresh()->paid_minor);
     }
 
     public function test_late_success_is_recorded_and_refunded_without_reacquiring_seats(): void

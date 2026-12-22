@@ -546,6 +546,8 @@ class CharterFinancialSummaryService
                 'transaction_id' => $this->safeTransactionReference($unit),
                 'operation_id' => $operation?->id,
                 'generation' => $operation?->generation,
+                'payment_mode' => $operation?->stripe_mode ?? ($payments[0]->stripe_mode ?? null),
+                'livemode' => $operation?->livemode ?? ($payments[0]->livemode ?? null),
                 'payment_id' => count($payments) === 1 ? (int) $payments[0]->id : null,
                 'method' => $method,
                 'provider' => $provider,

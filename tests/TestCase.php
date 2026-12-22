@@ -22,6 +22,10 @@ abstract class TestCase extends BaseTestCase
             getenv('PHASE_G_PGSQL_ISOLATED') ?: null,
         );
 
+        if ($target === 'sqlite') {
+            \Illuminate\Support\Facades\Http::preventStrayRequests();
+        }
+
         if ($target === 'phase-g-pgsql') {
             $identity = $app->make('db')->connection('pgsql')->selectOne(
                 'SELECT current_database() AS database_name, current_user AS user_name, current_setting(\'port\')::integer AS port, current_setting(\'data_directory\') AS data_directory, inet_server_addr() IS NULL AS socket'

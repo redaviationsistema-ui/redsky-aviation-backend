@@ -17,8 +17,28 @@ use Throwable;
 /** Owns only Charter reservation payment webhook transitions. */
 class CharterPaymentWebhookService
 {
-    public function handle(string $eventType, object $object, ?string $eventId): bool
+    private ?string $processingMode = null;
+    private ?bool $processingLivemode = null;
+    public function handle(
+        string $eventType,
+        object $object,
+        ?string $eventId,
+        string $mode = 'live',
+        ?bool $eventLivemode = null,
+    ): bool
     {
+        if (! in_array($mode, ['test', 'live'], true)
+            || ($eventLivemode !== null && $eventLivemode !== ($mode === 'live'))) {
+            Log::warning('Charter webhook rejected for an invalid Stripe mode.', [
+                'event_id' => $eventId,
+                'event_type' => $eventType,
+                'mode' => in_array($mode, ['test', 'live'], true) ? $mode : 'invalid',
+            ]);
+            return false;
+        }
+        $this->processingMode = $mode;
+        $this->processingLivemode = $eventLivemode;
+
         if (! in_array($eventType, [
             'payment_intent.succeeded', 'payment_intent.payment_failed', 'payment_intent.canceled',
             'payment_intent.processing', 'payment_intent.requires_action',
@@ -83,8 +103,30 @@ class CharterPaymentWebhookService
         }
 
         [$operation, $payment] = $resolved;
+        // New Charter events are actionable only when the persisted operation,
+        // payment row and signed event all agree. Legacy NULL scope is review-only.
+        if (! $operation || ! in_array($operation->stripe_mode, ['test', 'live'], true)
+            || $operation->stripe_mode !== $mode || $operation->livemode !== $eventLivemode
+            || $payment?->stripe_mode !== $mode || $payment?->livemode !== $eventLivemode
+            || ($metadata['payment_mode'] ?? null) !== $mode
+            || ($metadata['financial_product'] ?? null) !== 'charter_reservation') {
+            $this->recordException($intentId ?: 'unresolved:'.$eventId,
+                $operation?->reservation_id ?? $payment?->reservation_id,
+                $operation?->flight_request_id ?? $payment?->flight_request_id,
+                max(0, (int) ($object->amount_received ?? $object->amount_total ?? $object->amount ?? 0)),
+                strtoupper((string) ($object->currency ?? 'USD')),
+                'charter_payment_scope_unverified_or_mismatched',
+                ['event_id' => $eventId, 'event_type' => $eventType,
+                    'payment_intent_id' => $intentId, 'checkout_session_id' => $checkoutId,
+                    'stored_mode' => $operation?->stripe_mode, 'event_mode' => $mode,
+                    'stored_livemode' => $operation?->livemode, 'event_livemode' => $eventLivemode,
+                    'result' => 'review_required'], $mode, $eventLivemode);
+
+            return true;
+        }
+
         try {
-            DB::transaction(function () use ($operation, $payment, $eventType, $object, $eventId, $metadata, $intentId, $checkoutId) {
+            DB::transaction(function () use ($operation, $payment, $eventType, $object, $eventId, $metadata, $intentId, $checkoutId, $mode, $eventLivemode) {
                 // Lock order matches A.2 acquisition: reservation, operation, payment, request.
                 $reservation = Reserva::query()->whereKey($operation?->reservation_id ?? $payment?->reservation_id)
                     ->lockForUpdate()->first();
@@ -104,6 +146,16 @@ class CharterPaymentWebhookService
                         ['event_id' => $eventId, 'event_type' => $eventType, 'operation_id' => $lockedOperation?->id,
                             'payment_id' => $lockedPayment?->id]);
 
+                    return;
+                }
+
+                if ($lockedOperation?->stripe_mode !== $mode || $lockedOperation?->livemode !== $eventLivemode
+                    || $lockedPayment?->stripe_mode !== $mode || $lockedPayment?->livemode !== $eventLivemode) {
+                    $this->recordException($intentId ?: 'unresolved:'.$eventId, $reservation->id, $flight->id,
+                        max(0, (int) ($object->amount_received ?? $object->amount_total ?? $object->amount ?? 0)),
+                        strtoupper((string) ($object->currency ?? 'USD')), 'charter_payment_scope_mismatch',
+                        ['event_id' => $eventId, 'event_mode' => $mode, 'event_livemode' => $eventLivemode,
+                            'operation_mode' => $lockedOperation?->stripe_mode, 'payment_mode' => $lockedPayment?->stripe_mode]);
                     return;
                 }
 
@@ -175,12 +227,12 @@ class CharterPaymentWebhookService
                 }
 
                 if ($eventType === 'charge.refunded') {
-                    $this->applyRefund($lockedOperation, $lockedPayment, $reservation, $flight, $object, $eventId);
+                    $this->applyRefund($lockedOperation, $lockedPayment, $reservation, $flight, $object, $eventId, $mode);
                     return;
                 }
 
                 if (in_array($eventType, ['refund.updated', 'refund.failed'], true)) {
-                    $matched = $this->applyRefundEvent($lockedPayment, $object, $eventId);
+                    $matched = $this->applyRefundEvent($lockedPayment, $object, $eventId, $mode);
                     if (! $matched) {
                         $this->recordException($intentId ?: 'unresolved:'.$eventId, $reservation->id, $flight->id,
                             max(0, (int) ($object->amount ?? 0)), strtoupper((string) ($object->currency ?? $lockedPayment->currency)),
@@ -275,7 +327,9 @@ class CharterPaymentWebhookService
         $gateway = (array) ($payment->gateway_response ?? []);
         $gateway['stripe_settlement'] = ['event_id' => $eventId, 'event_type' => $eventType,
             'payment_intent_id' => $intentId, 'checkout_session_id' => $checkoutId,
-            'amount_received_minor' => $actualMinor, 'currency' => $currency];
+            'amount_received_minor' => $actualMinor, 'currency' => $currency,
+            'financial_product' => 'charter_reservation', 'payment_mode' => $operation?->stripe_mode,
+            'livemode' => $operation?->livemode];
         $payment->forceFill(['status' => 'paid', 'amount' => number_format($actualMinor / 100, 2, '.', ''),
             'currency' => $currency, 'transaction_reference' => $intentId ?: $checkoutId,
             'stripe_payment_intent_id' => $intentId ?: $payment->stripe_payment_intent_id,
@@ -335,6 +389,21 @@ class CharterPaymentWebhookService
             return;
         }
 
+        if ($reservation->is_test) {
+            $flight->update(['payment_method' => $isCheckout ? 'stripe_checkout' : 'card', 'payment_status' => 'paid',
+                'stripe_checkout_session_id' => $checkoutId ?: $flight->stripe_checkout_session_id,
+                'stripe_payment_intent_id' => $intentId ?: $flight->stripe_payment_intent_id,
+                'workflow_status' => 'pago confirmado', 'status' => 'reserved']);
+            $reservation->update(['status' => 'paid']);
+            $this->audit($flight->client_id, 'charter_test_webhook_payment_confirmed',
+                'Se confirmó un pago de prueba Charter aislado de inventario y notificaciones comerciales.',
+                ['event_id' => $eventId, 'event_type' => $eventType, 'flight_request_id' => $flight->id,
+                    'reservation_id' => $reservation->id, 'payment_id' => $payment->id,
+                    'payment_intent_id' => $intentId, 'amount_received_minor' => $actualMinor,
+                    'currency' => $currency, 'result' => 'test_applied']);
+            return;
+        }
+
         try {
             app(AircraftAvailabilityService::class)->blockAircraftForPaidReservation($reservation->fresh(['flightRequest.legs', 'legs']));
         } catch (Throwable $exception) {
@@ -365,7 +434,7 @@ class CharterPaymentWebhookService
     }
 
     private function applyRefund(?CharterPaymentOperation $operation, ?Pago $payment, Reserva $reservation,
-        SolicitudVuelo $flight, object $charge, ?string $eventId): void
+        SolicitudVuelo $flight, object $charge, ?string $eventId, string $mode): void
     {
         if (! $payment) {
             return;
@@ -395,7 +464,7 @@ class CharterPaymentWebhookService
         $full = $amount > 0 && $refunded >= $amount;
         $stripeRefunds = data_get($charge, 'refunds.data', []);
         foreach (is_array($stripeRefunds) ? $stripeRefunds : [] as $stripeRefund) {
-            $this->applyRefundEvent($payment, $stripeRefund, $eventId);
+            $this->applyRefundEvent($payment, $stripeRefund, $eventId, $mode);
         }
         $gateway = (array) ($payment->gateway_response ?? []);
         $previousRefundEvidence = (array) ($gateway['stripe_refund_evidence'] ?? []);
@@ -433,6 +502,16 @@ class CharterPaymentWebhookService
                 $operation->forceFill(['response_payload' => $response])->save();
             }
         }
+        if ($reservation->is_test) {
+            $reservation->update(['status' => 'pending_payment']);
+            $flight->update(['payment_status' => 'refunded', 'workflow_status' => 'pago pendiente',
+                'status' => 'reserved']);
+            $this->audit($payment->user_id, 'charter_test_webhook_refund_confirmed',
+                'Se confirmó un reembolso Charter TEST sin liberar inventario comercial.',
+                ['event_id' => $eventId, 'reservation_id' => $reservation->id, 'flight_request_id' => $flight->id,
+                    'payment_id' => $payment->id, 'amount_refunded_minor' => $refunded, 'result' => 'test_applied']);
+            return;
+        }
         if (! $full) {
             $this->recordException((string) ($charge->payment_intent ?? 'unresolved:'.$eventId), $payment->reservation_id,
                 $payment->flight_request_id, $refunded, strtoupper((string) ($charge->currency ?? 'USD')),
@@ -467,14 +546,18 @@ class CharterPaymentWebhookService
                 'amount_refunded_minor' => $refunded, 'result' => 'applied']);
     }
 
-    private function applyRefundEvent(Pago $payment, object $stripeRefund, ?string $eventId): bool
+    private function applyRefundEvent(Pago $payment, object $stripeRefund, ?string $eventId, string $mode): bool
     {
         $id = (string) ($stripeRefund->id ?? '');
         $metadata = $this->metadata($stripeRefund);
         $localId = (int) ($metadata['charter_refund_id'] ?? 0);
         $refund = $localId > 0 ? CharterRefund::query()->whereKey($localId)->first()
             : ($id !== '' ? CharterRefund::query()->where('stripe_refund_id', $id)->first() : null);
-        if (! $refund || $refund->provider !== 'stripe' || (int) $refund->payment_id !== (int) $payment->id) return false;
+        if (! $refund || $refund->provider !== 'stripe' || (int) $refund->payment_id !== (int) $payment->id
+            || $refund->stripe_mode !== $mode || $refund->livemode !== ($mode === 'live')
+            || $payment->stripe_mode !== $mode || $payment->livemode !== ($mode === 'live')
+            || ($metadata['payment_mode'] ?? null) !== $mode
+            || ($metadata['financial_product'] ?? null) !== 'charter_reservation') return false;
         $amount = (int) ($stripeRefund->amount ?? 0);
         $currency = strtoupper((string) ($stripeRefund->currency ?? ''));
         if ($id === '' || $amount !== (int) $refund->amount_minor || $currency !== strtoupper((string) $refund->currency)) {
@@ -546,9 +629,13 @@ class CharterPaymentWebhookService
             'reservation_id' => $reservation->id,
             'flight_request_id' => $flight->id,
             'client_id' => $flight->client_id,
+            'financial_product' => 'charter_reservation',
+            'payment_mode' => $operation?->stripe_mode,
+            'livemode' => $operation?->livemode ? 'true' : 'false',
         ];
         foreach ($checks as $key => $expected) {
-            if (isset($metadata[$key]) && $expected !== null && (string) $metadata[$key] !== (string) $expected) {
+            if (! array_key_exists($key, $metadata) || $expected === null
+                || (string) $metadata[$key] !== (string) $expected) {
                 return false;
             }
         }
@@ -626,14 +713,53 @@ class CharterPaymentWebhookService
     }
 
     private function recordException(string $stripeId, ?int $reservationId, ?int $flightId, int $amountMinor,
-        string $currency, string $code, array $details): void
+        string $currency, string $code, array $details, ?string $mode = null, ?bool $livemode = null): void
     {
         $stripeId = mb_substr($stripeId, 0, 255);
+        $mode ??= $this->processingMode;
+        $livemode ??= $this->processingLivemode;
+        $existing = DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', $stripeId)->first();
+        if ($existing && $mode !== null && ($existing->stripe_mode === null
+            || $existing->stripe_mode !== $mode || (bool) $existing->livemode !== $livemode)) {
+            $stripeId = 'unresolved:scope:'.substr(hash('sha256', $mode.'|'.$stripeId), 0, 36);
+        }
         $row = ['reservation_id' => $reservationId, 'flight_request_id' => $flightId,
             'amount_minor' => max(0, $amountMinor), 'currency' => substr(strtoupper($currency ?: 'USD'), 0, 3),
+            'stripe_mode' => $mode, 'livemode' => $livemode,
             'status' => 'open', 'code' => $code, 'details' => json_encode($details, JSON_INVALID_UTF8_SUBSTITUTE),
             'updated_at' => now(), 'created_at' => now()];
-        DB::table('charter_payment_exceptions')->updateOrInsert(['stripe_payment_intent_id' => $stripeId], $row);
+
+        // INSERT ... ON CONFLICT DO NOTHING makes first creation atomic across workers. A
+        // follow-up update is limited to open records, so a resolved exception is immutable.
+        DB::table('charter_payment_exceptions')->insertOrIgnore([
+            'stripe_payment_intent_id' => $stripeId,
+            ...$row,
+        ]);
+        $persisted = DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', $stripeId)->first();
+
+        // A different mode can win the first insert between the read and insert. Keep its
+        // evidence intact and write this event to a deterministic, mode-scoped review key.
+        if ($persisted && $mode !== null && ($persisted->stripe_mode !== $mode
+            || (bool) $persisted->livemode !== $livemode)) {
+            $stripeId = 'unresolved:scope:'.substr(hash('sha256', $mode.'|'.$stripeId), 0, 36);
+            DB::table('charter_payment_exceptions')->insertOrIgnore([
+                'stripe_payment_intent_id' => $stripeId,
+                ...$row,
+            ]);
+        } else {
+            DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', $stripeId)
+                ->where('status', 'open')->update([
+                    'reservation_id' => $reservationId,
+                    'flight_request_id' => $flightId,
+                    'amount_minor' => max(0, $amountMinor),
+                    'currency' => substr(strtoupper($currency ?: 'USD'), 0, 3),
+                    'stripe_mode' => $mode,
+                    'livemode' => $livemode,
+                    'code' => $code,
+                    'details' => $row['details'],
+                    'updated_at' => now(),
+                ]);
+        }
         Log::warning('Charter Stripe webhook requires financial review.', ['stripe_reference' => $stripeId, 'code' => $code]);
     }
 

@@ -234,7 +234,7 @@ class DocuSignWebhookSecurityTest extends TestCase
         $realDisk = Storage::fake('charter_private');
         $disk = Mockery::mock($realDisk)->makePartial();
         $disk->shouldReceive('put')->once()->andReturnFalse();
-        Storage::shouldReceive('disk')->with('local')->once()->andReturn($disk);
+        Storage::shouldReceive('disk')->with('charter_private')->once()->andReturn($disk);
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('verificarEnvelopeCompletado')->once()->andReturnTrue();
         $docuSign->shouldReceive('descargarPdfCombinado')->once()->andReturn('%PDF-storage-failure');

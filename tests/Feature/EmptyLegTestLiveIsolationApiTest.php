@@ -44,9 +44,11 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             'services.stripe.secret' => 'sk_live_isolationfakeonly',
             'services.stripe.publishable' => 'pk_live_isolationfakeonly',
             'services.stripe.webhook_secret' => 'whsec_live_isolation_fake_only',
+            'services.stripe.webhook_secret_mode' => 'live',
             'services.stripe.test_secret' => 'sk_test_isolationfakeonly',
             'services.stripe.test_publishable' => 'pk_test_isolationfakeonly',
-            'services.stripe.test_webhook_secret' => 'whsec_test_isolation_fake_only']);
+            'services.stripe.test_webhook_secret' => 'whsec_test_isolation_fake_only',
+            'services.stripe.test_webhook_secret_mode' => 'test']);
         $this->gateway = new FakeEmptyLegPaymentGateway;
         $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);
     }
@@ -176,6 +178,38 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-test-own-'.Str::uuid()])->assertCreated();
         $after = app(\App\Servicios\EmptyLegs\EmptyLegInventory::class)->snapshot($live->publication, now('UTC')->toImmutable());
         self::assertSame($before['available_seats'], $after['available_seats']);
+    }
+
+    public function test_test_gate_and_revoked_authorization_block_attempts_and_secret_reuse(): void
+    {
+        $leg = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$leg->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'd1-test-held-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $url = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($url.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+
+        config(['empty_legs.test_payments_enabled' => false]);
+        $key = 'd1-test-payment-disabled';
+        $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key])
+            ->assertServiceUnavailable()->assertJsonMissingPath('client_secret');
+        $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)->count());
+        $this->assertSame([], $this->gateway->createdParameters);
+
+        config(['empty_legs.test_payments_enabled' => true]);
+        $created = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key])
+            ->assertCreated();
+        $this->assertNotNull($created->json('client_secret'));
+        $this->assertSame(1, count($this->gateway->createdParameters));
+
+        EmptyLegTestAccount::query()->where('user_id', $client->id)->update(['active' => false]);
+        $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key])
+            ->assertNotFound()->assertJsonMissingPath('client_secret');
+        $this->postJson($url.'/payments/'.$created->json('payment.id').'/recover')
+            ->assertNotFound()->assertJsonMissingPath('client_secret');
+        $this->assertSame(1, count($this->gateway->createdParameters));
     }
 
     public function test_authorized_test_booking_passenger_update_and_cancel_remain_in_test_scope(): void
@@ -367,9 +401,17 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             'livemode' => false, 'type' => 'payment_intent.succeeded', 'data' => ['object' => $intent]], JSON_THROW_ON_ERROR);
         $timestamp = now('UTC')->timestamp;
         $signature = 't='.$timestamp.',v1='.hash_hmac('sha256', $timestamp.'.'.$payload, 'whsec_test_isolation_fake_only');
-        $this->call('POST', '/api/v1/webhooks/stripe', [], [], [], [
+        try {
+            $signedEvent = \Stripe\Webhook::constructEvent($payload, $signature, 'whsec_test_isolation_fake_only');
+        } catch (\Throwable $exception) {
+            self::fail('The SDK could not verify the generated test webhook: '.$exception->getMessage().' '.$exception->getTraceAsString());
+        }
+        self::assertFalse($signedEvent->livemode);
+        $webhookResponse = $this->call('POST', '/api/v1/webhooks/stripe', [], [], [], [
             'CONTENT_TYPE' => 'application/json', 'HTTP_STRIPE_SIGNATURE' => $signature,
-        ], $payload)->assertOk();
+        ], $payload);
+        self::assertSame(200, $webhookResponse->getStatusCode(),
+            'Empty Legs TEST webhook rejected: '.json_encode($webhookResponse->json(), JSON_UNESCAPED_SLASHES));
         $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id, 'status' => 'succeeded',
             'stripe_mode' => 'test', 'financial_scope' => 'test', 'livemode' => false]);
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'financial_status' => 'paid']);

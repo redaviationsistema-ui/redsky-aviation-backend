@@ -73,6 +73,7 @@ class Proveedor extends Model
     protected function casts(): array
     {
         return [
+            'is_test' => 'boolean',
             'jet_a_price' => 'decimal:2',
             'margin_percent' => 'decimal:4',
             'fixed_fee' => 'decimal:2',

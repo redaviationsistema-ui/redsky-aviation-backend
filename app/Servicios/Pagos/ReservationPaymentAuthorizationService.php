@@ -34,6 +34,8 @@ class ReservationPaymentAuthorizationService
             && $reservation->contract->completed_at !== null;
         if (! $contractCompleted) {
             $blockingReasons[] = 'CONTRACT_NOT_COMPLETED';
+        } elseif ($reservation->is_test && ! $reservation->contract->is_test) {
+            $blockingReasons[] = 'CHARTER_TEST_CONTRACT_NOT_SYNTHETIC';
         } else {
             try {
                 $this->commercialSnapshotService->assertContractMatchesReservation($reservation, $reservation->contract);
@@ -48,11 +50,14 @@ class ReservationPaymentAuthorizationService
             $blockingReasons[] = 'FINANCIAL_REVIEW_REQUIRED';
         }
 
-        if (! $reservation->aircraft || ! in_array(strtolower((string) $reservation->aircraft->status), ['active', 'available', 'approved'], true)) {
+        if (! $reservation->is_test && (! $reservation->aircraft || ! in_array(strtolower((string) $reservation->aircraft->status), ['active', 'available', 'approved'], true))) {
             $blockingReasons[] = 'AIRCRAFT_NOT_ACTIVE';
         }
 
-        $availability = $this->availabilityService->evaluateReservationPaymentAvailability($reservation, $recoverHold);
+        $availability = $reservation->is_test
+            ? ['can_pay' => true, 'hold_valid' => true, 'reservation_booked' => false,
+                'availability' => ['available' => true, 'scope' => 'test'], 'invalid_reason' => null]
+            : $this->availabilityService->evaluateReservationPaymentAvailability($reservation, $recoverHold);
         if (! ($availability['can_pay'] ?? false)) {
             $blockingReasons[] = ($availability['invalid_reason'] ?? '') === 'aircraft_booked_by_other_reservation'
                 ? 'AIRCRAFT_NOT_AVAILABLE'

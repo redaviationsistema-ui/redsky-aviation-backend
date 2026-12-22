@@ -12,6 +12,10 @@
             <directory>tests/Feature</directory>
             <!-- These tests assert PostgreSQL-only outbox schema behavior and run in phpunit.empty-legs.xml. -->
             <exclude>tests/Feature/EmptyLegOutboxNotificationsTest.php</exclude>
+            <!-- This class has PostgreSQL-only cleanup/concurrency fixtures and runs in phpunit.a1-prepared.xml. -->
+            <exclude>tests/Feature/EmptyLegContractConcurrencyTest.php</exclude>
+            <!-- These tests require the guarded local A1 PostgreSQL runner, never generic SQLite. -->
+            <exclude>tests/Feature/EmptyLegA1FixtureCommandTest.php</exclude>
         </testsuite>
     </testsuites>
     <source>
@@ -37,5 +41,16 @@
         <env name="PULSE_ENABLED" value="false" force="true"/>
         <env name="TELESCOPE_ENABLED" value="false" force="true"/>
         <env name="NIGHTWATCH_ENABLED" value="false" force="true"/>
+        <env name="STRIPE_SECRET_KEY" value="" force="true"/>
+        <env name="STRIPE_PUBLISHABLE_KEY" value="" force="true"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="" force="true"/>
+        <env name="STRIPE_TEST_SECRET_KEY" value="" force="true"/>
+        <env name="STRIPE_TEST_PUBLISHABLE_KEY" value="" force="true"/>
+        <env name="STRIPE_TEST_WEBHOOK_SECRET" value="" force="true"/>
+        <env name="DOCUSIGN_INTEGRATION_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_USER_ID" value="" force="true"/>
+        <env name="DOCUSIGN_ACCOUNT_ID" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY_PATH" value="" force="true"/>
     </php>
 </phpunit>

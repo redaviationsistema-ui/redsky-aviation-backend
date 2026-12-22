@@ -17,11 +17,13 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Mockery;
 use ReflectionMethod;
+use Tests\Support\MocksStripeWebhookVerifier;
 use Tests\TestCase;
 
 class ProviderAircraftSubscriptionFlowTest extends TestCase
 {
     use RefreshDatabase;
+    use MocksStripeWebhookVerifier;
 
     protected function tearDown(): void
     {
@@ -473,6 +475,8 @@ class ProviderAircraftSubscriptionFlowTest extends TestCase
     {
         $this->seed();
         config()->set('services.stripe.webhook_secret', 'whsec_provider_aircraft');
+        config()->set('services.stripe.secret', 'sk_live_provider_aircraft_fakeonly');
+        config()->set('services.stripe.webhook_secret_mode', 'live');
 
         [$user, $provider] = $this->createProviderUserContext('approved');
         $plan = $this->createAircraftBillingPlan();
@@ -493,6 +497,7 @@ class ProviderAircraftSubscriptionFlowTest extends TestCase
             'id' => 'evt_provider_aircraft_invoice_dup_001',
             'type' => 'invoice.paid',
             'created' => now()->timestamp,
+            'livemode' => true,
             'data' => (object) [
                 'object' => (object) [
                     'id' => 'in_test_dup_aircraft',
@@ -522,7 +527,7 @@ class ProviderAircraftSubscriptionFlowTest extends TestCase
             ],
         ];
 
-        $webhookAlias = Mockery::mock('alias:Stripe\Webhook');
+        $webhookAlias = $this->mockStripeWebhookVerifier();
         $webhookAlias
             ->shouldReceive('constructEvent')
             ->twice()

@@ -149,6 +149,7 @@ class CharterFinanceAdminControlador extends ControladorBase
             'client:id,name,email', 'flightRequest:id,status,origin,destination',
             'contract:id,reservation_id,status,docusign_status,completed_at,signed_at,signed_pdf_path,contract_pdf_path,terms_snapshot',
         ]);
+        $query->where('is_test', false);
         if (! empty($filters['reservation_id'])) $query->whereKey($filters['reservation_id']);
         if (! empty($filters['client_id'])) $query->where('client_id', $filters['client_id']);
         if (! empty($filters['operational_status'])) $query->where(fn ($q) => $q->where('status', $filters['operational_status'])
@@ -237,6 +238,7 @@ class CharterFinanceAdminControlador extends ControladorBase
 
     public function summary(Reserva $reservation, CharterFinancialSummaryService $summaries)
     {
+        abort_if($reservation->is_test, 404, 'charter_test_reservation_not_in_production_report');
         $reservation->load(['client', 'flightRequest', 'contract', 'aircraft']);
         return response()->json(['success' => true, 'reservation' => [
             'id' => $reservation->id, 'code' => $reservation->reservation_code, 'status' => $reservation->status,
@@ -254,7 +256,8 @@ class CharterFinanceAdminControlador extends ControladorBase
 
     public function refunds(Request $request)
     {
-        $query = CharterRefund::query()->with(['payment:id,transaction_reference,stripe_payment_intent_id', 'requester:id,name'])->latest('id');
+        $query = CharterRefund::query()->where(fn ($scope) => $scope->whereNull('stripe_mode')->orWhere('stripe_mode', '!=', 'test'))
+            ->with(['payment:id,transaction_reference,stripe_payment_intent_id', 'requester:id,name'])->latest('id');
         if ($request->filled('reservation_id')) $query->where('reservation_id', (int) $request->input('reservation_id'));
         if ($request->filled('status')) $query->where('status', $request->string('status')->toString());
         $page = $query->paginate(min(100, max(1, (int) $request->input('per_page', 25))));
@@ -264,6 +267,7 @@ class CharterFinanceAdminControlador extends ControladorBase
 
     public function contractPdf(Reserva $reservation)
     {
+        abort_if($reservation->is_test, 404, 'charter_test_contract_not_available_in_production');
         $contract = $reservation->contract;
         abort_unless($contract, 404, 'charter_contract_not_found');
         $path = filled($contract->signed_pdf_path) ? $contract->signed_pdf_path : $contract->contract_pdf_path;
@@ -289,6 +293,7 @@ class CharterFinanceAdminControlador extends ControladorBase
 
     public function requestManualRefund(Request $request, Pago $payment, CharterManualRefundService $service)
     {
+        abort_if($payment->reservation?->is_test, 409, 'charter_test_manual_refund_forbidden');
         $data = $request->validate([
             'amount_minor' => ['required', 'integer', 'min:1'], 'reason' => ['required', 'string', 'min:8', 'max:500'],
             'reference' => ['required', 'string', 'min:4', 'max:200'],

@@ -47,9 +47,13 @@ return [
         'secret' => env('STRIPE_SECRET_KEY'),
         'publishable' => env('STRIPE_PUBLISHABLE_KEY'),
         'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+        // The legacy webhook secret has no trustworthy mode in its name.
+        // Require an explicit mode and verify it against the configured API key.
+        'webhook_secret_mode' => env('STRIPE_WEBHOOK_SECRET_MODE'),
         'test_secret' => env('STRIPE_TEST_SECRET_KEY'),
         'test_publishable' => env('STRIPE_TEST_PUBLISHABLE_KEY'),
         'test_webhook_secret' => env('STRIPE_TEST_WEBHOOK_SECRET'),
+        'test_webhook_secret_mode' => env('STRIPE_TEST_WEBHOOK_SECRET_MODE'),
         'frontend_url' => env('FRONTEND_URL', 'http://localhost:5173'),
         'bank_name' => env('WIRE_BANK_NAME', 'Banco por configurar'),
         'bank_beneficiary' => env('WIRE_BANK_BENEFICIARY', 'Red Aviation'),

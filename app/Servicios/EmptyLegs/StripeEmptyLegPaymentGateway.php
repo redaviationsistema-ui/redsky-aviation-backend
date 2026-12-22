@@ -10,7 +10,8 @@ class StripeEmptyLegPaymentGateway implements EmptyLegPaymentGateway
     {
         abort_unless(in_array($mode, ['test', 'live'], true), 503, 'Stripe payment mode is invalid.');
         $key = (string) config($mode === 'test' ? 'services.stripe.test_secret' : 'services.stripe.secret');
-        abort_unless(preg_match('/^sk_'.$mode.'_[A-Za-z0-9]+$/', $key) === 1, 503, 'Stripe credentials do not match the persisted payment mode.');
+        abort_unless(preg_match('/^(?:sk|rk)_'.preg_quote($mode, '/').'_[A-Za-z0-9]+$/', $key) === 1,
+            503, 'Stripe credentials do not match the persisted payment mode.');
 
         return new StripeClient($key);
     }

@@ -15,6 +15,7 @@ use App\Servicios\Billing\BillingConsistencyServicio;
 use App\Servicios\Billing\FlightMembershipService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
+use App\Servicios\Pagos\StripeWebhookSignatureVerifier;
 use App\Servicios\RedAviation\ProviderFlightNotificationService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -23,7 +24,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Stripe\Stripe;
 use Stripe\Subscription;
-use Stripe\Webhook;
 use RuntimeException;
 use Throwable;
 
@@ -53,6 +53,8 @@ class StripeWebhookControlador extends ControladorBase
 
     private ?bool $currentWebhookLivemode = null;
 
+    private ?string $currentWebhookReviewCode = null;
+
     public function __construct(
         ?AircraftAvailabilityService $aircraftAvailabilityService = null,
         ?FlightMembershipService $flightMembershipService = null,
@@ -69,37 +71,38 @@ class StripeWebhookControlador extends ControladorBase
     {
         $payload = $request->getContent();
         $signature = (string) $request->header('Stripe-Signature');
-        $secrets = [
-            'live' => (string) config('services.stripe.webhook_secret'),
-            'test' => (string) config('services.stripe.test_webhook_secret'),
-        ];
+        $secrets = $this->configuredWebhookSecrets();
+        $liveSecretConfigured = collect($secrets)->contains(fn (array $entry) => $entry['mode'] === 'live');
+        $testSecretConfigured = collect($secrets)->contains(fn (array $entry) => $entry['mode'] === 'test');
 
         Log::info('Stripe webhook recibido.', [
             'has_signature' => $signature !== '',
-            'live_secret_configured' => $secrets['live'] !== '',
-            'test_secret_configured' => $secrets['test'] !== '',
+            'live_secret_configured' => $liveSecretConfigured,
+            'test_secret_configured' => $testSecretConfigured,
             'payload_length' => strlen($payload),
         ]);
 
         $event = null;
         $verifiedMode = null;
         $lastVerificationError = null;
-        foreach ($secrets as $mode => $secret) {
-            if ($secret === '') continue;
+        $verificationErrorTypes = [];
+        foreach ($secrets as $candidate) {
             try {
-                $event = Webhook::constructEvent($payload, $signature, $secret);
-                $verifiedMode = $mode;
+                $event = app(StripeWebhookSignatureVerifier::class)->constructEvent($payload, $signature, $candidate['secret']);
+                $verifiedMode = $candidate['mode'];
                 break;
             } catch (Throwable $exception) {
                 $lastVerificationError = $exception;
+                $verificationErrorTypes[] = ['mode' => $candidate['mode'], 'type' => get_class($exception)];
             }
         }
         if ($event === null || $verifiedMode === null) {
             Log::warning('Stripe webhook invalido.', [
-                'message' => $lastVerificationError?->getMessage() ?? 'No webhook signing secret configured.',
+                'verification_error_type' => $lastVerificationError ? get_class($lastVerificationError) : 'no_compatible_secret_configured',
+                'verification_attempts' => $verificationErrorTypes,
                 'has_signature' => $signature !== '',
-                'live_secret_configured' => $secrets['live'] !== '',
-                'test_secret_configured' => $secrets['test'] !== '',
+                'live_secret_configured' => $liveSecretConfigured,
+                'test_secret_configured' => $testSecretConfigured,
             ]);
             $this->writeAuditEntry(
                 null,
@@ -109,8 +112,8 @@ class StripeWebhookControlador extends ControladorBase
                 ['new_values' => [
                     'result' => 'rejected',
                     'has_signature' => $signature !== '',
-                    'live_secret_configured' => $secrets['live'] !== '',
-                    'test_secret_configured' => $secrets['test'] !== '',
+                    'live_secret_configured' => $liveSecretConfigured,
+                    'test_secret_configured' => $testSecretConfigured,
                 ]],
                 $request->ip(),
                 $request->userAgent(),
@@ -122,18 +125,15 @@ class StripeWebhookControlador extends ControladorBase
             ], 400);
         }
 
-        $eventLivemode = isset($event->livemode) ? (bool) $event->livemode : ($verifiedMode === 'live');
+        if (! is_object($event) || ! isset($event->livemode) || ! is_bool($event->livemode)) {
+            Log::warning('Stripe webhook rejected because event livemode is missing or invalid.');
+            return response()->json(['success' => false, 'message' => 'Webhook livemode is invalid'], 400);
+        }
+        $eventLivemode = $event->livemode;
         if ($eventLivemode !== ($verifiedMode === 'live')) {
             Log::warning('Stripe webhook mode mismatch.', ['event_id' => $event->id ?? null, 'verified_mode' => $verifiedMode]);
             return response()->json(['success' => false, 'message' => 'Webhook mode mismatch'], 400);
         }
-        if ($verifiedMode === 'test' && ! $this->isEmptyLegTestEvent($event)) {
-            Log::info('Stripe TEST webhook ignored outside Empty Legs.', [
-                'event_id' => $event->id ?? null, 'event_type' => $event->type ?? null,
-            ]);
-            return response()->json(['success' => true, 'received' => true, 'ignored' => true]);
-        }
-
         Log::info('Stripe webhook validado.', [
             'event_id' => $event->id,
             'event_type' => $event->type,
@@ -147,6 +147,7 @@ class StripeWebhookControlador extends ControladorBase
         $this->currentWebhookPayloadHash = hash('sha256', $payload);
         $this->currentWebhookMode = $verifiedMode;
         $this->currentWebhookLivemode = $eventLivemode;
+        $this->currentWebhookReviewCode = null;
 
         $stripeCreatedAtUtc = Carbon::createFromTimestamp((int) $event->created)->utc();
         $stripeCreatedAtLocal = $stripeCreatedAtUtc->copy()->setTimezone(config('app.timezone', 'UTC'));
@@ -154,6 +155,8 @@ class StripeWebhookControlador extends ControladorBase
         try {
             $inserted = DB::table('webhook_events')->insertOrIgnore([
                 'provider' => 'stripe', 'event_id' => $event->id, 'event_type' => $event->type,
+                'stripe_mode' => $verifiedMode,
+                'product_scope' => $this->webhookProductScope($event->data->object ?? null),
                 'payload' => $payload, 'stripe_created_at_utc' => $stripeCreatedAtUtc,
                 'stripe_created_at_local' => $stripeCreatedAtLocal, 'status' => 'received',
                 'created_at' => now(), 'updated_at' => now(),
@@ -162,13 +165,30 @@ class StripeWebhookControlador extends ControladorBase
                 throw new RuntimeException('Stripe webhook receipt could not be persisted.');
             }
 
-            DB::transaction(function () use ($event) {
+            $currentProductScope = $this->webhookProductScope($event->data->object ?? null);
+            $currentPayloadHash = hash('sha256', $payload);
+            DB::transaction(function () use ($event, $verifiedMode, $currentProductScope, $currentPayloadHash) {
                 $eventRow = DB::table('webhook_events')->where('provider', 'stripe')
                     ->where('event_id', $event->id)->lockForUpdate()->first();
                 if ($eventRow && $eventRow->status === 'processed') {
                     $this->auditWebhookAction(null, 'stripe_webhook_duplicate_ignored',
                         'Stripe ignoro un evento duplicado ya procesado.',
                         ['result' => 'ignored', 'event_status' => 'processed']);
+                    return;
+                }
+                if ($eventRow && $eventRow->stripe_mode !== $verifiedMode) {
+                    $this->currentWebhookReviewCode = 'stripe_event_scope_mismatch';
+                    DB::table('webhook_events')->where('provider', 'stripe')->where('event_id', $event->id)
+                        ->update(['status' => 'processed', 'processed_at' => now(), 'outcome_code' => 'stripe_event_scope_mismatch',
+                            'error_message' => 'stripe_event_scope_mismatch', 'updated_at' => now()]);
+                    return;
+                }
+                if ($eventRow && (hash('sha256', (string) $eventRow->payload) !== $currentPayloadHash
+                    || ($eventRow->product_scope !== null && $eventRow->product_scope !== $currentProductScope))) {
+                    $this->currentWebhookReviewCode = 'stripe_event_identity_payload_mismatch';
+                    DB::table('webhook_events')->where('provider', 'stripe')->where('event_id', $event->id)
+                        ->update(['status' => 'processed', 'processed_at' => now(), 'outcome_code' => 'stripe_event_identity_payload_mismatch',
+                            'error_message' => 'stripe_event_identity_payload_mismatch', 'updated_at' => now()]);
                     return;
                 }
 
@@ -184,28 +204,34 @@ class StripeWebhookControlador extends ControladorBase
                     'payment_intent.processing', 'payment_intent.requires_action' => $this->dispatchCharterOr(fn () => $this->handleEmptyLegPaymentIntentState($event->data->object, $event->type), $event->type, $event->data->object),
                     'charge.refunded' => $this->dispatchCharterOr(fn () => $this->handleChargeRefunded($event->data->object), $event->type, $event->data->object),
                     'refund.updated', 'refund.failed' => $this->dispatchCharterOr(fn () => $this->handleRefundUpdated($event->data->object, $event->type), $event->type, $event->data->object),
-                    'invoice.payment_succeeded', 'invoice.paid' => $this->handleInvoicePaid($event->data->object),
-                    'invoice.payment_failed' => $this->handleInvoicePaymentFailed($event->data->object),
-                    'customer.subscription.updated' => $this->handleCustomerSubscriptionUpdated($event->data->object),
-                    'customer.subscription.deleted' => $this->handleCustomerSubscriptionDeleted($event->data->object),
-                    default => null,
+                    'invoice.payment_succeeded', 'invoice.paid' => $this->dispatchLegacyBillingEvent(
+                        fn () => $this->handleInvoicePaid($event->data->object), $event->type, $event->data->object),
+                    'invoice.payment_failed' => $this->dispatchLegacyBillingEvent(
+                        fn () => $this->handleInvoicePaymentFailed($event->data->object), $event->type, $event->data->object),
+                    'customer.subscription.updated' => $this->dispatchLegacyBillingEvent(
+                        fn () => $this->handleCustomerSubscriptionUpdated($event->data->object), $event->type, $event->data->object),
+                    'customer.subscription.deleted' => $this->dispatchLegacyBillingEvent(
+                        fn () => $this->handleCustomerSubscriptionDeleted($event->data->object), $event->type, $event->data->object),
+                    default => $this->recordUnclassifiedWebhook((string) $event->type, $event->data->object ?? null),
                 };
 
                 DB::table('webhook_events')->where('provider', 'stripe')->where('event_id', $event->id)
-                    ->update(['status' => 'processed', 'processed_at' => now(), 'updated_at' => now(), 'error_message' => null]);
+                    ->update(['status' => 'processed', 'processed_at' => now(), 'updated_at' => now(),
+                        'error_message' => $this->currentWebhookReviewCode,
+                        'outcome_code' => $this->currentWebhookReviewCode ?: 'processed']);
             });
         } catch (Throwable $exception) {
             Log::error('Stripe webhook fallo al procesarse.', [
                 'event_id' => $event->id,
                 'event_type' => $event->type,
-                'message' => $exception->getMessage(),
+                'exception_type' => get_class($exception),
             ]);
             DB::table('webhook_events')
                 ->where('provider', 'stripe')
                 ->where('event_id', $event->id)
                 ->update([
                     'status' => 'failed',
-                    'error_message' => $exception->getMessage(),
+                    'error_message' => 'stripe_webhook_processing_failed',
                     'updated_at' => now(),
                 ]);
 
@@ -217,22 +243,50 @@ class StripeWebhookControlador extends ControladorBase
 
     private function dispatchCharterOr(callable $fallback, string $eventType, object $object): void
     {
-        if ($this->currentWebhookMode === 'test') {
+        if (app(\App\Servicios\Pagos\CharterPaymentWebhookService::class)
+            ->handle($eventType, $object, $this->currentWebhookEventId,
+                (string) $this->currentWebhookMode, $this->currentWebhookLivemode)) {
+            return;
+        }
+
+        if ($this->isEmptyLegEvent($eventType, $object, (string) $this->currentWebhookMode)) {
             $fallback();
             return;
         }
-        if (app(\App\Servicios\Pagos\CharterPaymentWebhookService::class)
-            ->handle($eventType, $object, $this->currentWebhookEventId)) {
+
+        if ($this->currentWebhookMode === 'test') {
+            $this->recordUnclassifiedWebhook($eventType, $object);
             return;
         }
+
+        // Preserve existing LIVE billing handlers for their established event
+        // types. Charter signals are consumed above even when their identity is
+        // contradictory, so a failed Charter validation cannot fall through.
         $fallback();
     }
 
-    private function isEmptyLegTestEvent(object $event): bool
+    private function webhookProductScope(?object $object): string
     {
-        $type = (string) ($event->type ?? '');
-        $object = $event->data->object ?? null;
-        if (! is_object($object)) return false;
+        if (! $object) return 'review';
+        $metadata = $this->extractMetadata($object);
+        if (($metadata['domain'] ?? null) === 'empty_leg') return 'empty_legs';
+        if (($metadata['financial_product'] ?? null) === 'charter_reservation'
+            || in_array(($metadata['billing_context'] ?? null), ['charter', 'charter_reservation'], true)) return 'charter';
+        return str_starts_with((string) ($metadata['billing_context'] ?? ''), 'billing') ? 'billing' : 'review';
+    }
+
+    private function dispatchLegacyBillingEvent(callable $fallback, string $eventType, object $object): void
+    {
+        if ($this->currentWebhookMode === 'live') {
+            $fallback();
+            return;
+        }
+
+        $this->recordUnclassifiedWebhook($eventType, $object);
+    }
+
+    private function isEmptyLegEvent(string $type, object $object, string $mode): bool
+    {
         $metadata = $this->extractMetadata($object);
 
         if (str_starts_with($type, 'payment_intent.') && ($metadata['domain'] ?? null) === 'empty_leg') {
@@ -242,14 +296,64 @@ class StripeWebhookControlador extends ControladorBase
             && ($metadata['domain'] ?? null) === 'empty_leg' && filled($metadata['empty_leg_refund_id'] ?? null)) {
             return true;
         }
+        if (str_starts_with($type, 'payment_intent.')) {
+            $intentId = trim((string) ($object->id ?? ''));
+            if ($intentId !== '' && \App\Modelos\EmptyLegPaymentAttempt::query()
+                ->where('stripe_payment_intent_id', $intentId)->where('stripe_mode', $mode)
+                ->where('financial_scope', $mode)->exists()) {
+                return true;
+            }
+        }
         if ($type === 'charge.refunded') {
             $paymentIntentId = trim((string) ($object->payment_intent ?? ''));
             return $paymentIntentId !== '' && \App\Modelos\EmptyLegPaymentAttempt::query()
                 ->where('stripe_payment_intent_id', $paymentIntentId)
-                ->where('stripe_mode', 'test')->where('financial_scope', 'test')->exists();
+                ->where('stripe_mode', $mode)->where('financial_scope', $mode)->exists();
         }
 
         return false;
+    }
+
+    /** @return list<array{secret:string,mode:string}> */
+    private function configuredWebhookSecrets(): array
+    {
+        $candidates = [];
+        $standardSecret = (string) config('services.stripe.webhook_secret');
+        $standardMode = strtolower(trim((string) config('services.stripe.webhook_secret_mode')));
+        $standardKeyMode = $this->stripeKeyMode((string) config('services.stripe.secret'));
+        if ($standardSecret !== '' && in_array($standardMode, ['test', 'live'], true)
+            && $standardKeyMode === $standardMode) {
+            $candidates[] = ['secret' => $standardSecret, 'mode' => $standardMode];
+        }
+
+        $testSecret = (string) config('services.stripe.test_webhook_secret');
+        $testMode = strtolower(trim((string) config('services.stripe.test_webhook_secret_mode')));
+        if ($testSecret !== '' && $testMode === 'test') {
+            $candidates[] = ['secret' => $testSecret, 'mode' => 'test'];
+        }
+
+        return $candidates;
+    }
+
+    private function stripeKeyMode(string $key): ?string
+    {
+        if (preg_match('/^(?:sk|rk)_(test|live)_[A-Za-z0-9_]+$/', $key, $matches) !== 1) {
+            return null;
+        }
+
+        return $matches[1];
+    }
+
+    private function recordUnclassifiedWebhook(string $eventType, mixed $object): void
+    {
+        $this->currentWebhookReviewCode = 'stripe_event_unclassified_review_required';
+        $this->auditWebhookAction(null, 'stripe_webhook_unclassified_review',
+            'Stripe envio un evento que no pudo asociarse de forma inequívoca con un producto financiero.', [
+                'mode' => $this->currentWebhookMode,
+                'event_type' => $eventType,
+                'object_id' => is_object($object) ? (string) ($object->id ?? '') : null,
+                'result' => 'review_required',
+            ]);
     }
 
     private function handleCheckoutCompleted(object $session): void

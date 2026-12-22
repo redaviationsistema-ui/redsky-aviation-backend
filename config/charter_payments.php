@@ -11,6 +11,13 @@ return [
     // Server-side kill switch for any new Charter financial obligation/write.
     // Kept off unless an operator deliberately enables it after release approval.
     'payment_writes_enabled' => (bool) env('CHARTER_PAYMENT_WRITES_ENABLED', false),
+    // Existing Charter writes still require payment_writes_enabled. TEST also
+    // requires an explicitly synthetic reservation and active admin approval.
+    'live_payments_enabled' => (bool) env('CHARTER_LIVE_PAYMENTS_ENABLED', true),
+    'test_payments_enabled' => (bool) env('CHARTER_TEST_PAYMENTS_ENABLED', false),
+    // Separate kill switch for creating synthetic Charter test fixtures.
+    'test_fixtures_enabled' => (bool) env('CHARTER_TEST_FIXTURES_ENABLED', false),
+    'test_payment_admin_user_ids' => $userIds('CHARTER_TEST_PAYMENT_ADMIN_USER_IDS'),
     'financial_admin_user_ids' => $financialAdmins,
     'manual_payment_user_ids' => $userIds('CHARTER_MANUAL_PAYMENT_ADMIN_USER_IDS', implode(',', $financialAdmins)),
     'evidence_user_ids' => $userIds('CHARTER_EVIDENCE_ADMIN_USER_IDS', implode(',', $financialAdmins)),

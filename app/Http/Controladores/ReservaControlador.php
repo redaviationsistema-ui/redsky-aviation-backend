@@ -843,6 +843,7 @@ class ReservaControlador extends ControladorBase
     ) {
         $reservation = Reserva::query()->findOrFail($this->normalizeReservationIdentifier($reservation));
         $this->authorizeReservationClient($request, $reservation);
+        abort_if($reservation->is_test, 409, 'CHARTER_TEST_REAL_DOCUSIGN_FORBIDDEN');
 
         return $this->performEmbeddedSigning($request, $reservation, $docuSignServicio, $contratoPdfServicio);
     }
@@ -855,6 +856,7 @@ class ReservaControlador extends ControladorBase
     ) {
         $reservation = $this->resolveReservation($reservation);
         $this->authorizeReservationClient($request, $reservation);
+        abort_if($reservation->is_test, 409, 'CHARTER_TEST_REAL_DOCUSIGN_FORBIDDEN');
 
         $requestStartedAt = microtime(true);
         Log::info('DOCUSIGN 1 - Inicio endpoint', [
@@ -1437,6 +1439,7 @@ class ReservaControlador extends ControladorBase
 
     private function performBuildReservationContract(Reserva $reservation, bool $regenerate): ContratoReserva
     {
+        abort_if($reservation->is_test, 409, 'CHARTER_TEST_CONTRACT_GENERATION_NOT_IMPLEMENTED');
         $reservation = $this->commercialSnapshotService->persistIfMissing($reservation);
         $existing = $reservation->contract;
 

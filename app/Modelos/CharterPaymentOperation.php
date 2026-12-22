@@ -19,6 +19,7 @@ class CharterPaymentOperation extends Model
             'request_payload' => 'array',
             'response_payload' => 'array',
             'client_secret' => 'encrypted',
+            'livemode' => 'boolean',
             'last_attempt_at' => 'datetime',
             'completed_at' => 'datetime',
         ];
@@ -37,5 +38,10 @@ class CharterPaymentOperation extends Model
     public function payment(): BelongsTo
     {
         return $this->belongsTo(Pago::class, 'payment_id');
+    }
+
+    public function testAuthorization(): BelongsTo
+    {
+        return $this->belongsTo(CharterTestPaymentAuthorization::class, 'test_authorization_id');
     }
 }
