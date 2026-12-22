@@ -79,6 +79,7 @@ class AeronaveControlador extends ControladorBase
     {
         $perPage = min(max((int) $request->integer('per_page', 20), 1), 50);
 
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
         $query = Aeronave::query()
             ->select($this->resolveAircraftIndexColumns())
             ->with([
@@ -95,10 +96,15 @@ class AeronaveControlador extends ControladorBase
 
         if ($request->user()->hasRole('provider') && ! $request->user()->hasRole('admin')) {
             $this->providerAircraftSubscriptionService->expireLapsedSubscriptions((int) $request->user()->resolvedProviderId());
-            $query->where('provider_id', $request->user()->resolvedProviderId());
+            $providerId = (int) $request->user()->resolvedProviderId();
+            $query->where('provider_id', $providerId);
+            if ($testAuthorization->providerHasTestClassification($providerId)) {
+                if (! $testAuthorization->providerAuthorized($providerId)) $query->whereRaw('1 = 0');
+                else $query->where('is_empty_leg_test', true);
+            } else $query->where('is_empty_leg_test', false);
             $providerAircraftCount = $query->toBase()->getCountForPagination();
             $providerPlan = $request->user()->loadMissing('activeSuscripcion.plan')->activeSuscripcion?->plan;
-        }
+        } else $query->where('is_empty_leg_test', false);
 
         $aircraft = $query->latest()->paginate($perPage);
         $billingSnapshots = $this->providerAircraftSubscriptionService->buildAircraftBillingSnapshots($aircraft->getCollection());
@@ -123,6 +129,8 @@ class AeronaveControlador extends ControladorBase
         $providerId = $this->resolvedProviderIdOrAbort($request);
         $provider = $request->user()->provider ?: $request->user()->ownedProvider;
         abort_if(! $provider || (int) $provider->id !== $providerId, 422, 'El usuario proveedor no tiene provider_id asignado.');
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
+        abort_if($testAuthorization->providerHasTestClassification($provider) && ! $testAuthorization->providerAuthorized($provider), 403, 'La autorización TEST del proveedor está revocada.');
         $data = $this->normalizeAircraftInput($request->validate($this->rules()));
         $aircraft = $provider->aircraft()->create($data + [
             'status' => 'inactive',
@@ -130,6 +138,11 @@ class AeronaveControlador extends ControladorBase
             'subscription_status' => 'inactive',
             'currency' => $data['currency'] ?? 'USD',
         ]);
+        // Scope is assigned by Laravel from the persisted provider authorization;
+        // client payload fields are not accepted as authority.
+        if (app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerAuthorized($provider)) {
+            $aircraft->forceFill(['is_empty_leg_test' => true])->save();
+        }
         $state = $this->aircraftStateService->evaluateAndSyncAircraftState($aircraft);
 
         $this->writeAudit($request, 'create', 'provider_aircraft', 'Aeronave registrada por proveedor.', [
@@ -250,6 +263,7 @@ class AeronaveControlador extends ControladorBase
         $originAirport = $this->findAirportByCode($data['origin']);
 
         $aircraft = Aeronave::with(['provider.user', 'images', 'baseAirport:id,icao,iata'])
+            ->where('is_empty_leg_test', false)
             ->whereIn('status', ['active', 'trial_active'])
             ->where('capacity', '>=', $data['passengers'])
             ->where(function ($query) use ($data, $originAirport) {
@@ -282,6 +296,7 @@ class AeronaveControlador extends ControladorBase
     {
         return $this->ok([
             'aircraft' => Aeronave::with(['provider', 'images'])
+                ->where('is_empty_leg_test', false)
                 ->whereIn('status', ['active', 'trial_active'])
                 ->latest()
                 ->limit(12)
@@ -665,11 +680,15 @@ class AeronaveControlador extends ControladorBase
     {
         $this->ensureProviderOperationalAccess($request);
 
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
         $query = DisponibilidadAeronave::with('aircraft');
 
         if ($request->user()->hasRole('provider') && ! $request->user()->hasRole('admin')) {
-            $query->whereHas('aircraft', fn ($scope) => $scope->where('provider_id', $request->user()->resolvedProviderId()));
-        }
+            $providerId = (int) $request->user()->resolvedProviderId();
+            $testProvider = $testAuthorization->providerHasTestClassification($providerId);
+            if ($testProvider && ! $testAuthorization->providerAuthorized($providerId)) $query->whereRaw('1 = 0');
+            else $query->whereHas('aircraft', fn ($scope) => $scope->where('provider_id', $providerId)->where('is_empty_leg_test', $testProvider));
+        } else $query->whereHas('aircraft', fn ($aircraft) => $aircraft->where('is_empty_leg_test', false));
 
         return $this->ok(['availability' => $query->latest()->paginate(30)]);
     }
@@ -1272,10 +1291,17 @@ class AeronaveControlador extends ControladorBase
     private function authorizeProveedorAeronave(Request $request, Aeronave $aircraft): void
     {
         if ($request->user()->hasRole('admin')) {
+            abort_if((bool) $aircraft->is_empty_leg_test, 404);
             return;
         }
 
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403, 'No puedes gestionar esta aeronave.');
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
+        $providerHasTestScope = $testAuthorization->providerHasTestClassification((int) $aircraft->provider_id);
+        if ((bool) $aircraft->is_empty_leg_test || $providerHasTestScope) {
+            abort_unless($providerHasTestScope && $testAuthorization->providerAuthorized((int) $aircraft->provider_id)
+                && (bool) $aircraft->is_empty_leg_test, 404);
+        }
 
     }
 

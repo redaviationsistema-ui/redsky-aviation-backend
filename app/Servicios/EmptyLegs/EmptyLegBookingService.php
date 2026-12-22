@@ -19,11 +19,29 @@ class EmptyLegBookingService
         private readonly EmptyLegAircraftProtection $protection,
         private readonly EmptyLegBookingPrice $prices,
         private readonly EmptyLegEventOutbox $events,
+        private readonly EmptyLegTestAuthorization $testAuthorization,
     ) {}
 
     public function query(): Builder
     {
         return EmptyLegBooking::query()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport']);
+    }
+
+    public function queryForClient(int $clientId): Builder
+    {
+        $query = $this->query()->where('client_id', $clientId);
+        if (! $this->testAuthorization->userHasTestClassification($clientId)) {
+            return $query->where('is_test', false);
+        }
+        if (! $this->testAuthorization->userAuthorized($clientId)) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where('is_test', true)
+            ->whereHas('publication', fn (Builder $publication) => $publication->where('is_test', true)
+                ->whereColumn('empty_leg_publications.is_test', 'empty_leg_bookings.is_test')
+                ->whereHas('emptyLeg.aircraft', fn (Builder $aircraft) => $aircraft->where('is_empty_leg_test', true)
+                    ->whereHas('provider.testAuthorization', fn (Builder $provider) => $provider->where('active', true))));
     }
 
     public function create(int $clientId, int $legId, int $quantity): array
@@ -33,7 +51,15 @@ class EmptyLegBookingService
         return DB::transaction(function () use ($clientId, $legId, $quantity) {
             abort_unless($this->protection->ready(), 503, 'La protección operativa de apartados no está habilitada o disponible.');
             $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($legId);
+            $leg->loadMissing('aircraft');
+            $testAccount = $this->testAuthorization->userAuthorized($clientId);
+            $testClassified = $this->testAuthorization->userHasTestClassification($clientId);
+            $testLeg = (bool) $leg->is_test;
+            abort_unless($testLeg === (bool) $leg->aircraft->is_empty_leg_test, 404);
+            if ($testLeg) abort_unless($testAccount && $this->testAuthorization->legIsSynthetic($leg), 404);
+            else abort_unless(! $testClassified, 404);
             $publication = $leg->publication;
+            $this->testAuthorization->assertPublicationCompatible($publication);
             $leg->setRelation('aircraft', $this->protection->lockAircraft($leg));
 
             $now = now('UTC')->toImmutable();
@@ -60,9 +86,13 @@ class EmptyLegBookingService
                 $leg->departure_at,
             );
 
-            $booking = $publication->bookings()->create([
+            // Scope is derived above from persisted Laravel authorization and must
+            // survive the composite publication/is_test foreign key. Keep this
+            // internal field outside the model's general mass-assignment surface.
+            $booking = $publication->bookings()->forceCreate([
                 'folio' => (string) Str::uuid(),
                 'client_id' => $clientId,
+                'is_test' => $testLeg,
                 'quantity' => $quantity,
                 'status' => Status::Held,
                 'expires_at' => $expires,
@@ -155,6 +185,7 @@ class EmptyLegBookingService
     private function mutateOwned(int $clientId, int $bookingId, callable $mutation): EmptyLegBooking
     {
         $existing = EmptyLegBooking::query()->with('publication')->where('client_id', $clientId)->findOrFail($bookingId);
+        $this->testAuthorization->assertBookingScope($existing, $clientId, (bool) $existing->is_test);
 
         return DB::transaction(function () use ($clientId, $bookingId, $existing, $mutation) {
             $leg = EmptyLeg::query()->lockForUpdate()->findOrFail($existing->publication->empty_leg_id);

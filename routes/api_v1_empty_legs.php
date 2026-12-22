@@ -10,6 +10,7 @@ use App\Http\Controladores\EmptyLegPaymentControlador;
 use App\Http\Controladores\NotificacionControlador;
 use App\Http\Controladores\EmptyLegCapabilitiesControlador;
 use App\Http\Controladores\EmptyLegOperationalControlador;
+use App\Http\Controladores\EmptyLegTestAdminControlador;
 use App\Http\Intermediarios\EmptyLegLocalTraceIntermediario;
 use Illuminate\Support\Facades\Route;
 
@@ -45,6 +46,14 @@ Route::prefix('client/empty-legs')->middleware($clientEmptyLegMiddleware)->group
 });
 
 Route::prefix('admin/empty-legs')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'accounts']);
+    Route::get('/test-access/accounts/{account}', [EmptyLegTestAdminControlador::class, 'account'])->whereNumber('account');
+    Route::post('/test-access/accounts', [EmptyLegTestAdminControlador::class, 'authorizeAccount']);
+    Route::post('/test-access/accounts/{account}/revoke', [EmptyLegTestAdminControlador::class, 'revokeAccount'])->whereNumber('account');
+    Route::get('/test-access/providers', [EmptyLegTestAdminControlador::class, 'providers']);
+    Route::post('/test-access/providers', [EmptyLegTestAdminControlador::class, 'associateProvider']);
+    Route::post('/test-access/providers/{provider}/revoke', [EmptyLegTestAdminControlador::class, 'revokeProvider'])->whereNumber('provider');
+    Route::get('/test-access/audit', [EmptyLegTestAdminControlador::class, 'audit']);
     Route::get('/contract-templates', [EmptyLegContractAdminControlador::class, 'templates']);
     Route::get('/contract-templates/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');
     Route::get('/contract-templates/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');

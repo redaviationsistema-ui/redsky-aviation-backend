@@ -23,6 +23,7 @@ class EmptyLeg extends Model
         return [
             'departure_at' => 'immutable_datetime',
             'arrival_at' => 'immutable_datetime',
+            'is_test' => 'boolean',
         ];
     }
 

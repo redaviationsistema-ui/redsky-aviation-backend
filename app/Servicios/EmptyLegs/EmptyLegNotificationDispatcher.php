@@ -30,6 +30,11 @@ class EmptyLegNotificationDispatcher
     public function dispatch(OutboxRecord $event): string
     {
         [$booking, $publication, $providerId] = $this->aggregate($event);
+        // Keep the event durable/idempotent for audit, but never route synthetic
+        // records into real client/provider in-app, email, or push channels.
+        if ($this->syntheticAggregate($booking, $publication)) {
+            return 'test_suppressed';
+        }
         $recipients = $this->recipients($event, $booking, $publication, $providerId);
         if ($recipients === []) {
             return 'no_recipients';
@@ -57,6 +62,11 @@ class EmptyLegNotificationDispatcher
         }
 
         return 'processed';
+    }
+
+    public function syntheticAggregate(?EmptyLegBooking $booking, ?EmptyLegPublication $publication): bool
+    {
+        return (bool) ($booking?->is_test ?? false) || (bool) ($publication?->is_test ?? false);
     }
 
     private function aggregate(OutboxRecord $event): array

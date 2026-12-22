@@ -15,7 +15,7 @@ printf '\n'
 export PGPASSWORD="$DB_PASSWORD"
 IDENTITY="$(psql -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
   "select current_database() || '|' || current_user || '|' || host(inet_server_addr()) || '|' || inet_server_port() || '|' || current_setting('data_directory') || '|' || current_setting('transaction_isolation')")"
-EXPECTED='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data|read committed'
+EXPECTED='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data|read committed'
 [[ "$IDENTITY" == "$EXPECTED" ]] || { echo 'PostgreSQL identity mismatch; refusing to start.' >&2; exit 3; }
 echo 'PostgreSQL isolated target verified.'
 

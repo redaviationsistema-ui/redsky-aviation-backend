@@ -10,6 +10,7 @@ use App\Modelos\EmptyLegContractTemplate;
 use App\Modelos\EmptyLegPaymentAttempt;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use App\Servicios\EmptyLegs\EmptyLegEventOutbox;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
@@ -22,6 +23,59 @@ class EmptyLegContractConcurrencyTest extends TestCase
 {
     use EmptyLegBookingFixtures;
 
+    public function test_synthetic_publication_cleanup_uses_event_uuid_and_preserves_unrelated_events_after_failure(): void
+    {
+        $leg = $this->leg();
+        $legId = (int) $leg->id;
+        $publicationId = (int) $leg->publication->id;
+        $aircraftId = (int) $leg->aircraft_id;
+        $providerId = (int) $leg->provider_id;
+        $providerUserId = (int) $leg->provider->user_id;
+        $airportIds = [(int) $leg->origin_airport_id, (int) $leg->destination_airport_id];
+        $unrelated = null;
+
+        try {
+            $unrelated = app(EmptyLegEventOutbox::class)->record(
+                'empty_legs.publication.published', 'publication', 987654,
+                'a1-outbox-cleanup-unrelated:'.Str::uuid(),
+                ['publication_id' => 987654, 'empty_leg_id' => 987655],
+            );
+            $this->assertSame($legId, (int) app(EmptyLegService::class)
+                ->transition($leg->provider_id, $legId, EmptyLegPublicationStatus::Published, 'Synthetic outbox cleanup test')->id);
+            $fixtureEvents = DB::table('empty_leg_event_outbox')
+                ->where('aggregate_type', 'publication')->where('aggregate_id', $publicationId)
+                ->where('event_type', 'empty_legs.publication.published')->get(['event_uuid', 'event_type', 'aggregate_type', 'aggregate_id']);
+            $this->assertCount(1, $fixtureEvents);
+            $fixtureUuid = (string) $fixtureEvents[0]->event_uuid;
+
+            try {
+                throw new \RuntimeException('controlled cleanup failure');
+            } catch (\RuntimeException $failure) {
+                $this->assertSame('controlled cleanup failure', $failure->getMessage());
+            } finally {
+                $deleted = $this->deleteSyntheticOutboxEvents($legId, $publicationId, []);
+            }
+
+            $this->assertSame([$fixtureUuid], $deleted);
+            $this->assertDatabaseMissing('empty_leg_event_outbox', ['event_uuid' => $fixtureUuid]);
+            $this->assertDatabaseHas('empty_leg_event_outbox', ['event_uuid' => $unrelated->event_uuid, 'aggregate_id' => 987654]);
+        } finally {
+            $this->deleteSyntheticOutboxEvents($legId, $publicationId, []);
+            if ($unrelated) {
+                DB::table('empty_leg_notification_deliveries')->where('event_uuid', $unrelated->event_uuid)->delete();
+                DB::table('empty_leg_event_outbox')->where('event_uuid', $unrelated->event_uuid)->delete();
+            }
+            DB::table('aircraft_availability_blocks')->where('empty_leg_id', $legId)->delete();
+            DB::table('empty_leg_publications')->where('id', $publicationId)->delete();
+            DB::table('empty_legs')->where('id', $legId)->delete();
+            DB::table('aircraft_availability')->where('aircraft_id', $aircraftId)->delete();
+            DB::table('aircraft')->where('id', $aircraftId)->delete();
+            DB::table('providers')->where('id', $providerId)->delete();
+            DB::table('airports')->whereIn('id', $airportIds)->delete();
+            Usuario::query()->whereKey($providerUserId)->delete();
+        }
+    }
+
     public function test_two_simultaneous_generation_claims_create_only_one_document(): void
     {
         if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
@@ -31,7 +85,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
         $this->assertSame('skygroup_a1_charter_test_fresh', $identity->db);
         $this->assertSame('skygroup_a1_test', $identity->usr);
         $this->assertSame(55433, (int) $identity->port);
-        $this->assertSame('/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data', $identity->data_dir);
+        $this->assertSame('/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data', $identity->data_dir);
 
         $client = $this->client();
         $leg = $this->leg();
@@ -121,12 +175,13 @@ class EmptyLegContractConcurrencyTest extends TestCase
             EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->delete();
             $booking->passengers()->delete();
             $publicationId = $booking->publication_id;
+            $bookingId = (int) $booking->id;
             $booking->delete();
             $legId = $leg->id;
             $aircraftId = $leg->aircraft_id;
             $providerId = $leg->provider_id;
             $airportIds = [$leg->origin_airport_id, $leg->destination_airport_id];
-            DB::table('empty_leg_event_outbox')->where('aggregate_id', $legId)->delete();
+            $this->deleteSyntheticOutboxEvents((int) $legId, (int) $publicationId, [$bookingId]);
             DB::table('aircraft_availability_blocks')->where('empty_leg_id', $legId)->delete();
             DB::table('empty_leg_publications')->where('id', $publicationId)->delete();
             DB::table('empty_legs')->where('id', $legId)->delete();
@@ -140,5 +195,37 @@ class EmptyLegContractConcurrencyTest extends TestCase
             File::deleteDirectory($raceDirectory);
             File::deleteDirectory($storageRoot);
         }
+    }
+
+    /** Delete outbox rows only when their aggregate IDs belong to this fixture. */
+    private function deleteSyntheticOutboxEvents(int $legId, int $publicationId, array $bookingIds): array
+    {
+        $events = DB::table('empty_leg_event_outbox')->where(function ($scope) use ($legId, $publicationId, $bookingIds): void {
+            $scope->where(fn ($query) => $query->where('aggregate_type', 'empty_leg')->where('aggregate_id', $legId))
+                ->orWhere(fn ($query) => $query->where('aggregate_type', 'publication')->where('aggregate_id', $publicationId));
+            if ($bookingIds !== []) {
+                $scope->orWhere(fn ($query) => $query->where('aggregate_type', 'booking')->whereIn('aggregate_id', $bookingIds));
+            }
+        })->get(['event_uuid', 'event_type', 'aggregate_type', 'aggregate_id']);
+
+        foreach ($events as $event) {
+            $validScope = ($event->aggregate_type === 'empty_leg' && (int) $event->aggregate_id === $legId)
+                || ($event->aggregate_type === 'publication' && (int) $event->aggregate_id === $publicationId)
+                || ($event->aggregate_type === 'booking' && in_array((int) $event->aggregate_id, $bookingIds, true));
+            if (! $validScope || ! str_starts_with((string) $event->event_type, 'empty_legs.')) {
+                throw new \RuntimeException('Refusing to delete an outbox event outside the synthetic fixture scope.');
+            }
+        }
+
+        $uuids = $events->pluck('event_uuid')->map(fn ($uuid) => (string) $uuid)->all();
+        if ($uuids !== []) {
+            DB::table('empty_leg_notification_deliveries')->whereIn('event_uuid', $uuids)->delete();
+            $deleted = DB::table('empty_leg_event_outbox')->whereIn('event_uuid', $uuids)->delete();
+            if ($deleted !== count($uuids)) {
+                throw new \RuntimeException('Outbox cleanup did not remove exactly the recorded synthetic event UUIDs.');
+            }
+        }
+
+        return $uuids;
     }
 }

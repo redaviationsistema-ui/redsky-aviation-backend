@@ -62,7 +62,7 @@ class EmptyLegConcurrencyTest extends TestCase
             $this->assertSame('skygroup_a1_test', $target->user_name);
             $this->assertSame('127.0.0.1', $target->host);
             $this->assertSame(55433, (int) $target->port);
-            $this->assertSame('/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data', $target->data_directory);
+            $this->assertSame('/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data', $target->data_directory);
             $this->assertFalse($target->socket);
         } else {
             $this->assertTrue($target->socket);
@@ -211,10 +211,12 @@ class EmptyLegConcurrencyTest extends TestCase
         $intent = (object) [
             'id' => $attempt->stripe_payment_intent_id, 'status' => 'succeeded',
             'amount' => (int) $attempt->amount_requested_minor, 'amount_received' => (int) $attempt->amount_requested_minor,
-            'currency' => strtolower((string) $attempt->currency), 'livemode' => false, 'created' => now('UTC')->timestamp,
+            'currency' => strtolower((string) $attempt->currency), 'livemode' => (bool) $attempt->livemode, 'created' => now('UTC')->timestamp,
             'metadata' => (object) [
                 'domain' => 'empty_leg', 'booking_id' => (string) $bookingId,
                 'payment_attempt_id' => (string) $attempt->uuid, 'purpose' => 'deposit',
+                'payment_mode' => (string) $attempt->stripe_mode,
+                'financial_scope' => (string) $attempt->financial_scope,
             ],
         ];
         app(EmptyLegPaymentWebhookService::class)->applyIntent(
@@ -465,6 +467,8 @@ class EmptyLegConcurrencyTest extends TestCase
         $bookingIds = array_values(array_unique([...$bookingIds, ...$this->fixtureBookingIds]));
         $attemptIds = $bookingIds === [] ? [] : DB::table('empty_leg_payment_attempts')->whereIn('booking_id', $bookingIds)->pluck('id')->all();
 
+        $this->deleteSyntheticOutboxEvents($legIds, $publicationIds, $bookingIds);
+
         if ($bookingIds !== []) {
             DB::table('empty_leg_bookings')->whereIn('id', $bookingIds)->update(['status' => 'cancelled']);
         }
@@ -489,10 +493,8 @@ class EmptyLegConcurrencyTest extends TestCase
         }
         if ($bookingIds !== []) {
             DB::table('empty_leg_bookings')->whereIn('id', $bookingIds)->delete();
-            DB::table('empty_leg_event_outbox')->whereIn('aggregate_id', array_map('strval', $bookingIds))->delete();
         }
         if ($legIds !== []) {
-            DB::table('empty_leg_event_outbox')->whereIn('aggregate_id', array_map('strval', $legIds))->delete();
             DB::table('empty_leg_operational_completions')->whereIn('empty_leg_id', $legIds)->delete();
             DB::table('audit_logs')->where('action', 'empty_leg.permanently_deleted')
                 ->whereIn('entity_id', array_map('strval', $legIds))->delete();
@@ -519,6 +521,40 @@ class EmptyLegConcurrencyTest extends TestCase
             DB::table('idempotency_keys')->whereIn('user_id', $userIds)->delete();
             DB::table('user_roles')->whereIn('user_id', $userIds)->delete();
             DB::table('users')->whereIn('id', $userIds)->delete();
+        }
+    }
+
+    /** Remove outbox and delivery records only for IDs owned by this test's synthetic fixtures. */
+    private function deleteSyntheticOutboxEvents(array $legIds, array $publicationIds, array $bookingIds): void
+    {
+        if ($legIds === [] && $publicationIds === [] && $bookingIds === []) {
+            return;
+        }
+
+        $events = DB::table('empty_leg_event_outbox')->where(function ($scope) use ($legIds, $publicationIds, $bookingIds): void {
+            if ($legIds !== []) $scope->where(fn ($query) => $query->where('aggregate_type', 'empty_leg')->whereIn('aggregate_id', $legIds));
+            if ($publicationIds !== []) $scope->orWhere(fn ($query) => $query->where('aggregate_type', 'publication')->whereIn('aggregate_id', $publicationIds));
+            if ($bookingIds !== []) $scope->orWhere(fn ($query) => $query->where('aggregate_type', 'booking')->whereIn('aggregate_id', $bookingIds));
+        })->get(['event_uuid', 'event_type', 'aggregate_type', 'aggregate_id']);
+
+        foreach ($events as $event) {
+            $owned = ($event->aggregate_type === 'empty_leg' && in_array((int) $event->aggregate_id, $legIds, true))
+                || ($event->aggregate_type === 'publication' && in_array((int) $event->aggregate_id, $publicationIds, true))
+                || ($event->aggregate_type === 'booking' && in_array((int) $event->aggregate_id, $bookingIds, true));
+            if (! $owned || ! str_starts_with((string) $event->event_type, 'empty_legs.')) {
+                throw new \RuntimeException('Concurrency fixture cleanup refused an outbox event outside its exact aggregate scope.');
+            }
+        }
+
+        $uuids = $events->pluck('event_uuid')->map(fn ($uuid) => (string) $uuid)->all();
+        if ($uuids === []) {
+            return;
+        }
+
+        DB::table('empty_leg_notification_deliveries')->whereIn('event_uuid', $uuids)->delete();
+        $deleted = DB::table('empty_leg_event_outbox')->whereIn('event_uuid', $uuids)->delete();
+        if ($deleted !== count($uuids)) {
+            throw new \RuntimeException('Concurrency fixture cleanup did not remove exactly its recorded outbox UUIDs.');
         }
     }
 

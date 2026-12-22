@@ -1,0 +1,124 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Modelos\Usuario;
+use App\Modelos\TokenApi;
+use App\Modelos\Proveedor;
+use App\Modelos\Aeronave;
+use App\Modelos\EmptyLegTestAccount;
+use App\Modelos\RegistroAuditoria;
+use App\Modelos\Aeropuerto;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+/** Requires the explicitly prepared A1 schema; deliberately uses no migration trait. */
+class EmptyLegTestAdministrationApiTest extends TestCase
+{
+    use DatabaseTransactions;
+    protected function setUp(): void
+    {
+        parent::setUp();
+        if (! Schema::hasTable('empty_leg_test_accounts') || ! Schema::hasTable('empty_leg_test_providers')) {
+            $this->markTestSkipped('Apply the reviewed migration only in the authorized A1 test database first.');
+        }
+    }
+
+    private function admin(int $id, bool $allowed = true): Usuario
+    {
+        $actor = Usuario::factory()->create(['role' => Usuario::ROLE_ADMIN]);
+        config(['empty_legs.financial_admin_user_ids' => $allowed ? [(int) $actor->id] : []]);
+        config(['empty_legs.test_payments_enabled' => true]);
+        return $actor;
+    }
+
+    public function test_authorized_admin_can_list_accounts(): void
+    {
+        $actor = $this->admin(910001);
+        $this->withToken(TokenApi::issue($actor))->getJson('/api/v1/admin/empty-legs/test-access/accounts')->assertOk();
+    }
+
+    public function test_admin_without_explicit_allowlist_is_forbidden(): void
+    {
+        $actor = $this->admin(910002, false);
+        $this->withToken(TokenApi::issue($actor))->getJson('/api/v1/admin/empty-legs/test-access/accounts')->assertForbidden();
+    }
+
+    public function test_client_and_provider_roles_cannot_use_test_admin_api(): void
+    {
+        foreach ([Usuario::ROLE_CLIENT, Usuario::ROLE_PROVIDER] as $role) {
+            $actor = Usuario::factory()->create(['role' => $role]);
+            $this->withToken(TokenApi::issue($actor))->getJson('/api/v1/admin/empty-legs/test-access/accounts')->assertForbidden();
+        }
+    }
+
+    public function test_repeated_account_authorization_updates_one_row_and_keeps_audit_history(): void
+    {
+        $actor = $this->admin(910003);
+        $client = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT]);
+        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/accounts', ['user_id' => $client->id, 'reason' => 'Synthetic authorization test'])->assertCreated();
+        $this->postJson('/api/v1/admin/empty-legs/test-access/accounts', ['user_id' => $client->id, 'reason' => 'Repeat authorization test'])->assertCreated();
+
+        $this->assertSame(1, EmptyLegTestAccount::query()->where('user_id', $client->id)->count());
+        $this->assertSame(2, RegistroAuditoria::query()->where('module', 'empty_leg_test_access')->where('entity', 'empty_leg_test_account')->where('entity_id', $client->id)->count());
+    }
+
+    public function test_repeated_revocation_is_audited_without_deleting_authorization(): void
+    {
+        $actor = $this->admin(910004);
+        $client = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT]);
+        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/accounts', ['user_id' => $client->id, 'reason' => 'Synthetic authorization test'])->assertCreated();
+        $account = EmptyLegTestAccount::query()->where('user_id', $client->id)->firstOrFail();
+        $url = '/api/v1/admin/empty-legs/test-access/accounts/'.$account->id.'/revoke';
+        $this->postJson($url, ['reason' => 'Synthetic revocation test'])->assertOk();
+        $this->postJson($url, ['reason' => 'Repeat revocation test'])->assertOk();
+
+        $this->assertDatabaseHas('empty_leg_test_accounts', ['id' => $account->id, 'user_id' => $client->id, 'active' => false]);
+        $this->assertSame(3, RegistroAuditoria::query()->where('module', 'empty_leg_test_access')->where('entity', 'empty_leg_test_account')->where('entity_id', $client->id)->count());
+    }
+
+    public function test_provider_association_rejects_provider_with_productive_aircraft_or_empty_legs(): void
+    {
+        $actor = $this->admin(910005);
+        $provider = Proveedor::factory()->create();
+        Aeronave::factory()->create(['provider_id' => $provider->id]);
+
+        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $provider->id, 'reason' => 'Synthetic provider test'])->assertStatus(409);
+        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $provider->id]);
+
+        $providerWithLeg = Proveedor::factory()->create();
+        $aircraft = Aeronave::factory()->create(['provider_id' => $providerWithLeg->id]);
+        $airportSuffix = strtoupper(substr(md5((string) $providerWithLeg->id), 0, 3));
+        $origin = Aeropuerto::query()->create(['icao' => 'T'.$airportSuffix, 'name' => 'Synthetic Origin']);
+        $destination = Aeropuerto::query()->create(['icao' => 'U'.$airportSuffix, 'name' => 'Synthetic Destination']);
+        DB::table('empty_legs')->insert([
+            'provider_id' => $providerWithLeg->id,
+            'aircraft_id' => $aircraft->id,
+            'origin_airport_id' => $origin->id,
+            'destination_airport_id' => $destination->id,
+            'departure_at' => now()->addDay(),
+            'arrival_at' => now()->addDay()->addHours(2),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $this->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $providerWithLeg->id, 'reason' => 'Existing leg test'])->assertStatus(409);
+        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $providerWithLeg->id]);
+    }
+
+    public function test_audit_rows_record_actor_target_and_before_after_values(): void
+    {
+        $actor = $this->admin(910006);
+        $client = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT]);
+        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/accounts', ['user_id' => $client->id, 'reason' => 'Audit values test'])->assertCreated();
+
+        $entry = RegistroAuditoria::query()->where('module', 'empty_leg_test_access')->where('entity', 'empty_leg_test_account')->where('entity_id', $client->id)->firstOrFail();
+        $this->assertSame((int) $actor->id, (int) $entry->admin_user_id);
+        $this->assertSame((int) $client->id, (int) $entry->user_id);
+        $this->assertSame('authorized', $entry->action);
+        $this->assertSame('Audit values test', $entry->reason);
+        $this->assertNull($entry->old_values);
+        $this->assertSame(['active' => true, 'reason' => 'Audit values test'], $entry->new_values);
+    }
+}

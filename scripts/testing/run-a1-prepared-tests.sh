@@ -26,6 +26,7 @@ export DB_HOST=127.0.0.1
 export DB_PORT=55433
 export DB_DATABASE=skygroup_a1_charter_test_fresh
 export DB_USERNAME=skygroup_a1_test
+export PGPASSWORD="$DB_PASSWORD"
 export DB_PERSISTENT=false
 export DB_URL=
 export DATABASE_URL=
@@ -33,7 +34,7 @@ export EMPTY_LEG_CONCURRENCY_DATABASE=skygroup_a1_charter_test_fresh
 export EMPTY_LEG_CONCURRENCY_TCP_A1=1
 export EMPTY_LEG_CONCURRENCY_TEST=1
 
-expected_identity='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data'
+expected_identity='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data'
 read_identity() {
     psql -X -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
         "select current_database()||'|'||current_user||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||(select setting from pg_settings where name='data_directory')"
@@ -65,14 +66,6 @@ ledger_before="$(read_ledger)"
 schema_before="$(read_schema_fingerprint)"
 data_before="$(read_data_counts)"
 rows_before="$(read_rows_fingerprint)"
-
-db_password="$(awk -F: '$1=="127.0.0.1" && $2=="55433" && $3=="skygroup_a1_charter_test_fresh" && $4=="skygroup_a1_test" {print $5; exit}' "$HOME/.pgpass")"
-if [[ -z "$db_password" ]]; then
-    echo 'Blocked: exact A1 entry is missing from ~/.pgpass.' >&2
-    exit 4
-fi
-export DB_PASSWORD="$db_password"
-unset db_password
 
 set +e
 vendor/bin/phpunit --configuration=phpunit.a1-prepared.xml "$@"

@@ -10,6 +10,7 @@ use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegBooking;
 use App\Servicios\EmptyLegs\EmptyLegBookingService;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
 use App\Servicios\Reservas\IdempotencyService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -23,6 +24,7 @@ class EmptyLegBookingControlador extends ControladorBase
         private readonly EmptyLegBookingService $bookings,
         private readonly IdempotencyService $idempotency,
         private readonly EmptyLegContractService $contracts,
+        private readonly EmptyLegTestAuthorization $testAuthorization,
     ) {}
 
     public function store(CreateEmptyLegBookingRequest $request, int $leg): JsonResponse
@@ -72,10 +74,14 @@ class EmptyLegBookingControlador extends ControladorBase
 
     public function providerIndex(Request $request, int $leg): JsonResponse
     {
-        $result = EmptyLeg::query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403))->findOrFail($leg);
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification($providerId);
+        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized($providerId), 404);
+        $testScope = $classifiedTestProvider;
+        $result = EmptyLeg::query()->where('provider_id', $providerId)->where('is_test', $testScope)->findOrFail($leg);
 
         return $this->listing(
-            $this->bookings->query()->where('publication_id', $result->publication->id),
+            $this->bookings->query()->where('publication_id', $result->publication->id)->where('is_test', $testScope),
             now('UTC')->toImmutable()
         );
     }
@@ -83,9 +89,12 @@ class EmptyLegBookingControlador extends ControladorBase
     public function providerShow(Request $request, int $booking): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification($providerId);
+        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized($providerId), 404);
 
         return $this->detail($this->bookings->query()->whereHas('publication.emptyLeg', fn (Builder $query) => $query
-            ->where('provider_id', $providerId))->findOrFail($booking));
+            ->where('provider_id', $providerId)->where('is_test', $classifiedTestProvider))
+            ->where('is_test', $classifiedTestProvider)->findOrFail($booking));
     }
 
     public function adminIndex(Request $request): JsonResponse
@@ -98,7 +107,7 @@ class EmptyLegBookingControlador extends ControladorBase
             'created_to' => ['sometimes', 'date_format:Y-m-d', ...($request->has('created_from') ? ['after_or_equal:created_from'] : [])],
         ]);
         $now = now('UTC')->toImmutable();
-        $query = $this->bookings->query()
+        $query = $this->bookings->query()->where('is_test', false)
             ->when(isset($filters['provider_id']), fn (Builder $query) => $query->whereHas(
                 'publication.emptyLeg', fn (Builder $leg) => $leg->where('provider_id', $filters['provider_id'])
             ))
@@ -123,14 +132,14 @@ class EmptyLegBookingControlador extends ControladorBase
 
     public function adminShow(int $booking): JsonResponse
     {
-        $record = $this->bookings->query()->findOrFail($booking);
+        $record = $this->bookings->query()->where('is_test', false)->findOrFail($booking);
 
         return $this->detail($record, contractState: $this->contracts->adminState($record));
     }
 
     private function forClient(Request $request): Builder
     {
-        return $this->bookings->query()->where('client_id', $request->user()->id)->with('passengers');
+        return $this->bookings->queryForClient((int) $request->user()->id)->with('passengers');
     }
 
     private function listing(Builder $query, CarbonImmutable $now, bool $owner = false): JsonResponse

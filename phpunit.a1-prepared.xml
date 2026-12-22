@@ -15,6 +15,9 @@
             <file>tests/Feature/EmptyLegPaymentTest.php</file>
             <file>tests/Feature/EmptyLegBookingTest.php</file>
             <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>
+            <file>tests/Feature/EmptyLegTestAdministrationApiTest.php</file>
+            <file>tests/Feature/EmptyLegTestLiveIsolationApiTest.php</file>
+            <file>tests/Unit/EmptyLegTestSideEffectIsolationTest.php</file>
             <file>tests/Feature/EmptyLegOperationalE2ETest.php</file>
         </testsuite>
     </testsuites>

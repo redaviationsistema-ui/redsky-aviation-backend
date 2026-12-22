@@ -549,7 +549,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
                     if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
                         || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55433 || $identity->data_dir !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
+                        || (int) $identity->port !== 55433 || $identity->data_dir !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data') {
                         throw new \RuntimeException('Webhook worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -722,7 +722,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                         || $identity->usr !== 'skygroup_a1_test'
                         || $identity->host !== '127.0.0.1'
                         || (int) $identity->port !== 55433
-                        || $identity->data_dir !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
+                        || $identity->data_dir !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data') {
                         throw new \RuntimeException('Worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');

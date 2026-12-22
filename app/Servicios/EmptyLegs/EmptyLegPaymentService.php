@@ -33,7 +33,8 @@ class EmptyLegPaymentService
     {
         $booking = $this->ownedBooking($clientId, $bookingId);
         $now = now('UTC')->toImmutable();
-        $reasons = $this->readinessReasons();
+        $mode = $this->modeForBooking($booking);
+        $reasons = $this->readinessReasons($mode);
         $passengers = $booking->passengers;
         $completePassengers = $passengers->filter(fn ($passenger) => trim((string) $passenger->full_name) !== '')->count();
         $passengersComplete = $completePassengers === (int) $booking->quantity;
@@ -101,11 +102,12 @@ class EmptyLegPaymentService
             // Keep the financial summary available even when the operational switch is off.
             'payments_enabled' => (bool) config('empty_legs.payments_enabled'),
             'bookings_enabled' => (bool) config('empty_legs.bookings_enabled'),
+            'payment_mode' => $mode,
             'payments_available' => $actions !== [],
             // Keep Stripe's public configuration available for an existing attempt
             // even when a booking-level reason (such as payment_attempt_in_progress)
             // blocks creation of another PaymentIntent.
-            'stripe_publishable_key' => $this->clientPublishableKey($reasons, $active !== null),
+            'stripe_publishable_key' => $this->clientPublishableKey($mode, $reasons, $active !== null),
             'booking_status' => $booking->status->value,
             'financial_status' => $booking->financial_status->value,
             'currency' => $booking->currency,
@@ -126,17 +128,17 @@ class EmptyLegPaymentService
         ];
     }
 
-    private function clientPublishableKey(array $reasons, bool $hasActiveAttempt): ?string
+    private function clientPublishableKey(string $mode, array $reasons, bool $hasActiveAttempt): ?string
     {
         if ($reasons !== [] && ! $hasActiveAttempt) {
             return null;
         }
-        $secret = (string) config('services.stripe.secret');
-        $publishable = (string) config('services.stripe.publishable');
-        $mode = app()->environment('production') ? 'live' : 'test';
-        if (! preg_match('/^(sk|rk)_'.$mode.'_[A-Za-z0-9]+$/', $secret)
+        $secret = (string) config($mode === 'test' ? 'services.stripe.test_secret' : 'services.stripe.secret');
+        $publishable = (string) config($mode === 'test' ? 'services.stripe.test_publishable' : 'services.stripe.publishable');
+        $webhook = (string) config($mode === 'test' ? 'services.stripe.test_webhook_secret' : 'services.stripe.webhook_secret');
+        if (! preg_match('/^sk_'.$mode.'_[A-Za-z0-9]+$/', $secret)
             || ! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', $publishable)
-            || ! filled(config('services.stripe.webhook_secret'))) {
+            || ! filled($webhook)) {
             return null;
         }
 
@@ -151,12 +153,14 @@ class EmptyLegPaymentService
         }
 
         $owned = $this->ownedBooking($clientId, $bookingId);
+        $mode = $this->modeForBooking($owned);
         $keyHash = hash('sha256', $idempotencyKey);
         $fingerprint = hash('sha256', json_encode([$bookingId, $purpose->value], JSON_THROW_ON_ERROR));
 
         try {
-            $attempt = DB::transaction(function () use ($bookingId, $purpose, $keyHash, $fingerprint, $owned) {
+            $attempt = DB::transaction(function () use ($clientId, $bookingId, $purpose, $keyHash, $fingerprint, $owned, $mode) {
                 [$leg, $booking] = $this->lockBookingContext($owned);
+                app(EmptyLegTestAuthorization::class)->assertBookingScope($booking, $clientId, $mode === 'test');
 
                 $existing = EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)
                     ->where('idempotency_key_hash', $keyHash)->lockForUpdate()->first();
@@ -168,7 +172,7 @@ class EmptyLegPaymentService
                     return $existing;
                 }
 
-                $this->assertReady();
+                $this->assertReady($mode);
                 $activeAttempt = $booking->paymentAttempts()->whereIn('status', [
                     AttemptStatus::Creating->value, AttemptStatus::Pending->value,
                     AttemptStatus::RequiresAction->value, AttemptStatus::Processing->value,
@@ -183,7 +187,7 @@ class EmptyLegPaymentService
                     $this->fail(409, 'PAYMENT_NOT_AVAILABLE', implode(',', $availability['unavailable_reasons'] ?: ['purpose_not_available']));
                 }
 
-                $attempt = $booking->paymentAttempts()->create([
+            $attempt = $booking->paymentAttempts()->create([
                     'uuid' => (string) Str::uuid(),
                     'purpose' => $purpose,
                     'status' => AttemptStatus::Creating,
@@ -193,7 +197,9 @@ class EmptyLegPaymentService
                     'idempotency_key_hash' => $keyHash,
                     'request_fingerprint' => $fingerprint,
                     'stripe_idempotency_key' => 'empty-leg-payment-intent:'.$bookingId.':'.Str::uuid(),
-                    'livemode' => false,
+                    'livemode' => $mode === 'live',
+                    'stripe_mode' => $mode,
+                    'financial_scope' => $mode,
                 ]);
 
                 $booking->financial_status = FinancialStatus::Processing;
@@ -233,10 +239,11 @@ class EmptyLegPaymentService
     public function reconcile(int $clientId, int $bookingId, string $attemptUuid): array
     {
         $attempt = $this->getForClient($clientId, $bookingId, $attemptUuid);
+        $mode = $this->validatedAttemptMode($attempt);
         try {
             $intent = $attempt->stripe_payment_intent_id
-                ? $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id)
-                : $this->gateway->findPaymentIntent((string) $attempt->uuid);
+                ? $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id, $mode)
+                : $this->gateway->findPaymentIntent((string) $attempt->uuid, $mode);
         } catch (Throwable) {
             $this->fail(503, 'PAYMENT_RECONCILIATION_UNAVAILABLE', 'Stripe no está disponible para conciliar este intento.');
         }
@@ -258,19 +265,22 @@ class EmptyLegPaymentService
     {
         $booking = $this->ownedBooking($clientId, $bookingId);
         $attempt = $booking->paymentAttempts()->where('uuid', $attemptUuid)->firstOrFail();
-        abort_unless($attempt->stripe_payment_intent_id && ! $attempt->livemode, 404, 'payment_attempt_not_recoverable');
-        abort_unless(config('empty_legs.bookings_enabled') && config('empty_legs.payments_enabled')
-            && ! app()->environment('production'), 409, 'payment_recovery_disabled');
+        $mode = $this->validatedAttemptMode($attempt);
+        abort_unless($attempt->stripe_payment_intent_id, 404, 'payment_attempt_not_recoverable');
+        abort_unless($this->readinessReasons($mode) === [], 409, 'payment_recovery_disabled');
         abort_unless($attempt->status->value === 'requires_action', 409, 'payment_attempt_not_actionable');
         abort_unless(($booking->status->value === 'held' && $booking->expires_at?->isFuture())
             || ($attempt->purpose->value === 'balance' && $booking->status->value === 'confirmed'
                 && $booking->balance_due_at?->isFuture()), 409, 'booking_payment_window_expired');
 
-        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id);
-        abort_unless(($intent->livemode ?? true) === false
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, $mode);
+        abort_unless(($intent->livemode ?? true) === ($mode === 'live')
             && ($intent->metadata->domain ?? null) === 'empty_leg'
             && ($intent->metadata->booking_id ?? null) === (string) $booking->id
             && ($intent->metadata->payment_attempt_id ?? null) === (string) $attempt->uuid
+            && ($intent->metadata->purpose ?? null) === $attempt->purpose->value
+            && ($intent->metadata->payment_mode ?? null) === $mode
+            && ($intent->metadata->financial_scope ?? null) === $mode
             && (int) ($intent->amount ?? 0) === (int) $attempt->amount_requested_minor
             && strtoupper((string) ($intent->currency ?? '')) === strtoupper((string) $attempt->currency),
             409, 'stripe_payment_intent_mismatch');
@@ -283,6 +293,7 @@ class EmptyLegPaymentService
     public function ensureStripeIntent(EmptyLegPaymentAttempt $attempt): array
     {
         $attempt->refresh();
+        $mode = $this->validatedAttemptMode($attempt);
         if ($attempt->status === AttemptStatus::Succeeded) {
             return $this->attemptResponse($attempt);
         }
@@ -290,9 +301,9 @@ class EmptyLegPaymentService
         $expiredStripeKeyWithoutMatch = false;
         try {
             if ($attempt->stripe_payment_intent_id) {
-                $intent = $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id);
+                $intent = $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id, $mode);
             } elseif ($attempt->created_at && $attempt->created_at->lte(now('UTC')->subHours(23))) {
-                $intent = $this->gateway->findPaymentIntent((string) $attempt->uuid);
+                $intent = $this->gateway->findPaymentIntent((string) $attempt->uuid, $mode);
                 if (! $intent) {
                     $expiredStripeKeyWithoutMatch = true;
                 }
@@ -306,8 +317,10 @@ class EmptyLegPaymentService
                         'booking_id' => (string) $attempt->booking_id,
                         'payment_attempt_id' => (string) $attempt->uuid,
                         'purpose' => $attempt->purpose->value,
+                        'payment_mode' => $mode,
+                        'financial_scope' => $mode,
                     ],
-                ], (string) $attempt->stripe_idempotency_key);
+                ], (string) $attempt->stripe_idempotency_key, $mode);
             }
         } catch (Throwable $exception) {
             $uncertain = $exception instanceof ApiConnectionException
@@ -342,7 +355,7 @@ class EmptyLegPaymentService
         }
 
         $this->webhooks->applyIntent($intent, 'payment_intent.'.(string) ($intent->status ?? 'pending'), null,
-            (int) ($intent->created ?? now('UTC')->timestamp), 'create_response');
+            (int) ($intent->created ?? now('UTC')->timestamp), 'create_response', null, $mode === 'live');
 
         $fresh = EmptyLegPaymentAttempt::query()->with('refunds')->findOrFail($attempt->id);
         if (in_array($fresh->status, [AttemptStatus::Creating, AttemptStatus::Pending, AttemptStatus::RequiresAction, AttemptStatus::Processing], true)
@@ -379,20 +392,23 @@ class EmptyLegPaymentService
 
     public function ownedBooking(int $clientId, int $bookingId): EmptyLegBooking
     {
-        return EmptyLegBooking::query()->where('client_id', $clientId)->with([
+        $booking = EmptyLegBooking::query()->where('client_id', $clientId)->with([
             'passengers', 'publication.emptyLeg.aircraft', 'publication.emptyLeg.protection', 'paymentAttempts',
         ])->findOrFail($bookingId);
+        app(EmptyLegTestAuthorization::class)->assertBookingScope($booking, $clientId, (bool) $booking->is_test);
+
+        return $booking;
     }
 
-    public function readinessReasons(): array
+    public function readinessReasons(string $mode = 'live'): array
     {
+        if (! in_array($mode, ['test', 'live'], true)) return ['invalid_payment_mode'];
         $reasons = [];
         if (! config('empty_legs.payments_enabled')) {
             $reasons[] = 'payments_disabled';
         }
-        if (app()->environment('production') && ! config('empty_legs.live_payments_enabled')) {
-            $reasons[] = 'live_payments_not_enabled';
-        }
+        if ($mode === 'live' && ! config('empty_legs.live_payments_enabled')) $reasons[] = 'live_payments_not_enabled';
+        if ($mode === 'test' && ! config('empty_legs.test_payments_enabled')) $reasons[] = 'test_payments_disabled';
         if (! config('empty_legs.bookings_enabled')) {
             $reasons[] = 'bookings_disabled';
         }
@@ -407,14 +423,16 @@ class EmptyLegPaymentService
             && LocalFileEmptyLegPaymentGateway::enabledForCurrentTarget()
             && $this->gateway instanceof LocalFileEmptyLegPaymentGateway;
         if (! $localSimulator) {
-            $mode = app()->environment('production') ? 'live' : 'test';
-            if (! preg_match('/^(sk|rk)_'.$mode.'_[A-Za-z0-9]+$/', (string) config('services.stripe.secret'))) {
+            $secret = (string) config($mode === 'test' ? 'services.stripe.test_secret' : 'services.stripe.secret');
+            $publishable = (string) config($mode === 'test' ? 'services.stripe.test_publishable' : 'services.stripe.publishable');
+            $webhook = (string) config($mode === 'test' ? 'services.stripe.test_webhook_secret' : 'services.stripe.webhook_secret');
+            if (! preg_match('/^sk_'.$mode.'_[A-Za-z0-9]+$/', $secret)) {
                 $reasons[] = 'stripe_'.$mode.'_secret_required';
             }
-            if (! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', (string) config('services.stripe.publishable'))) {
+            if (! preg_match('/^pk_'.$mode.'_[A-Za-z0-9]+$/', $publishable)) {
                 $reasons[] = 'stripe_'.$mode.'_publishable_key_required';
             }
-            if (! filled(config('services.stripe.webhook_secret'))) {
+            if (! filled($webhook)) {
                 $reasons[] = 'stripe_webhook_secret_required';
             }
         }
@@ -434,9 +452,27 @@ class EmptyLegPaymentService
         return array_values(array_unique($reasons));
     }
 
-    private function assertReady(): void
+    private function modeForBooking(EmptyLegBooking $booking): string
     {
-        $reasons = $this->readinessReasons();
+        return (bool) $booking->is_test ? 'test' : 'live';
+    }
+
+    /** Historical attempts are intentionally not assigned a mode by inference. */
+    private function validatedAttemptMode(EmptyLegPaymentAttempt $attempt): string
+    {
+        $mode = (string) $attempt->stripe_mode;
+        abort_unless(in_array($mode, ['test', 'live'], true) && (string) $attempt->financial_scope === $mode,
+            409, 'payment_attempt_scope_unverified');
+        $bookingIsTest = (bool) $attempt->booking()->value('is_test');
+        abort_unless(($bookingIsTest ? 'test' : 'live') === $mode
+            && (bool) $attempt->livemode === ($mode === 'live'), 409, 'payment_attempt_scope_mismatch');
+
+        return $mode;
+    }
+
+    private function assertReady(string $mode): void
+    {
+        $reasons = $this->readinessReasons($mode);
         if ($reasons !== []) {
             $this->fail(503, 'EMPTY_LEG_PAYMENTS_UNAVAILABLE', 'Los pagos de Empty Legs no están disponibles.', ['reasons' => $reasons]);
         }
@@ -455,7 +491,8 @@ class EmptyLegPaymentService
 
     private function availabilityForLockedBooking(EmptyLegBooking $booking, EmptyLeg $leg): array
     {
-        $reasons = $this->readinessReasons();
+        $mode = $this->modeForBooking($booking);
+        $reasons = $this->readinessReasons($mode);
         $now = now('UTC')->toImmutable();
         if ($reasons !== []) {
             return ['actions' => [], 'unavailable_reasons' => $reasons];
@@ -511,6 +548,7 @@ class EmptyLegPaymentService
         return [
             'id' => $attempt->uuid,
             'purpose' => $attempt->purpose->value,
+            'payment_mode' => $attempt->stripe_mode,
             'status' => $attempt->status->value,
             'stripe_status' => $attempt->stripe_status,
             'currency' => $attempt->currency,

@@ -39,7 +39,7 @@ $tcpA1 = getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1';
 if (! $app->environment('testing') || $target->name !== $expectedDatabase
     || ($tcpA1 && ($target->name !== 'skygroup_a1_charter_test_fresh' || $target->user_name !== 'skygroup_a1_test'
         || $target->host !== '127.0.0.1' || (int) $target->port !== 55433
-        || $target->data_directory !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data' || $target->socket))
+        || $target->data_directory !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data' || $target->socket))
     || (! $tcpA1 && ! $target->socket)) {
     exit(2);
 }
@@ -58,10 +58,11 @@ if (getenv('EMPTY_LEG_PAYMENT_RACE_FAKE') === 'true') {
         'app.env' => 'testing',
         'empty_legs.bookings_enabled' => true,
         'empty_legs.payments_enabled' => true,
+        'empty_legs.live_payments_enabled' => true,
         'empty_legs.balance_due_days' => 30,
-        'services.stripe.secret' => 'sk_test_concurrencyfake',
-        'services.stripe.publishable' => 'pk_test_concurrencyfake',
-        'services.stripe.webhook_secret' => 'whsec_concurrency_fake',
+        'services.stripe.secret' => 'sk_live_concurrencyfake',
+        'services.stripe.publishable' => 'pk_live_concurrencyfake',
+        'services.stripe.webhook_secret' => 'whsec_live_concurrency_fake',
     ]);
     app()->instance(EmptyLegPaymentGateway::class, new ConcurrentFakeEmptyLegPaymentGateway);
     if (isset($input['financial_admin_user_id'])) {
@@ -131,11 +132,13 @@ if (isset($input['payment_event_attempt_uuid'])) {
         'amount' => (int) $attempt->amount_requested_minor,
         'amount_received' => (int) $attempt->amount_requested_minor,
         'currency' => strtolower((string) $attempt->currency),
-        'livemode' => false,
+        'livemode' => (bool) $attempt->livemode,
         'created' => now('UTC')->timestamp,
         'metadata' => (object) [
             'domain' => 'empty_leg', 'booking_id' => (string) $attempt->booking_id,
             'payment_attempt_id' => (string) $attempt->uuid, 'purpose' => $attempt->purpose->value,
+            'payment_mode' => (string) $attempt->stripe_mode,
+            'financial_scope' => (string) $attempt->financial_scope,
         ],
     ];
     app(EmptyLegPaymentWebhookService::class)->applyIntent(

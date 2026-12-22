@@ -16,6 +16,7 @@ class EmptyLegPaymentAttempt extends Model
         'amount_received_currency',
         'request_fingerprint', 'stripe_idempotency_key', 'stripe_status', 'failure_code',
         'livemode', 'stripe_created_at', 'paid_at', 'cancelled_at',
+        'stripe_mode', 'financial_scope',
     ];
 
     protected $dateFormat = 'Y-m-d H:i:sP';
@@ -28,6 +29,8 @@ class EmptyLegPaymentAttempt extends Model
             'amount_requested_minor' => 'integer',
             'amount_received_minor' => 'integer',
             'livemode' => 'boolean',
+            'stripe_mode' => 'string',
+            'financial_scope' => 'string',
             'stripe_created_at' => 'immutable_datetime',
             'paid_at' => 'immutable_datetime',
             'cancelled_at' => 'immutable_datetime',

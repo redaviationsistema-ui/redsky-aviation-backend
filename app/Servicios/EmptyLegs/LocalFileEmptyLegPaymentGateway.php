@@ -28,9 +28,9 @@ final class LocalFileEmptyLegPaymentGateway implements EmptyLegPaymentGateway
             && ! filled(env('DATABASE_URL'));
     }
 
-    public function createPaymentIntent(array $parameters, string $idempotencyKey): object
+    public function createPaymentIntent(array $parameters, string $idempotencyKey, string $mode): object
     {
-        return $this->mutate(function (array &$state) use ($parameters, $idempotencyKey): object {
+        return $this->mutate(function (array &$state) use ($parameters, $idempotencyKey, $mode): object {
             foreach ($state['intents'] as $intent) {
                 if (($intent['idempotency_key'] ?? null) === $idempotencyKey) {
                     return $this->object($intent['value']);
@@ -39,7 +39,7 @@ final class LocalFileEmptyLegPaymentGateway implements EmptyLegPaymentGateway
             $id = 'pi_local_'.bin2hex(random_bytes(12));
             $value = ['id' => $id, 'object' => 'payment_intent', 'status' => 'requires_payment_method',
                 'amount' => (int) $parameters['amount'], 'amount_received' => 0, 'currency' => strtolower((string) $parameters['currency']),
-                'livemode' => false, 'created' => now('UTC')->timestamp,
+                'livemode' => $mode === 'live', 'created' => now('UTC')->timestamp,
                 'metadata' => $parameters['metadata'], 'last_payment_error' => null];
             $state['intents'][] = ['idempotency_key' => $idempotencyKey, 'value' => $value];
 
@@ -47,48 +47,54 @@ final class LocalFileEmptyLegPaymentGateway implements EmptyLegPaymentGateway
         });
     }
 
-    public function retrievePaymentIntent(string $paymentIntentId): object
+    public function retrievePaymentIntent(string $paymentIntentId, string $mode): object
     {
-        return $this->find('intents', $paymentIntentId) ?? throw new RuntimeException('local_simulated_intent_not_found');
+        $intent = $this->find('intents', $paymentIntentId) ?? throw new RuntimeException('local_simulated_intent_not_found');
+        if ((bool) ($intent->livemode ?? false) !== ($mode === 'live')) throw new RuntimeException('local_simulated_intent_mode_mismatch');
+        return $intent;
     }
 
-    public function findPaymentIntent(string $attemptUuid): ?object
+    public function findPaymentIntent(string $attemptUuid, string $mode): ?object
     {
-        return $this->findByMetadata('intents', 'payment_attempt_id', $attemptUuid);
+        $intent = $this->findByMetadata('intents', 'payment_attempt_id', $attemptUuid);
+        return $intent && (bool) ($intent->livemode ?? false) === ($mode === 'live') ? $intent : null;
     }
 
-    public function createRefund(array $parameters, string $idempotencyKey): object
+    public function createRefund(array $parameters, string $idempotencyKey, string $mode): object
     {
-        return $this->mutate(function (array &$state) use ($parameters, $idempotencyKey): object {
+        return $this->mutate(function (array &$state) use ($parameters, $idempotencyKey, $mode): object {
             foreach ($state['refunds'] as $refund) {
                 if (($refund['idempotency_key'] ?? null) === $idempotencyKey) {
                     return $this->object($refund['value']);
                 }
             }
             $intent = $this->findIn($state, 'intents', (string) $parameters['payment_intent']);
-            if (! $intent) {
+            if (! $intent || (bool) ($intent['livemode'] ?? false) !== ($mode === 'live')) {
                 throw new RuntimeException('local_simulated_intent_not_found');
             }
             $value = ['id' => 're_local_'.bin2hex(random_bytes(12)), 'object' => 'refund', 'status' => 'succeeded',
                 'amount' => (int) $parameters['amount'], 'currency' => $intent['currency'], 'payment_intent' => $intent['id'],
-                'metadata' => $parameters['metadata'], 'failure_reason' => null];
+                'metadata' => $parameters['metadata'], 'failure_reason' => null, 'livemode' => $mode === 'live'];
             $state['refunds'][] = ['idempotency_key' => $idempotencyKey, 'value' => $value];
 
             return $this->object($value);
         });
     }
 
-    public function retrieveRefund(string $refundId): object
+    public function retrieveRefund(string $refundId, string $mode): object
     {
-        return $this->find('refunds', $refundId) ?? throw new RuntimeException('local_simulated_refund_not_found');
+        $refund = $this->find('refunds', $refundId) ?? throw new RuntimeException('local_simulated_refund_not_found');
+        if ((bool) ($refund->livemode ?? false) !== ($mode === 'live')) throw new RuntimeException('local_simulated_refund_mode_mismatch');
+        return $refund;
     }
 
-    public function findRefund(string $paymentIntentId, string $refundUuid): ?object
+    public function findRefund(string $paymentIntentId, string $refundUuid, string $mode): ?object
     {
-        return $this->mutate(function (array &$state) use ($paymentIntentId, $refundUuid): ?object {
+        return $this->mutate(function (array &$state) use ($paymentIntentId, $refundUuid, $mode): ?object {
             foreach ($state['refunds'] as $entry) {
                 $refund = $entry['value'];
-                if (($refund['payment_intent'] ?? null) === $paymentIntentId && ($refund['metadata']['empty_leg_refund_id'] ?? null) === $refundUuid) {
+                if (($refund['payment_intent'] ?? null) === $paymentIntentId && ($refund['metadata']['empty_leg_refund_id'] ?? null) === $refundUuid
+                    && (bool) ($refund['livemode'] ?? false) === ($mode === 'live')) {
                     return $this->object($refund);
                 }
             }

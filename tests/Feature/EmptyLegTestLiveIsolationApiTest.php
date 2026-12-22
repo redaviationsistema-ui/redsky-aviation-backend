@@ -1,0 +1,401 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enumeraciones\EmptyLegPublicationStatus;
+use App\Modelos\EmptyLegTestAccount;
+use App\Modelos\EmptyLegTestProvider;
+use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\EmptyLegOutboxEvent;
+use App\Modelos\EmptyLegNotificationDelivery;
+use App\Modelos\Notificacion;
+use App\Modelos\TokenApi;
+use App\Modelos\Usuario;
+use App\Servicios\EmptyLegs\EmptyLegNotificationDispatcher;
+use App\Servicios\EmptyLegs\EmptyLegNotificationPresenter;
+use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
+use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
+use App\Servicios\EmptyLegs\EmptyLegService;
+use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Tests\Support\EmptyLegBookingFixtures;
+use Tests\Support\FakeEmptyLegPaymentGateway;
+use Tests\TestCase;
+
+/** Uses the prepared A1 schema and never invokes Laravel migrations. */
+class EmptyLegTestLiveIsolationApiTest extends TestCase
+{
+    use DatabaseTransactions;
+    use EmptyLegBookingFixtures;
+
+    private FakeEmptyLegPaymentGateway $gateway;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        if (! Schema::hasTable('empty_leg_test_accounts') || ! Schema::hasTable('empty_leg_test_providers')) {
+            $this->markTestSkipped('The reviewed TEST isolation migration is not present in prepared A1.');
+        }
+        config(['empty_legs.bookings_enabled' => true, 'empty_legs.test_payments_enabled' => true,
+            'empty_legs.payments_enabled' => true, 'empty_legs.live_payments_enabled' => true,
+            'empty_legs.balance_due_days' => 30,
+            'services.stripe.secret' => 'sk_live_isolationfakeonly',
+            'services.stripe.publishable' => 'pk_live_isolationfakeonly',
+            'services.stripe.webhook_secret' => 'whsec_live_isolation_fake_only',
+            'services.stripe.test_secret' => 'sk_test_isolationfakeonly',
+            'services.stripe.test_publishable' => 'pk_test_isolationfakeonly',
+            'services.stripe.test_webhook_secret' => 'whsec_test_isolation_fake_only']);
+        $this->gateway = new FakeEmptyLegPaymentGateway;
+        $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);
+    }
+
+    private function publishedLive(): \App\Modelos\EmptyLeg
+    {
+        $leg = $this->leg();
+        return app(EmptyLegService::class)->transition($leg->provider_id, (int) $leg->id, EmptyLegPublicationStatus::Published, null);
+    }
+
+    private function publishedTest(): \App\Modelos\EmptyLeg
+    {
+        $provider = $this->provider();
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        EmptyLegTestProvider::query()->create(['provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'A1 synthetic fixture']);
+        $leg = $this->legForProvider($provider->id, true);
+        return app(EmptyLegService::class)->transition($provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, null);
+    }
+
+    private function legForProvider(int $providerId, bool $test): \App\Modelos\EmptyLeg
+    {
+        $provider = \App\Modelos\Proveedor::query()->findOrFail($providerId);
+        $origin = \App\Modelos\Aeropuerto::query()->create(['icao' => strtoupper(Str::random(4)), 'name' => 'TEST origin', 'latitude' => 19.43, 'longitude' => -99.07, 'status' => 'active']);
+        $destination = \App\Modelos\Aeropuerto::query()->create(['icao' => strtoupper(Str::random(4)), 'name' => 'TEST destination', 'latitude' => 20.53, 'longitude' => -103.31, 'status' => 'active']);
+        $aircraft = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $providerId, 'is_empty_leg_test' => $test, 'capacity' => 6, 'range_km' => 4000,
+            'registration' => 'XA-'.Str::upper(Str::random(8)), 'base_airport_id' => $origin->id,
+            'base_airport' => $origin->icao, 'approved_at' => now(), 'status' => 'active',
+        ]);
+        return app(EmptyLegService::class)->save($providerId, null, [
+            'aircraft_id' => $aircraft->id, 'origin_airport_id' => $origin->id, 'destination_airport_id' => $destination->id,
+            'departure_at' => now('UTC')->addDay()->toISOString(), 'arrival_at' => now('UTC')->addDay()->addHours(2)->toISOString(),
+            'booking_deadline_at' => now('UTC')->addHours(20)->toISOString(), 'offered_seats' => 3,
+            'price_per_seat_minor' => 245000, 'currency' => 'MXN', 'deposit_percent' => 50,
+        ]);
+    }
+
+    private function authorizeClient(Usuario $user, bool $active = true): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        EmptyLegTestAccount::query()->create(['user_id' => $user->id, 'authorized_by' => $admin->id, 'active' => $active, 'reason' => 'A1 synthetic fixture']);
+    }
+
+    public function test_live_catalog_and_direct_id_never_expose_test_publications(): void
+    {
+        $live = $this->publishedLive();
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->withToken(TokenApi::issue($client));
+
+        $this->getJson('/api/v1/client/empty-legs')->assertOk()->assertJsonFragment(['id' => $live->id])->assertJsonMissing(['id' => $test->id]);
+        $this->getJson('/api/v1/client/empty-legs/'.$test->id)->assertNotFound();
+        $this->getJson('/api/v1/admin/empty-legs')->assertForbidden();
+    }
+
+    public function test_active_test_client_gets_only_test_catalog_and_revocation_does_not_fall_through_to_live(): void
+    {
+        $live = $this->publishedLive();
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $token = TokenApi::issue($client);
+        $this->withToken($token);
+        $this->getJson('/api/v1/client/empty-legs')->assertOk()->assertJsonFragment(['id' => $test->id])->assertJsonMissing(['id' => $live->id]);
+        $this->getJson('/api/v1/client/empty-legs/'.$live->id)->assertNotFound();
+        EmptyLegTestAccount::query()->where('user_id', $client->id)->update(['active' => false]);
+        $this->getJson('/api/v1/client/empty-legs/'.$test->id)->assertNotFound();
+        $this->getJson('/api/v1/client/empty-legs/'.$live->id)->assertNotFound();
+    }
+
+    public function test_test_hold_is_marked_test_and_cannot_be_opened_or_mutated_after_revocation(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $response = $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-test-scope-'.Str::uuid()])->assertCreated();
+        $bookingId = (int) $response->json('booking.id');
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true]);
+
+        $outbox = EmptyLegOutboxEvent::query()->where('aggregate_type', 'booking')->where('aggregate_id', $bookingId)->firstOrFail();
+        $presenter = $this->createMock(EmptyLegNotificationPresenter::class);
+        $presenter->expects($this->never())->method('present');
+        $firebase = $this->createMock(FirebaseCloudMessagingGateway::class);
+        $firebase->expects($this->never())->method('send');
+        self::assertSame('test_suppressed', (new EmptyLegNotificationDispatcher($presenter, $firebase))->dispatch($outbox));
+        $this->assertDatabaseMissing('empty_leg_notification_deliveries', ['event_uuid' => $outbox->event_uuid]);
+        $this->assertDatabaseMissing('notifications', ['type' => $outbox->event_type, 'user_id' => $client->id]);
+
+        $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers',
+            ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+
+        $this->getJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-availability')
+            ->assertOk()->assertJsonPath('availability.payments_available', true)
+            ->assertJsonPath('availability.payment_mode', 'test')
+            ->assertJsonPath('availability.stripe_publishable_key', 'pk_test_isolationfakeonly');
+        $created = $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'test-payment-'.Str::uuid()])
+            ->assertCreated()->assertJsonPath('payment.payment_mode', 'test');
+        $attempt = \App\Modelos\EmptyLegPaymentAttempt::query()->where('uuid', $created->json('payment.id'))->firstOrFail();
+        $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id, 'stripe_mode' => 'test',
+            'financial_scope' => 'test', 'livemode' => false]);
+        $this->getJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/contract')->assertOk()
+            ->assertJsonPath('contract_state.actions.generate', false)->assertJsonFragment(['test_booking_contracts_disabled']);
+        $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/contract/generate', [], ['Idempotency-Key' => 'test-no-contract-'.Str::uuid()])->assertStatus(409);
+        $this->assertDatabaseMissing('empty_leg_contracts', ['empty_leg_booking_id' => $bookingId]);
+
+        EmptyLegTestAccount::query()->where('user_id', $client->id)->update(['active' => false]);
+        $this->getJson('/api/v1/client/empty-leg-bookings/'.$bookingId)->assertNotFound();
+        $this->getJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/contract')->assertNotFound();
+        $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/cancel', ['reason' => 'Test'])->assertNotFound();
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'status' => 'held']);
+    }
+
+    public function test_live_client_and_test_client_cannot_create_cross_scope_bookings(): void
+    {
+        $live = $this->publishedLive();
+        $test = $this->publishedTest();
+        $liveClient = $this->client();
+        $this->withToken(TokenApi::issue($liveClient));
+        $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-live-cross-'.Str::uuid()])->assertNotFound();
+
+        $testClient = $this->client();
+        $this->authorizeClient($testClient);
+        $this->withToken(TokenApi::issue($testClient));
+        $this->postJson('/api/v1/client/empty-legs/'.$live->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-test-cross-'.Str::uuid()])->assertNotFound();
+        $before = app(\App\Servicios\EmptyLegs\EmptyLegInventory::class)->snapshot($live->publication, now('UTC')->toImmutable());
+        $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-test-own-'.Str::uuid()])->assertCreated();
+        $after = app(\App\Servicios\EmptyLegs\EmptyLegInventory::class)->snapshot($live->publication, now('UTC')->toImmutable());
+        self::assertSame($before['available_seats'], $after['available_seats']);
+    }
+
+    public function test_authorized_test_booking_passenger_update_and_cancel_remain_in_test_scope(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1], ['Idempotency-Key' => 'a1-test-life-'.Str::uuid()])
+            ->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])
+            ->assertOk()->assertJsonPath('booking.passengers.0.full_name', 'Synthetic Passenger');
+        $this->postJson($path.'/cancel', ['reason' => 'Synthetic lifecycle test'])->assertOk()->assertJsonPath('booking.status', 'cancelled');
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'status' => 'cancelled']);
+    }
+
+    public function test_test_deposit_and_balance_settle_only_the_synthetic_booking(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-test-settlement-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+
+        $depositKey = 'test-deposit-'.Str::uuid();
+        $deposit = $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $depositKey])
+            ->assertCreated()->json('payment');
+        $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $depositKey])
+            ->assertCreated()->assertJsonPath('payment.id', $deposit['id']);
+        $this->assertSame('test', $deposit['payment_mode']);
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $deposit['id'])->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'test');
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', 'evt_test_deposit_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, false);
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'status' => 'confirmed',
+            'financial_status' => 'partially_paid']);
+
+        $balance = $this->postJson($path.'/payment-intents', ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $this->assertSame('test', $balance['payment_mode']);
+        $balanceAttempt = EmptyLegPaymentAttempt::query()->where('uuid', $balance['id'])->firstOrFail();
+        $balanceIntent = $this->gateway->retrievePaymentIntent((string) $balanceAttempt->stripe_payment_intent_id, 'test');
+        $balanceIntent->status = 'succeeded';
+        $balanceIntent->amount_received = $balanceIntent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($balanceIntent, 'payment_intent.succeeded', 'evt_test_balance_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, false);
+
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'financial_status' => 'paid']);
+        $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('reservations', 0);
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
+        $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-summary')->assertOk()
+            ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.MXN.received_minor', 0);
+    }
+
+    public function test_test_switch_and_credentials_fail_closed_and_revoked_account_cannot_start_payment(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-test-switch-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+
+        config(['empty_legs.test_payments_enabled' => false]);
+        $availability = $this->getJson($path.'/payment-availability');
+        $this->assertSame(200, $availability->status(), json_encode($availability->json()));
+        $availability->assertJsonPath('availability.payments_available', false)
+            ->assertJsonPath('availability.actions', [])->assertJsonPath('availability.stripe_publishable_key', null)
+            ->assertJsonFragment(['test_payments_disabled']);
+        $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'test-off-'.Str::uuid()])->assertServiceUnavailable();
+        config(['empty_legs.test_payments_enabled' => true, 'services.stripe.test_secret' => '', 'services.stripe.test_publishable' => '']);
+        $this->getJson($path.'/payment-availability')->assertOk()->assertJsonPath('availability.actions', [])
+            ->assertJsonPath('availability.stripe_publishable_key', null)
+            ->assertJsonPath('availability.unavailable_reasons', ['stripe_test_secret_required', 'stripe_test_publishable_key_required']);
+        config(['services.stripe.test_secret' => 'sk_live_wrong_mode', 'services.stripe.test_publishable' => 'pk_live_wrong_mode']);
+        $this->getJson($path.'/payment-availability')->assertOk()->assertJsonPath('availability.actions', [])
+            ->assertJsonPath('availability.unavailable_reasons', ['stripe_test_secret_required', 'stripe_test_publishable_key_required']);
+
+        config(['services.stripe.test_secret' => 'sk_test_isolationfakeonly', 'services.stripe.test_publishable' => 'pk_test_isolationfakeonly']);
+        EmptyLegTestAccount::query()->where('user_id', $client->id)->update(['active' => false]);
+        $this->getJson($path.'/payment-availability')->assertNotFound();
+        $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'test-revoked-'.Str::uuid()])->assertNotFound();
+        $this->assertDatabaseMissing('empty_leg_payment_attempts', ['booking_id' => $bookingId]);
+    }
+
+    public function test_cross_mode_webhooks_are_recorded_for_review_without_settling(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-test-cross-webhook-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+        $created = $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'test-cross-webhook-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['id'])->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'test');
+        $intent->livemode = true;
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', 'evt_test_as_live_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, true);
+        $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id,
+            'stripe_mode' => 'test', 'financial_scope' => 'test', 'amount_received_minor' => 0]);
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'paid_minor' => 0]);
+    }
+
+    public function test_test_webhook_cannot_settle_a_live_attempt(): void
+    {
+        $live = $this->publishedLive();
+        $client = $this->client();
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$live->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-live-cross-webhook-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Live Passenger']]])->assertOk();
+        $created = $this->postJson($path.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'live-cross-webhook-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['id'])->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'live');
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', 'evt_test_into_live_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, false);
+        $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id, 'stripe_mode' => 'live',
+            'financial_scope' => 'live', 'status' => 'requires_action', 'amount_received_minor' => 0]);
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => false, 'paid_minor' => 0]);
+    }
+
+    public function test_test_refund_uses_only_the_test_gateway_and_keeps_charter_tables_untouched(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-test-refund-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+        $created = $this->postJson($path.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'test-refund-payment-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['id'])->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'test');
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', 'evt_test_refund_paid_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, false);
+
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
+        $this->withToken(TokenApi::issue($admin))->postJson('/api/v1/admin/empty-leg-payments/'.$created['id'].'/refunds',
+            ['amount_minor' => (int) $created['amount_requested_minor'], 'reason' => 'Cancelación de prueba autorizada'],
+            ['Idempotency-Key' => 'test-refund-request-'.Str::uuid()])->assertStatus(202)->assertJsonPath('refund.status', 'succeeded');
+        $this->assertDatabaseHas('empty_leg_refunds', ['payment_attempt_id' => $attempt->id, 'status' => 'succeeded']);
+        $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id, 'stripe_mode' => 'test', 'financial_scope' => 'test', 'livemode' => false]);
+        $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('reservations', 0);
+    }
+
+    public function test_signed_test_webhook_settles_only_its_test_attempt(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-test-signed-webhook-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+        $created = $this->postJson($path.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'test-signed-webhook-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['id'])->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'test');
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        $payload = json_encode(['id' => 'evt_test_signed_'.Str::uuid(), 'object' => 'event', 'created' => now('UTC')->timestamp,
+            'livemode' => false, 'type' => 'payment_intent.succeeded', 'data' => ['object' => $intent]], JSON_THROW_ON_ERROR);
+        $timestamp = now('UTC')->timestamp;
+        $signature = 't='.$timestamp.',v1='.hash_hmac('sha256', $timestamp.'.'.$payload, 'whsec_test_isolation_fake_only');
+        $this->call('POST', '/api/v1/webhooks/stripe', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_STRIPE_SIGNATURE' => $signature,
+        ], $payload)->assertOk();
+        $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id, 'status' => 'succeeded',
+            'stripe_mode' => 'test', 'financial_scope' => 'test', 'livemode' => false]);
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'financial_status' => 'paid']);
+        $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('reservations', 0);
+    }
+
+    public function test_public_aircraft_preview_excludes_synthetic_aircraft(): void
+    {
+        $test = $this->publishedTest();
+        $registration = (string) $test->aircraft->registration;
+        $this->getJson('/api/v1/public/aircraft-preview')->assertOk()->assertJsonMissing(['registration' => $registration]);
+    }
+
+    public function test_test_provider_cannot_read_another_provider_test_leg_or_continue_after_revocation(): void
+    {
+        $first = $this->publishedTest();
+        $second = $this->publishedTest();
+        $provider = $first->provider;
+        $this->withToken(TokenApi::issue($provider->user));
+        $this->getJson('/api/v1/operator/empty-legs')->assertOk()->assertJsonFragment(['id' => $first->id])->assertJsonMissing(['id' => $second->id]);
+        $this->getJson('/api/v1/operator/empty-legs/'.$second->id)->assertNotFound();
+        $this->getJson('/api/v1/operator/empty-legs/'.$first->id.'/financial-summary')->assertNotFound();
+
+        EmptyLegTestProvider::query()->where('provider_id', $provider->id)->update(['active' => false]);
+        $this->getJson('/api/v1/operator/empty-legs/'.$first->id)->assertNotFound();
+        $this->postJson('/api/v1/operator/empty-legs/'.$first->id.'/archive')->assertNotFound();
+    }
+}

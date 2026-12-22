@@ -31,6 +31,7 @@ class EmptyLegBooking extends Model
             'paid_minor' => 'integer',
             'refunded_minor' => 'integer',
             'balance_due_at' => 'immutable_datetime',
+            'is_test' => 'boolean',
         ];
     }
 

@@ -32,9 +32,11 @@ class EmptyLegFinancialControlador extends ControladorBase
     public function providerLegSummary(Request $request, int $leg): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        abort_unless(EmptyLeg::query()->where('provider_id', $providerId)->whereKey($leg)->exists(), 404);
+        abort_if(app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerHasTestClassification((int) $providerId), 404);
+        abort_unless(EmptyLeg::query()->where('provider_id', $providerId)->where('is_test', false)->whereKey($leg)->exists(), 404);
 
-        return $this->ok(['currencies' => $this->summary(EmptyLegBooking::query()->whereHas('publication', fn ($q) => $q->where('empty_leg_id', $leg)))]);
+        return $this->ok(['currencies' => $this->summary(EmptyLegBooking::query()->where('is_test', false)
+            ->whereHas('publication', fn ($q) => $q->where('empty_leg_id', $leg)->where('is_test', false)))]);
     }
 
     public function providerPayments(Request $request, int $booking): JsonResponse
@@ -57,14 +59,14 @@ class EmptyLegFinancialControlador extends ControladorBase
     public function adminSummary(): JsonResponse
     {
         return $this->ok(['scope' => 'all bookings, including expired and cancelled; amounts in minor units; no provider payout implication',
-            'currencies' => $this->summary(EmptyLegBooking::query(), true)]);
+            'currencies' => $this->summary(EmptyLegBooking::query()->where('is_test', false), true)]);
     }
 
     public function adminPayments(Request $request): JsonResponse
     {
         $filters = $request->validate($this->filterRules());
         $query = EmptyLegPaymentAttempt::query()->with(['booking.publication.emptyLeg'])
-            ->whereHas('booking', fn ($q) => $this->applyBookingFilters($q, $filters));
+            ->whereHas('booking', fn ($q) => $this->applyBookingFilters($q->where('is_test', false), $filters));
         if (isset($filters['purpose'])) {
             $query->where('purpose', $filters['purpose']);
         }
@@ -83,7 +85,7 @@ class EmptyLegFinancialControlador extends ControladorBase
 
     public function adminPayment(string $payment): JsonResponse
     {
-        $p = EmptyLegPaymentAttempt::query()->with('refunds')->where('uuid', $payment)->firstOrFail();
+        $p = EmptyLegPaymentAttempt::query()->with('refunds')->where('uuid', $payment)->whereHas('booking', fn ($q) => $q->where('is_test', false))->firstOrFail();
 
         return $this->ok(['payment' => $this->paymentDto($p)]);
     }
@@ -92,7 +94,7 @@ class EmptyLegFinancialControlador extends ControladorBase
     {
         $filters = $request->validate($this->filterRules() + ['refund_status' => ['sometimes', Rule::in(['pending', 'processing', 'succeeded', 'failed'])], 'refund_from' => ['sometimes', 'date'], 'refund_to' => ['sometimes', 'date'], 'exception_status' => ['sometimes', Rule::in(['open', 'resolved'])], 'exception_type' => ['sometimes', 'string', 'max:40']]);
         $query = EmptyLegRefund::query()->with(['attempt', 'booking.publication.emptyLeg'])
-            ->whereHas('booking', fn ($q) => $this->applyBookingFilters($q, $filters));
+            ->whereHas('booking', fn ($q) => $this->applyBookingFilters($q->where('is_test', false), $filters));
         if (isset($filters['purpose'])) {
             $query->whereHas('attempt', fn ($q) => $q->where('purpose', $filters['purpose']));
         }
@@ -179,7 +181,7 @@ class EmptyLegFinancialControlador extends ControladorBase
     {
         $row = DB::table('charter_payment_exceptions')->where('id', $exception)->first();
         abort_unless($row, 404);
-        $remote = $this->gateway->retrievePaymentIntent((string) $row->stripe_payment_intent_id);
+        $remote = $this->gateway->retrievePaymentIntent((string) $row->stripe_payment_intent_id, 'live');
         $verified = ($remote->status ?? null) === 'succeeded'
             && (int) ($remote->amount_received ?? 0) === (int) $row->amount_minor
             && strtoupper((string) ($remote->currency ?? '')) === strtoupper((string) $row->currency);
@@ -206,6 +208,8 @@ class EmptyLegFinancialControlador extends ControladorBase
             $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $payment)->firstOrFail();
             $booking = EmptyLegBooking::query()->lockForUpdate()->findOrFail($attempt->booking_id);
             $attempt = EmptyLegPaymentAttempt::query()->whereKey($attempt->id)->lockForUpdate()->firstOrFail();
+            $mode = $this->validatedAttemptMode($attempt, $booking);
+            abort_unless($mode !== 'test' || (bool) config('empty_legs.test_payments_enabled'), 409, 'test_refunds_disabled');
             $existing = EmptyLegRefund::query()->where('request_idempotency_hash', $hash)->first();
             if ($existing) {
                 abort_unless((int) $existing->payment_attempt_id === (int) $attempt->id
@@ -215,7 +219,7 @@ class EmptyLegFinancialControlador extends ControladorBase
                 return $existing;
             }
             abort_unless($attempt->status->value === 'succeeded' && $attempt->stripe_payment_intent_id
-                && ! $attempt->livemode && (int) $attempt->amount_received_minor > 0, 409, 'payment_not_refundable');
+                && (bool) $attempt->livemode === ($mode === 'live') && (int) $attempt->amount_received_minor > 0, 409, 'payment_not_refundable');
             abort_unless(strtoupper((string) $attempt->amount_received_currency) === strtoupper((string) $attempt->currency), 409, 'payment_currency_unverified');
             $used = (int) $attempt->refunds()->whereIn('status', ['succeeded', 'pending', 'processing', 'failed'])->sum('amount_minor');
             abort_if($used + (int) $data['amount_minor'] > (int) $attempt->amount_received_minor, 422, 'refund_exceeds_available_amount');
@@ -244,10 +248,11 @@ class EmptyLegFinancialControlador extends ControladorBase
     public function reconcilePayment(Request $request, string $payment): JsonResponse
     {
         $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $payment)->firstOrFail();
+        $mode = $this->validatedAttemptMode($attempt, $attempt->booking);
         $before = $attempt->only(['status', 'amount_received_minor', 'amount_received_currency']);
         $intent = $attempt->stripe_payment_intent_id
-            ? $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id)
-            : $this->gateway->findPaymentIntent((string) $attempt->uuid);
+            ? $this->gateway->retrievePaymentIntent($attempt->stripe_payment_intent_id, $mode)
+            : $this->gateway->findPaymentIntent((string) $attempt->uuid, $mode);
         if (! $intent) {
             EmptyLegPaymentReconciliation::query()->create(['payment_attempt_id' => $attempt->id, 'stripe_event_type' => 'admin.reconcile',
                 'source' => 'admin', 'status' => 'review_required', 'outcome_code' => 'remote_payment_intent_not_found', 'processed_at' => now('UTC')]);
@@ -255,7 +260,7 @@ class EmptyLegFinancialControlador extends ControladorBase
 
             return $this->ok(['outcome' => 'not_found', 'payment' => $this->paymentDto($attempt->fresh())]);
         }
-        $this->webhooks->applyIntent($intent, 'admin.reconcile', null, (int) ($intent->created ?? now('UTC')->timestamp), 'admin_reconcile');
+        $this->webhooks->applyIntent($intent, 'admin.reconcile', null, (int) ($intent->created ?? now('UTC')->timestamp), 'admin_reconcile', null, $mode === 'live');
         $attempt->refresh();
         $this->audit($request, 'payment.reconciled', $attempt, $attempt->booking, $attempt, $before, $attempt->only(['status', 'amount_received_minor', 'amount_received_currency']), 'Admin reconciliation');
 
@@ -265,9 +270,10 @@ class EmptyLegFinancialControlador extends ControladorBase
     public function reconcileRefund(Request $request, string $refund): JsonResponse
     {
         $row = EmptyLegRefund::query()->with('attempt')->where('uuid', $refund)->firstOrFail();
+        $mode = $this->validatedAttemptMode($row->attempt, $row->booking);
         $before = $row->only(['status', 'stripe_refund_id', 'amount_minor']);
-        $remote = $row->stripe_refund_id ? $this->gateway->retrieveRefund($row->stripe_refund_id)
-            : $this->gateway->findRefund((string) $row->attempt->stripe_payment_intent_id, (string) $row->uuid);
+        $remote = $row->stripe_refund_id ? $this->gateway->retrieveRefund($row->stripe_refund_id, $mode)
+            : $this->gateway->findRefund((string) $row->attempt->stripe_payment_intent_id, (string) $row->uuid, $mode);
         if (! $remote) {
             EmptyLegFinancialException::query()->updateOrCreate(['payment_attempt_id' => $row->payment_attempt_id, 'exception_type' => 'refund_reconciliation'],
                 ['booking_id' => $row->booking_id, 'stripe_payment_intent_id' => $row->attempt->stripe_payment_intent_id, 'status' => 'open',
@@ -275,7 +281,7 @@ class EmptyLegFinancialControlador extends ControladorBase
             EmptyLegBooking::query()->whereKey($row->booking_id)->update(['financial_status' => 'review_required']);
             $outcome = 'not_found_review_required';
         } else {
-            $this->webhooks->applyRefund($remote, null, 'admin.refund_reconcile', 'admin_reconcile');
+            $this->webhooks->applyRefund($remote, null, 'admin.refund_reconcile', 'admin_reconcile', null, $mode === 'live');
             $row->refresh();
             $outcome = 'reconciled';
         }
@@ -308,7 +314,20 @@ class EmptyLegFinancialControlador extends ControladorBase
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
 
-        return EmptyLegBooking::query()->whereHas('publication.emptyLeg', fn ($q) => $q->where('provider_id', $providerId));
+        return EmptyLegBooking::query()->where('is_test', false)
+            ->whereHas('publication.emptyLeg', fn ($q) => $q->where('provider_id', $providerId)->where('is_test', false));
+    }
+
+    private function validatedAttemptMode(EmptyLegPaymentAttempt $attempt, ?EmptyLegBooking $booking = null): string
+    {
+        $booking ??= $attempt->booking;
+        $mode = (string) $attempt->stripe_mode;
+        abort_unless(in_array($mode, ['test', 'live'], true) && (string) $attempt->financial_scope === $mode,
+            409, 'payment_attempt_scope_unverified');
+        abort_unless($booking && ((bool) $booking->is_test ? 'test' : 'live') === $mode
+            && (bool) $attempt->livemode === ($mode === 'live'), 409, 'payment_attempt_scope_mismatch');
+
+        return $mode;
     }
 
     private function summary(Builder $bookings, bool $includeUnlinkedExceptions = false): array

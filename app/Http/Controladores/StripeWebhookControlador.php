@@ -49,6 +49,10 @@ class StripeWebhookControlador extends ControladorBase
 
     private ?string $currentWebhookPayloadHash = null;
 
+    private ?string $currentWebhookMode = null;
+
+    private ?bool $currentWebhookLivemode = null;
+
     public function __construct(
         ?AircraftAvailabilityService $aircraftAvailabilityService = null,
         ?FlightMembershipService $flightMembershipService = null,
@@ -65,21 +69,37 @@ class StripeWebhookControlador extends ControladorBase
     {
         $payload = $request->getContent();
         $signature = (string) $request->header('Stripe-Signature');
-        $secret = (string) config('services.stripe.webhook_secret');
+        $secrets = [
+            'live' => (string) config('services.stripe.webhook_secret'),
+            'test' => (string) config('services.stripe.test_webhook_secret'),
+        ];
 
         Log::info('Stripe webhook recibido.', [
             'has_signature' => $signature !== '',
-            'secret_configured' => $secret !== '',
+            'live_secret_configured' => $secrets['live'] !== '',
+            'test_secret_configured' => $secrets['test'] !== '',
             'payload_length' => strlen($payload),
         ]);
 
-        try {
-            $event = Webhook::constructEvent($payload, $signature, $secret);
-        } catch (Throwable $exception) {
+        $event = null;
+        $verifiedMode = null;
+        $lastVerificationError = null;
+        foreach ($secrets as $mode => $secret) {
+            if ($secret === '') continue;
+            try {
+                $event = Webhook::constructEvent($payload, $signature, $secret);
+                $verifiedMode = $mode;
+                break;
+            } catch (Throwable $exception) {
+                $lastVerificationError = $exception;
+            }
+        }
+        if ($event === null || $verifiedMode === null) {
             Log::warning('Stripe webhook invalido.', [
-                'message' => $exception->getMessage(),
+                'message' => $lastVerificationError?->getMessage() ?? 'No webhook signing secret configured.',
                 'has_signature' => $signature !== '',
-                'secret_configured' => $secret !== '',
+                'live_secret_configured' => $secrets['live'] !== '',
+                'test_secret_configured' => $secrets['test'] !== '',
             ]);
             $this->writeAuditEntry(
                 null,
@@ -89,8 +109,8 @@ class StripeWebhookControlador extends ControladorBase
                 ['new_values' => [
                     'result' => 'rejected',
                     'has_signature' => $signature !== '',
-                    'secret_configured' => $secret !== '',
-                    'error' => $exception->getMessage(),
+                    'live_secret_configured' => $secrets['live'] !== '',
+                    'test_secret_configured' => $secrets['test'] !== '',
                 ]],
                 $request->ip(),
                 $request->userAgent(),
@@ -100,6 +120,18 @@ class StripeWebhookControlador extends ControladorBase
                 'success' => false,
                 'message' => 'Webhook invalido',
             ], 400);
+        }
+
+        $eventLivemode = isset($event->livemode) ? (bool) $event->livemode : ($verifiedMode === 'live');
+        if ($eventLivemode !== ($verifiedMode === 'live')) {
+            Log::warning('Stripe webhook mode mismatch.', ['event_id' => $event->id ?? null, 'verified_mode' => $verifiedMode]);
+            return response()->json(['success' => false, 'message' => 'Webhook mode mismatch'], 400);
+        }
+        if ($verifiedMode === 'test' && ! $this->isEmptyLegTestEvent($event)) {
+            Log::info('Stripe TEST webhook ignored outside Empty Legs.', [
+                'event_id' => $event->id ?? null, 'event_type' => $event->type ?? null,
+            ]);
+            return response()->json(['success' => true, 'received' => true, 'ignored' => true]);
         }
 
         Log::info('Stripe webhook validado.', [
@@ -113,6 +145,8 @@ class StripeWebhookControlador extends ControladorBase
         $this->currentWebhookUserAgent = $request->userAgent();
         $this->currentWebhookEventCreatedAt = (int) $event->created;
         $this->currentWebhookPayloadHash = hash('sha256', $payload);
+        $this->currentWebhookMode = $verifiedMode;
+        $this->currentWebhookLivemode = $eventLivemode;
 
         $stripeCreatedAtUtc = Carbon::createFromTimestamp((int) $event->created)->utc();
         $stripeCreatedAtLocal = $stripeCreatedAtUtc->copy()->setTimezone(config('app.timezone', 'UTC'));
@@ -183,11 +217,39 @@ class StripeWebhookControlador extends ControladorBase
 
     private function dispatchCharterOr(callable $fallback, string $eventType, object $object): void
     {
+        if ($this->currentWebhookMode === 'test') {
+            $fallback();
+            return;
+        }
         if (app(\App\Servicios\Pagos\CharterPaymentWebhookService::class)
             ->handle($eventType, $object, $this->currentWebhookEventId)) {
             return;
         }
         $fallback();
+    }
+
+    private function isEmptyLegTestEvent(object $event): bool
+    {
+        $type = (string) ($event->type ?? '');
+        $object = $event->data->object ?? null;
+        if (! is_object($object)) return false;
+        $metadata = $this->extractMetadata($object);
+
+        if (str_starts_with($type, 'payment_intent.') && ($metadata['domain'] ?? null) === 'empty_leg') {
+            return true;
+        }
+        if (in_array($type, ['refund.updated', 'refund.failed'], true)
+            && ($metadata['domain'] ?? null) === 'empty_leg' && filled($metadata['empty_leg_refund_id'] ?? null)) {
+            return true;
+        }
+        if ($type === 'charge.refunded') {
+            $paymentIntentId = trim((string) ($object->payment_intent ?? ''));
+            return $paymentIntentId !== '' && \App\Modelos\EmptyLegPaymentAttempt::query()
+                ->where('stripe_payment_intent_id', $paymentIntentId)
+                ->where('stripe_mode', 'test')->where('financial_scope', 'test')->exists();
+        }
+
+        return false;
     }
 
     private function handleCheckoutCompleted(object $session): void
@@ -564,7 +626,7 @@ class StripeWebhookControlador extends ControladorBase
         if (($metadata['domain'] ?? null) === 'empty_leg') {
             app(EmptyLegPaymentWebhookService::class)->applyIntent(
                 $paymentIntent, 'payment_intent.succeeded', $this->currentWebhookEventId,
-                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
             );
 
             return;
@@ -832,7 +894,7 @@ class StripeWebhookControlador extends ControladorBase
         if (($metadata['domain'] ?? null) === 'empty_leg') {
             app(EmptyLegPaymentWebhookService::class)->applyIntent(
                 $paymentIntent, 'payment_intent.payment_failed', $this->currentWebhookEventId,
-                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
             );
 
             return;
@@ -900,7 +962,7 @@ class StripeWebhookControlador extends ControladorBase
         if (($metadata['domain'] ?? null) === 'empty_leg') {
             app(EmptyLegPaymentWebhookService::class)->applyIntent(
                 $paymentIntent, 'payment_intent.canceled', $this->currentWebhookEventId,
-                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+                $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
             );
 
             return;
@@ -925,7 +987,7 @@ class StripeWebhookControlador extends ControladorBase
     {
         if (app(EmptyLegPaymentWebhookService::class)->applyChargeRefunded(
             $charge, $this->currentWebhookEventId, $this->currentWebhookEventType ?? 'charge.refunded',
-            $this->currentWebhookPayloadHash,
+            $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
         )) {
             return;
         }
@@ -978,14 +1040,14 @@ class StripeWebhookControlador extends ControladorBase
 
         app(EmptyLegPaymentWebhookService::class)->applyIntent(
             $paymentIntent, $eventType, $this->currentWebhookEventId,
-            $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash,
+            $this->currentWebhookEventCreatedAt, 'webhook', $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
         );
     }
 
     private function handleRefundUpdated(object $refund, string $eventType): void
     {
         app(EmptyLegPaymentWebhookService::class)->applyRefund(
-            $refund, $this->currentWebhookEventId, $eventType, 'webhook', $this->currentWebhookPayloadHash,
+            $refund, $this->currentWebhookEventId, $eventType, 'webhook', $this->currentWebhookPayloadHash, $this->currentWebhookLivemode,
         );
     }
 

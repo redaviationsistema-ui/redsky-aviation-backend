@@ -21,7 +21,7 @@ if (A1PreparedSchemaGuard::enabled()) {
 }
 $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, inet_server_port() port, current_setting(\'data_directory\') data_dir');
 if (! $app->environment('testing') || $identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
-    || (int) $identity->port !== 55433 || $identity->data_dir !== '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data') {
+    || (int) $identity->port !== 55433 || $identity->data_dir !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data') {
     exit(2);
 }
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);

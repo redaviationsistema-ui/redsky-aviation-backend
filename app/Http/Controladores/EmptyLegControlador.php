@@ -26,7 +26,12 @@ class EmptyLegControlador extends ControladorBase
     {
         $filters = $request->validate(['status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived,deleted']]);
         $status = $filters['status'] ?? 'all';
-        $query = $this->emptyLegs->query()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403));
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
+        $classifiedTestProvider = $testAuthorization->providerHasTestClassification($providerId);
+        abort_if($classifiedTestProvider && ! $testAuthorization->providerAuthorized($providerId), 404);
+        $query = $this->emptyLegs->query()->where('provider_id', $providerId)
+            ->where('is_test', $classifiedTestProvider);
         if ($status === 'deleted') {
             $query->withTrashed()->whereNotNull('deleted_at')
                 ->whereHas('publication', fn ($publication) => $publication->where('status', Status::Draft->value));
@@ -98,7 +103,12 @@ class EmptyLegControlador extends ControladorBase
 
     public function providerShow(Request $request, int $leg): JsonResponse
     {
-        $result = $this->emptyLegs->query()->withTrashed()->where('provider_id', $this->resolvedProviderIdOrAbort($request, 403))->findOrFail($leg);
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
+        $classifiedTestProvider = $testAuthorization->providerHasTestClassification($providerId);
+        abort_if($classifiedTestProvider && ! $testAuthorization->providerAuthorized($providerId), 404);
+        $result = $this->emptyLegs->query()->withTrashed()->where('provider_id', $providerId)
+            ->where('is_test', $classifiedTestProvider)->findOrFail($leg);
 
         return $this->ok(['empty_leg' => $this->represent($result)]);
     }
@@ -141,7 +151,7 @@ class EmptyLegControlador extends ControladorBase
             'limit' => ['sometimes', 'integer', 'between:1,50'],
         ]);
         $limit = (int) ($filters['limit'] ?? 20);
-        $query = $this->emptyLegs->catalog()->where('id', '>', $filters['after_id'] ?? 0);
+        $query = $this->emptyLegs->catalog((int) $request->user()->id)->where('id', '>', $filters['after_id'] ?? 0);
         foreach (['origin_airport_id', 'destination_airport_id'] as $field) {
             if (isset($filters[$field])) {
                 $query->where($field, $filters[$field]);
@@ -159,9 +169,9 @@ class EmptyLegControlador extends ControladorBase
         ]);
     }
 
-    public function clientShow(int $leg): JsonResponse
+    public function clientShow(Request $request, int $leg): JsonResponse
     {
-        $result = $this->emptyLegs->catalog()->findOrFail($leg);
+        $result = $this->emptyLegs->catalog((int) $request->user()->id)->findOrFail($leg);
         abort_unless($this->emptyLegs->isVisible($result), 404);
 
         return $this->ok(['empty_leg' => $this->represent($result, client: true, canBook: $this->protection->ready())]);
@@ -169,7 +179,7 @@ class EmptyLegControlador extends ControladorBase
 
     public function adminIndex(): JsonResponse
     {
-        $legs = $this->emptyLegs->query()->withTrashed()->latest('id')->paginate(20)
+        $legs = $this->emptyLegs->query()->withTrashed()->where('is_test', false)->latest('id')->paginate(20)
             ->through(fn (EmptyLeg $leg) => $this->represent($leg));
 
         return $this->ok(['empty_legs' => $legs]);
@@ -177,7 +187,7 @@ class EmptyLegControlador extends ControladorBase
 
     public function adminShow(int $leg): JsonResponse
     {
-        return $this->ok(['empty_leg' => $this->represent($this->emptyLegs->query()->withTrashed()->findOrFail($leg))]);
+        return $this->ok(['empty_leg' => $this->represent($this->emptyLegs->query()->withTrashed()->where('is_test', false)->findOrFail($leg))]);
     }
 
     private function represent(EmptyLeg $leg, bool $client = false, bool $canBook = false): array

@@ -52,15 +52,18 @@ class EmptyLegService
         ]);
     }
 
-    public function catalog(): Builder
+    public function catalog(?int $clientId = null): Builder
     {
         $now = now('UTC')->toImmutable();
 
-        return $this->query()
+        $query = $this->query()
             ->whereHas('publication', fn (Builder $query) => $query
+                ->whereColumn('empty_leg_publications.is_test', 'empty_legs.is_test')
                 ->where('status', Status::Published->value)
                 ->whereNull('archived_at')
                 ->where('booking_deadline_at', '>', now('UTC')->format('Y-m-d H:i:sP')));
+        return $clientId === null ? $query->where('empty_legs.is_test', false)
+            : app(EmptyLegTestAuthorization::class)->scopeForClient($query, $clientId);
     }
 
     public function isVisible(EmptyLeg $leg): bool
@@ -110,6 +113,14 @@ class EmptyLegService
 
             $aircraft = Aeronave::query()->where('provider_id', $providerId)
                 ->lockForUpdate()->findOrFail($leg->aircraft_id);
+            $testAuth = app(EmptyLegTestAuthorization::class);
+            $testProvider = $testAuth->providerAuthorized($providerId);
+            abort_unless((bool) $aircraft->is_empty_leg_test === $testProvider, 409, 'empty_leg_aircraft_scope_mismatch');
+            if ($leg->exists) abort_unless((bool) $leg->is_test === $testProvider && (bool) $publication->is_test === $testProvider, 409, 'empty_leg_scope_immutable');
+            else {
+                $leg->is_test = $testProvider;
+                $publication->is_test = $testProvider;
+            }
 
             if ($leg->exists) {
                 $stock = $this->inventory->snapshot($publication, now('UTC')->toImmutable());
@@ -131,6 +142,7 @@ class EmptyLegService
     {
         return DB::transaction(function () use ($providerId, $id, $target, $reason) {
             $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $this->assertProviderScope($providerId, $leg);
             $publication = $leg->publication;
 
             abort_if($publication->archived_at, 409, 'Restaura la publicación antes de cambiar su estado.');
@@ -197,6 +209,7 @@ class EmptyLegService
     {
         return DB::transaction(function () use ($providerId, $id) {
             $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $this->assertProviderScope($providerId, $leg);
             $publication = $leg->publication()->lockForUpdate()->firstOrFail();
             $bookingIds = $publication->bookings()->orderBy('id')->lockForUpdate()->pluck('id');
             if ($bookingIds->isNotEmpty()) {
@@ -219,6 +232,7 @@ class EmptyLegService
     {
         return DB::transaction(function () use ($providerId, $id) {
             $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $this->assertProviderScope($providerId, $leg);
             $publication = $leg->publication()->lockForUpdate()->firstOrFail();
             abort_unless($publication->archived_at, 409, 'La publicación no está archivada.');
             $publication->archived_at = null;
@@ -232,6 +246,7 @@ class EmptyLegService
     {
         DB::transaction(function () use ($providerId, $id) {
             $leg = EmptyLeg::query()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $this->assertProviderScope($providerId, $leg);
             $publication = $leg->publication;
             abort_unless($publication->status === Status::Draft && ! $publication->archived_at, 409, 'Solo se pueden eliminar borradores no archivados.');
             abort_if($publication->bookings()->exists(), 409, 'El borrador conserva reservaciones históricas y no se puede eliminar.');
@@ -253,6 +268,7 @@ class EmptyLegService
             // Match booking, payment, transition, and archive lock order: leg, publication,
             // bookings, then their financial children. This serializes destructive actions.
             $leg = EmptyLeg::withTrashed()->where('provider_id', $providerId)->lockForUpdate()->findOrFail($id);
+            $this->assertProviderScope($providerId, $leg);
             $publication = $leg->publication()->lockForUpdate()->firstOrFail();
             $bookingIds = $publication->bookings()->orderBy('id')->lockForUpdate()->pluck('id');
 
@@ -307,6 +323,17 @@ class EmptyLegService
                 abort(409, 'PostgreSQL encontró un registro relacionado que debe conservarse; no se eliminó el Empty Leg.');
             }
         }, 3);
+    }
+
+    private function assertProviderScope(int $providerId, EmptyLeg $leg): void
+    {
+        $authorization = app(EmptyLegTestAuthorization::class);
+        if ($authorization->providerHasTestClassification($providerId)) {
+            abort_unless($authorization->providerAuthorized($providerId) && (bool) $leg->is_test, 404);
+            return;
+        }
+
+        abort_unless(! (bool) $leg->is_test, 404);
     }
 
     public function permanentDeletionBlockReason(EmptyLeg $leg, ?EmptyLegPublication $publication = null): ?string

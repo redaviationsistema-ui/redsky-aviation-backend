@@ -39,10 +39,14 @@ class EmptyLegPaymentTest extends TestCase
             'app.env' => 'testing',
             'empty_legs.bookings_enabled' => true,
             'empty_legs.payments_enabled' => true,
+            'empty_legs.live_payments_enabled' => true,
             'empty_legs.balance_due_days' => 30,
-            'services.stripe.secret' => 'sk_test_phase6alocalonly',
-            'services.stripe.publishable' => 'pk_test_phase6alocalonly',
-            'services.stripe.webhook_secret' => 'whsec_phase6a_local_only',
+            'services.stripe.secret' => 'sk_live_phase6afakeonly',
+            'services.stripe.publishable' => 'pk_live_phase6afakeonly',
+            'services.stripe.webhook_secret' => 'whsec_live_phase6a_fakeonly',
+            'services.stripe.test_secret' => 'sk_test_phase6afakeonly',
+            'services.stripe.test_publishable' => 'pk_test_phase6afakeonly',
+            'services.stripe.test_webhook_secret' => 'whsec_test_phase6a_fakeonly',
         ]);
         $this->gateway = new FakeEmptyLegPaymentGateway;
         $this->app->instance(EmptyLegPaymentGateway::class, $this->gateway);
@@ -60,7 +64,8 @@ class EmptyLegPaymentTest extends TestCase
             ->assertJsonPath('availability.passengers_complete', true)
             ->assertJsonPath('availability.payments_enabled', true)
             ->assertJsonPath('availability.payments_available', true)
-            ->assertJsonPath('availability.stripe_publishable_key', 'pk_test_phase6alocalonly')
+            ->assertJsonPath('availability.payment_mode', 'live')
+            ->assertJsonPath('availability.stripe_publishable_key', 'pk_live_phase6afakeonly')
             ->assertJsonPath('availability.deposit_minor', 245000);
         $created = $this->postJson($url.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => 'phase6a-deposit-001'])
             ->assertCreated()->assertJsonPath('payment.purpose', 'deposit')
@@ -125,7 +130,7 @@ class EmptyLegPaymentTest extends TestCase
         $this->getJson($url.'/payment-availability')->assertOk()
             ->assertJsonPath('availability.payments_available', false)
             ->assertJsonPath('availability.actions', [])
-            ->assertJsonPath('availability.stripe_publishable_key', 'pk_test_phase6alocalonly')
+            ->assertJsonPath('availability.stripe_publishable_key', 'pk_live_phase6afakeonly')
             ->assertJsonFragment(['payment_attempt_in_progress']);
         $this->postJson($url.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'phase6a-key-001'])->assertConflict()
             ->assertJsonPath('code', 'IDEMPOTENCY_KEY_REUSED');
@@ -208,19 +213,19 @@ class EmptyLegPaymentTest extends TestCase
         $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->count());
 
         config(['empty_legs.payments_enabled' => true]);
-        config(['services.stripe.secret' => 'sk_live_must_never_be_used']);
+        config(['services.stripe.secret' => 'sk_test_incompatible']);
         $this->postJson($url.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'phase6a-live-key-rejected'])->assertServiceUnavailable()
             ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE');
         $this->assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $booking->id)->count());
-        config(['services.stripe.secret' => 'sk_test_phase6alocalonly']);
+        config(['services.stripe.secret' => 'sk_live_phase6afakeonly']);
         $this->putJson($url.'/passengers', ['passengers' => [['full_name' => 'Pasajero Uno']]])->assertOk();
 
-        config(['services.stripe.publishable' => 'pk_live_wrong_environment']);
+        config(['services.stripe.publishable' => 'pk_test_wrong_environment']);
         $this->getJson($url.'/payment-availability')->assertOk()
             ->assertJsonPath('availability.actions', [])
             ->assertJsonPath('availability.stripe_publishable_key', null)
-            ->assertJsonFragment(['stripe_test_publishable_key_required']);
-        config(['services.stripe.publishable' => 'pk_test_phase6alocalonly']);
+            ->assertJsonFragment(['stripe_live_publishable_key_required']);
+        config(['services.stripe.publishable' => 'pk_live_phase6afakeonly']);
         $this->getJson($url.'/payment-availability')->assertOk()
             ->assertJsonPath('availability.payments_enabled', true)
             ->assertJsonPath('availability.actions.full.amount_minor', 245000);

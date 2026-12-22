@@ -26,10 +26,19 @@ class EmptyLegContractService
         return $this->templates->active()?->version;
     }
 
+    public function allowsRealContract(EmptyLegBooking $booking): bool
+    {
+        return ! (bool) ($booking->is_test ?? false);
+    }
+
     public function state(EmptyLegBooking $booking): array
     {
         $booking->loadMissing(['passengers', 'paymentAttempts', 'financialExceptions', 'refunds', 'contract.documents']);
         $reasons = [];
+        // Synthetic bookings may never enter the real contract/document/signature pipeline.
+        if (! $this->allowsRealContract($booking)) {
+            $reasons[] = 'test_booking_contracts_disabled';
+        }
         $status = $booking->effectiveStatus(now('UTC'))->value;
         $financial = $booking->financial_status?->value ?? (string) $booking->financial_status;
         if (! in_array($status, ['confirmed', 'completed'], true)) {
@@ -111,6 +120,7 @@ class EmptyLegContractService
     {
         $claim = DB::transaction(function () use ($bookingId, $clientId, $actorId, $idempotencyKey): array {
             $booking = EmptyLegBooking::query()->whereKey($bookingId)->where('client_id', $clientId)->lockForUpdate()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts', 'financialExceptions', 'contract.documents'])->firstOrFail();
+            abort_unless($this->allowsRealContract($booking), 409, 'test_booking_contracts_disabled');
             $template = $this->templates->active();
             $state = $this->state($booking);
             if (! $state['eligible'] || ! $template) {

@@ -145,7 +145,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
     public function contractEvents(Request $request, int $contract): JsonResponse
     {
-        $record = EmptyLegContract::query()->findOrFail($contract);
+        $record = EmptyLegContract::query()->whereHas('booking', fn (Builder $query) => $query->where('is_test', false))->findOrFail($contract);
         $pagination = $request->validate(['per_page' => ['sometimes', 'integer', 'min:1', 'max:100']]);
         $events = EmptyLegContractEvent::query()->with('actor:id,name')->where('contract_id', $record->id)->latest('id')
             ->paginate((int) ($pagination['per_page'] ?? 20))
@@ -166,7 +166,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
     public function summary(): JsonResponse
     {
-        $contracts = EmptyLegContract::query();
+        $contracts = EmptyLegContract::query()->whereHas('booking', fn (Builder $query) => $query->where('is_test', false));
         $templateCounts = EmptyLegContractTemplate::query()->select('status', DB::raw('count(*) as total'))->groupBy('status')->pluck('total', 'status');
         $activeTemplate = app(\App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry::class)->active();
         $eligibleWithoutContract = $activeTemplate ? $this->eligibleBookings()->whereDoesntHave('contract')->count() : 0;
@@ -201,7 +201,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
     private function download(Request $request, int $contractId, bool $signed): StreamedResponse
     {
-        $contract = EmptyLegContract::query()->with('booking')->findOrFail($contractId);
+        $contract = EmptyLegContract::query()->with('booking')->whereHas('booking', fn (Builder $query) => $query->where('is_test', false))->findOrFail($contractId);
         $path = $this->contracts->documentPath($contract->booking, $signed);
         abort_unless($path, 404, 'El documento contractual no está disponible.');
         $diskName = $this->privateDisk($path);
@@ -369,7 +369,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
     private function eligibleBookings(): Builder
     {
-        return EmptyLegBooking::query()
+        return EmptyLegBooking::query()->where('is_test', false)
             ->whereIn('status', ['confirmed', 'completed'])
             ->where('financial_status', 'paid')->where('total_minor', '>', 0)
             ->where('balance_minor', 0)->whereColumn('paid_minor', '>=', 'total_minor')
@@ -382,7 +382,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
     private function pendingSettlementBookings(): Builder
     {
-        return EmptyLegBooking::query()->whereIn('status', ['held', 'confirmed', 'completed'])->where(function (Builder $query): void {
+        return EmptyLegBooking::query()->where('is_test', false)->whereIn('status', ['held', 'confirmed', 'completed'])->where(function (Builder $query): void {
             $query->whereNotIn('status', ['confirmed', 'completed'])
                 ->orWhere('financial_status', '!=', 'paid')
                 ->orWhere('total_minor', '<=', 0)

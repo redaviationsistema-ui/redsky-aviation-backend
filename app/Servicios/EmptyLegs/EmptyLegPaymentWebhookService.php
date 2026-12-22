@@ -32,6 +32,7 @@ class EmptyLegPaymentWebhookService
         int $eventCreated,
         string $source,
         ?string $payloadHash = null,
+        ?bool $eventLivemode = null,
     ): void {
         $intentId = trim((string) ($intent->id ?? ''));
         $metadata = $this->metadata($intent->metadata ?? []);
@@ -53,7 +54,7 @@ class EmptyLegPaymentWebhookService
         $legId = (int) $candidate->booking()->with('publication')->firstOrFail()->publication->empty_leg_id;
         $refundId = null;
 
-        DB::transaction(function () use ($intent, $intentId, $metadata, $candidate, $bookingId, $legId, $eventType, $eventId, $eventCreated, $source, $payloadHash, &$refundId) {
+        DB::transaction(function () use ($intent, $intentId, $metadata, $candidate, $bookingId, $legId, $eventType, $eventId, $eventCreated, $source, $payloadHash, $eventLivemode, &$refundId) {
             if ($eventId && EmptyLegPaymentReconciliation::query()->where('stripe_event_id', $eventId)->exists()) {
                 return;
             }
@@ -64,6 +65,17 @@ class EmptyLegPaymentWebhookService
             $attempt = EmptyLegPaymentAttempt::query()->whereKey($candidate->id)->lockForUpdate()->firstOrFail();
             $objectId = $intentId ?: null;
 
+            $expectedMode = (bool) $booking->is_test ? 'test' : 'live';
+            $hasIntentMode = isset($intent->livemode);
+            $incomingLivemode = $eventLivemode ?? ($hasIntentMode ? (bool) $intent->livemode : ($expectedMode === 'live'));
+            if ((string) $attempt->financial_scope !== $expectedMode || (string) $attempt->stripe_mode !== $expectedMode
+                || (bool) $attempt->livemode !== ($expectedMode === 'live') || $incomingLivemode !== ($expectedMode === 'live')
+                || ($hasIntentMode && (bool) $intent->livemode !== ($expectedMode === 'live'))) {
+                $this->exception($booking, $attempt, 'invalid_payment', 'stripe_mode_scope_mismatch', $intent, $intentId);
+                $this->reconciliation($attempt, $eventId, $eventType, $objectId, $source, 'review_required', 'stripe_mode_scope_mismatch', $payloadHash);
+                return;
+            }
+
             if ($attempt->status === AttemptStatus::Succeeded) {
                 $this->reconciliation($attempt, $eventId, $eventType, $objectId, $source, 'processed', 'already_succeeded', $payloadHash);
 
@@ -73,7 +85,9 @@ class EmptyLegPaymentWebhookService
             $expectedMetadata = ($metadata['domain'] ?? null) === 'empty_leg'
                 && (string) ($metadata['booking_id'] ?? '') === (string) $booking->id
                 && (string) ($metadata['payment_attempt_id'] ?? '') === (string) $attempt->uuid
-                && (string) ($metadata['purpose'] ?? '') === $attempt->purpose->value;
+                && (string) ($metadata['purpose'] ?? '') === $attempt->purpose->value
+                && (string) ($metadata['payment_mode'] ?? '') === $expectedMode
+                && (string) ($metadata['financial_scope'] ?? '') === $expectedMode;
             $storedIntentMatches = ! $attempt->stripe_payment_intent_id || hash_equals((string) $attempt->stripe_payment_intent_id, $intentId);
             if (! $expectedMetadata || ! $storedIntentMatches || $intentId === '') {
                 $this->exception($booking, $attempt, 'invalid_payment', 'stripe_reference_mismatch', $intent, $intentId);
@@ -95,7 +109,7 @@ class EmptyLegPaymentWebhookService
 
             $attempt->stripe_payment_intent_id = $intentId;
             $attempt->stripe_status = $remoteStatus !== '' ? $remoteStatus : $this->statusFromEvent($eventType);
-            $attempt->livemode = (bool) ($intent->livemode ?? false);
+            $attempt->livemode = $incomingLivemode;
             $attempt->stripe_created_at ??= CarbonImmutable::createFromTimestampUTC($stripeCreated);
             $attempt->last_stripe_event_created_at = $incomingTime;
 
@@ -112,16 +126,15 @@ class EmptyLegPaymentWebhookService
                 $sameCurrency = $receivedCurrency === strtoupper((string) $booking->currency);
                 $expectedAmountMatches = (int) ($intent->amount ?? 0) === (int) $attempt->amount_requested_minor
                     && $received === (int) $attempt->amount_requested_minor;
-                $testMode = ! (bool) ($intent->livemode ?? false);
-                if (! $sameCurrency || ! $expectedAmountMatches || ! $testMode) {
-                    $code = ! $testMode ? 'live_mode_payment_rejected' : (! $sameCurrency ? 'currency_mismatch' : 'amount_mismatch');
+                if (! $sameCurrency || ! $expectedAmountMatches) {
+                    $code = ! $sameCurrency ? 'currency_mismatch' : 'amount_mismatch';
                     $this->exception($booking, $attempt, 'invalid_payment', $code, $intent, $intentId);
                     if ($sameCurrency) {
                         $booking->paid_minor = (int) $booking->paid_minor + $received;
                     }
                     $booking->financial_status = FinancialStatus::ReviewRequired;
                     $booking->save();
-                    if ($received > 0 && $testMode) {
+                    if ($received > 0) {
                         $refundId = $this->scheduleRefund($booking, $attempt, $received, $receivedCurrency ?: (string) $booking->currency, 'invalid_payment');
                     }
                     $this->reconciliation($attempt, $eventId, $eventType, $intentId, $source, 'review_required', $code, $payloadHash);
@@ -201,7 +214,7 @@ class EmptyLegPaymentWebhookService
         }
     }
 
-    public function applyRefund(object $refund, ?string $eventId, string $eventType, string $source, ?string $payloadHash = null): void
+    public function applyRefund(object $refund, ?string $eventId, string $eventType, string $source, ?string $payloadHash = null, ?bool $eventLivemode = null): void
     {
         $refundId = trim((string) ($refund->id ?? ''));
         $metadata = $this->metadata($refund->metadata ?? []);
@@ -214,6 +227,19 @@ class EmptyLegPaymentWebhookService
             $attempt = $paymentIntentId !== ''
                 ? EmptyLegPaymentAttempt::query()->where('stripe_payment_intent_id', $paymentIntentId)->first()
                 : null;
+            if ($attempt) {
+                $booking = $attempt->booking;
+                $expectedMode = (bool) $booking?->is_test ? 'test' : 'live';
+                if (! $booking || (string) $attempt->financial_scope !== $expectedMode || (string) $attempt->stripe_mode !== $expectedMode
+                    || ($eventLivemode !== null && $eventLivemode !== ($expectedMode === 'live'))) {
+                    EmptyLegPaymentReconciliation::query()->firstOrCreate(['stripe_event_id' => $eventId], [
+                        'payment_attempt_id' => $attempt->id, 'stripe_event_type' => $eventType, 'stripe_object_id' => $refundId ?: null,
+                        'source' => $source, 'status' => 'review_required', 'outcome_code' => 'stripe_mode_scope_mismatch',
+                        'payload_sha256' => $payloadHash, 'processed_at' => now('UTC'),
+                    ]);
+                    return;
+                }
+            }
             EmptyLegPaymentReconciliation::query()->firstOrCreate(['stripe_event_id' => $eventId], [
                 'payment_attempt_id' => $attempt?->id,
                 'stripe_event_type' => $eventType, 'stripe_object_id' => $refundId ?: null,
@@ -237,13 +263,28 @@ class EmptyLegPaymentWebhookService
         }
 
         $local->load('booking', 'attempt');
+        $expectedMode = (bool) $local->booking->is_test ? 'test' : 'live';
+        $remoteLivemode = isset($refund->livemode) ? (bool) $refund->livemode : $eventLivemode;
+        if ((string) $local->attempt->financial_scope !== $expectedMode || (string) $local->attempt->stripe_mode !== $expectedMode
+            || (bool) $local->attempt->livemode !== ($expectedMode === 'live')
+            || ($remoteLivemode !== null && $remoteLivemode !== ($expectedMode === 'live'))) {
+            EmptyLegPaymentReconciliation::query()->firstOrCreate(['stripe_event_id' => $eventId], [
+                'payment_attempt_id' => $local->payment_attempt_id, 'stripe_event_type' => $eventType,
+                'stripe_object_id' => $refundId ?: null, 'source' => $source, 'status' => 'review_required',
+                'outcome_code' => 'stripe_mode_scope_mismatch', 'payload_sha256' => $payloadHash, 'processed_at' => now('UTC'),
+            ]);
+            return;
+        }
         $remotePaymentIntentId = trim((string) ($refund->payment_intent ?? ''));
         $remoteAttemptUuid = trim((string) ($metadata['payment_attempt_id'] ?? ''));
         $remoteBookingId = trim((string) ($metadata['booking_id'] ?? ''));
         $referenceMismatch = ($remotePaymentIntentId !== '' && $remotePaymentIntentId !== (string) $local->attempt->stripe_payment_intent_id)
-            || ($remoteAttemptUuid !== '' && $remoteAttemptUuid !== (string) $local->attempt->uuid)
-            || ($remoteBookingId !== '' && $remoteBookingId !== (string) $local->booking_id)
-            || (! empty($metadata['domain']) && $metadata['domain'] !== 'empty_leg');
+            || $remoteAttemptUuid !== (string) $local->attempt->uuid
+            || $remoteBookingId !== (string) $local->booking_id
+            || (string) ($metadata['domain'] ?? '') !== 'empty_leg'
+            || (string) ($metadata['empty_leg_refund_id'] ?? '') !== (string) $local->uuid
+            || (string) ($metadata['payment_mode'] ?? '') !== $expectedMode
+            || (string) ($metadata['financial_scope'] ?? '') !== $expectedMode;
         if ($referenceMismatch) {
             EmptyLegPaymentReconciliation::query()->firstOrCreate(['stripe_event_id' => $eventId], [
                 'payment_attempt_id' => $local->payment_attempt_id, 'stripe_event_type' => $eventType,
@@ -352,7 +393,7 @@ class EmptyLegPaymentWebhookService
         }, 3);
     }
 
-    public function applyChargeRefunded(object $charge, ?string $eventId, string $eventType, ?string $payloadHash = null): bool
+    public function applyChargeRefunded(object $charge, ?string $eventId, string $eventType, ?string $payloadHash = null, ?bool $eventLivemode = null): bool
     {
         $paymentIntentId = trim((string) ($charge->payment_intent ?? ''));
         if ($paymentIntentId === '') {
@@ -382,7 +423,7 @@ class EmptyLegPaymentWebhookService
                 continue;
             }
             $refund->payment_intent = $paymentIntentId;
-            $this->applyRefund($refund, $index === 0 ? $eventId : null, $eventType, 'webhook', $payloadHash);
+            $this->applyRefund($refund, $index === 0 ? $eventId : null, $eventType, 'webhook', $payloadHash, $eventLivemode);
         }
 
         return true;

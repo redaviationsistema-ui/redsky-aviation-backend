@@ -26,6 +26,7 @@ class EmptyLegPublication extends Model
             'published_at' => 'immutable_datetime',
             'cancelled_at' => 'immutable_datetime',
             'archived_at' => 'immutable_datetime',
+            'is_test' => 'boolean',
         ];
     }
 

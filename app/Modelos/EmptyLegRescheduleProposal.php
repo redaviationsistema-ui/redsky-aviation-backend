@@ -3,6 +3,7 @@
 namespace App\Modelos;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class EmptyLegRescheduleProposal extends Model
 {
@@ -20,5 +21,10 @@ class EmptyLegRescheduleProposal extends Model
             'proposed_departure_at' => 'immutable_datetime', 'proposed_arrival_at' => 'immutable_datetime',
             'decided_at' => 'immutable_datetime',
         ];
+    }
+
+    public function booking(): BelongsTo
+    {
+        return $this->belongsTo(EmptyLegBooking::class, 'booking_id');
     }
 }

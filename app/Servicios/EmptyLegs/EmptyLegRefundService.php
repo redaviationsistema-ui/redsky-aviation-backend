@@ -40,6 +40,17 @@ class EmptyLegRefundService
                 || ($refund->status->value === 'failed' && (int) $refund->retry_count >= 8)) {
                 return null;
             }
+            $mode = (string) $attempt->stripe_mode;
+            $scope = (bool) $booking->is_test ? 'test' : 'live';
+            if (! in_array($mode, ['test', 'live'], true) || $mode !== $scope
+                || (string) $attempt->financial_scope !== $scope
+                || (bool) $attempt->livemode !== ($scope === 'live')) {
+                $refund->status = 'failed';
+                $refund->failure_code = 'payment_scope_unverified';
+                $refund->next_retry_at = null;
+                $refund->save();
+                return null;
+            }
 
             $committed = (int) $attempt->refunds()->where('status', 'succeeded')->sum('amount_minor');
             $otherObligations = (int) $attempt->refunds()->where('id', '!=', $refund->id)
@@ -67,7 +78,7 @@ class EmptyLegRefundService
             $refund->status = 'processing';
             $refund->save();
 
-            return $refund->fresh('attempt');
+            return $refund->fresh(['attempt', 'booking']);
         }, 3);
         if (! $refund) {
             return;
@@ -75,9 +86,10 @@ class EmptyLegRefundService
 
         try {
             // A response may have been lost after Stripe accepted the request. Search by immutable metadata first.
+            $mode = (string) $refund->attempt->stripe_mode;
             $stripeRefund = $refund->stripe_refund_id
-                ? $this->gateway->retrieveRefund($refund->stripe_refund_id)
-                : $this->gateway->findRefund((string) $refund->attempt->stripe_payment_intent_id, (string) $refund->uuid);
+                ? $this->gateway->retrieveRefund($refund->stripe_refund_id, $mode)
+                : $this->gateway->findRefund((string) $refund->attempt->stripe_payment_intent_id, (string) $refund->uuid, $mode);
             if (! $stripeRefund) {
                 $ageSeconds = now('UTC')->diffInSeconds($refund->requested_at, true);
                 if ($ageSeconds >= 23 * 60 * 60) {
@@ -89,10 +101,11 @@ class EmptyLegRefundService
                     'payment_intent' => (string) $refund->attempt->stripe_payment_intent_id,
                     'amount' => (int) $refund->amount_minor,
                     'metadata' => ['domain' => 'empty_leg', 'booking_id' => (string) $refund->booking_id,
-                        'payment_attempt_id' => (string) $refund->attempt->uuid, 'empty_leg_refund_id' => (string) $refund->uuid],
-                ], (string) $refund->stripe_idempotency_key);
+                        'payment_attempt_id' => (string) $refund->attempt->uuid, 'empty_leg_refund_id' => (string) $refund->uuid,
+                        'payment_mode' => $mode, 'financial_scope' => $mode],
+                ], (string) $refund->stripe_idempotency_key, $mode);
             }
-            $this->webhooks->applyRefund($stripeRefund, null, 'refund.create_response', 'refund_processor');
+            $this->webhooks->applyRefund($stripeRefund, null, 'refund.create_response', 'refund_processor', null, $mode === 'live');
         } catch (Throwable $exception) {
             $uncertain = $exception instanceof ApiConnectionException
                 || ($exception instanceof ApiErrorException && ($exception->getHttpStatus() ?? 0) >= 500);

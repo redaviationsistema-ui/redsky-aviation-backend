@@ -4,13 +4,18 @@ namespace App\Http\Controladores;
 
 use App\Modelos\EmptyLegBooking;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
 use App\Servicios\Reservas\IdempotencyService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 
 class EmptyLegContractControlador extends ControladorBase
 {
-    public function __construct(private readonly EmptyLegContractService $contracts, private readonly IdempotencyService $idempotency) {}
+    public function __construct(
+        private readonly EmptyLegContractService $contracts,
+        private readonly IdempotencyService $idempotency,
+        private readonly EmptyLegTestAuthorization $testAuthorization,
+    ) {}
 
     public function show(Request $request, int $booking)
     {
@@ -22,10 +27,14 @@ class EmptyLegContractControlador extends ControladorBase
     public function providerShow(Request $request, int $booking)
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        $record = EmptyLegBooking::query()
+        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification((int) $providerId);
+        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized((int) $providerId), 404);
+        $record = EmptyLegBooking::query()->with('publication.emptyLeg.aircraft')
             ->whereKey($booking)
-            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId))
+            ->where('is_test', $classifiedTestProvider)
+            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId)->where('is_test', $classifiedTestProvider))
             ->firstOrFail();
+        if ($classifiedTestProvider) abort_unless($this->testAuthorization->bookingIsSynthetic($record), 404);
 
         return $this->ok(['contract_state' => $this->contracts->providerState($record)]);
     }
@@ -84,7 +93,11 @@ class EmptyLegContractControlador extends ControladorBase
 
     private function ownedBooking(Request $request, int $booking): EmptyLegBooking
     {
-        return EmptyLegBooking::query()->whereKey($booking)->where('client_id', $request->user()->id)->firstOrFail();
+        $record = EmptyLegBooking::query()->with('publication.emptyLeg.aircraft')
+            ->whereKey($booking)->where('client_id', $request->user()->id)->firstOrFail();
+        $this->testAuthorization->assertBookingScope($record, (int) $request->user()->id, (bool) $record->is_test);
+
+        return $record;
     }
 
     private function privateDisk(string $path): ?string

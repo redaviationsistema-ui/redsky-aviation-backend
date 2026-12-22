@@ -27,6 +27,7 @@ class DetectarRecordatoriosEmptyLegComando extends Command
         $holdMinutes = max(0, (int) ($config['hold_minutes_before_expiry'] ?? 0));
         if ($holdMinutes > 0) {
             $query = EmptyLegBooking::query()->where('status', EmptyLegBookingStatus::Held->value)
+                ->where('is_test', false)
                 ->where('financial_status', EmptyLegFinancialStatus::Unpaid->value)
                 ->where('expires_at', '>', $now->format('Y-m-d H:i:sP'))
                 ->where('expires_at', '<=', $now->addMinutes($holdMinutes)->format('Y-m-d H:i:sP'))
@@ -69,6 +70,7 @@ class DetectarRecordatoriosEmptyLegComando extends Command
     private function confirmedBookings(): Builder
     {
         return EmptyLegBooking::query()->where('status', EmptyLegBookingStatus::Confirmed->value)
+            ->where('is_test', false)
             ->whereNotIn('financial_status', [EmptyLegFinancialStatus::ReviewRequired->value, EmptyLegFinancialStatus::RefundPending->value,
                 EmptyLegFinancialStatus::Refunded->value, EmptyLegFinancialStatus::PartiallyRefunded->value]);
     }

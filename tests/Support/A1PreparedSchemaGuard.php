@@ -17,7 +17,7 @@ final class A1PreparedSchemaGuard
     private const USER = 'skygroup_a1_test';
     private const HOST = '127.0.0.1';
     private const PORT = 55433;
-    private const DATA_DIRECTORY = '/Users/kevindj/Library/Application Support/UBERAVIONES/postgresql-a1-55433/data';
+    private const DATA_DIRECTORY = '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data';
 
     private const REQUIRED_COLUMNS = [
         'users' => ['id', 'email', 'role'],
@@ -39,13 +39,15 @@ final class A1PreparedSchemaGuard
         'empty_leg_publications' => ['id', 'empty_leg_id', 'status'],
         'empty_leg_bookings' => ['id', 'publication_id', 'client_id', 'quantity', 'total_minor', 'paid_minor', 'balance_minor', 'financial_status'],
         'empty_leg_passengers' => ['id', 'booking_id', 'full_name'],
-        'empty_leg_payment_attempts' => ['id', 'uuid', 'booking_id', 'amount_requested_minor', 'status'],
+        'empty_leg_payment_attempts' => ['id', 'uuid', 'booking_id', 'amount_requested_minor', 'status', 'stripe_mode', 'financial_scope'],
         'empty_leg_refunds' => ['id', 'booking_id', 'status'],
         'empty_leg_financial_exceptions' => ['id', 'booking_id', 'status'],
         'empty_leg_contract_templates' => ['id', 'version', 'status'],
         'empty_leg_contracts' => ['id', 'empty_leg_booking_id', 'status'],
         'empty_leg_contract_documents' => ['id', 'contract_id', 'pdf_sha256'],
         'empty_leg_contract_events' => ['id', 'contract_id', 'event'],
+        'empty_leg_test_accounts' => ['id', 'user_id', 'authorized_by', 'active', 'reason'],
+        'empty_leg_test_providers' => ['id', 'provider_id', 'authorized_by', 'active', 'reason'],
     ];
 
     private const REQUIRED_INDEXES = [
@@ -54,6 +56,9 @@ final class A1PreparedSchemaGuard
         'empty_leg_payment_one_active_per_booking_unique',
         'empty_leg_contract_one_active_template_unique',
         'reservation_contracts_reservation_unique',
+        'aircraft_scope_identity_uq',
+        'empty_legs_scope_identity_uq',
+        'empty_leg_publications_scope_identity_uq',
     ];
 
     private const REQUIRED_TRIGGERS = [
