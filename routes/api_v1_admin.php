@@ -8,7 +8,7 @@ use App\Http\Controladores\RedAviation\FlightMembershipAdminControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
-    Route::get('/financial-environment', [\App\Http\Controladores\FinancialEnvironmentAdminControlador::class, 'show']);
+    Route::get('/financial-environment', [\App\Http\Controladores\FinancialEnvironmentAdminControlador::class, 'show'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'catalog'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/financial-permissions/admins', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'administrators'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/users/{user}/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'forUser'])->middleware('financial.permission:financial_permissions.read');
