@@ -152,6 +152,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'empty-leg.financial-admin' => RequireEmptyLegFinancialPermission::class,
             'financial.permission' => \App\Http\Intermediarios\RequirePersistedFinancialPermission::class,
+            'provider.admin.permission' => \App\Http\Intermediarios\RequireProviderAdminPermission::class,
             'charter.financial-admin' => \App\Http\Intermediarios\RequireCharterFinancialPermission::class,
             'auth.token' => TokenApiIntermediario::class,
             'audit.log' => AuditoriaIntermediario::class,

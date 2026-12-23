@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Modelos\FinancialPermission;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
+use App\Modelos\Proveedor;
 use App\Modelos\UserFinancialPermission;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Schema;
@@ -121,6 +122,27 @@ class FinancialPermissionAuthorizationA1Test extends TestCase
         $adminWithoutPermission = $this->administrator(['empty_legs.payments.read']);
         $this->withToken(TokenApi::issue($adminWithoutPermission))->getJson('/api/v1/admin/financial-environment')
             ->assertForbidden();
+    }
+
+    public function test_provider_commercial_permission_gate_is_off_by_default_and_enforces_exact_grant_when_enabled(): void
+    {
+        $permission = FinancialPermission::query()->firstOrCreate(['code' => 'providers.directory.read'], [
+            'product' => 'providers', 'action' => 'directory.read', 'description' => 'A1 test', 'is_active' => true,
+        ]);
+        $withoutGrant = $this->administrator();
+        config(['provider_admin_permissions.enforcement_enabled' => false]);
+        $this->withToken(TokenApi::issue($withoutGrant))->getJson('/api/v1/admin/providers')->assertOk();
+
+        config(['provider_admin_permissions.enforcement_enabled' => true]);
+        $this->withToken(TokenApi::issue($withoutGrant))->getJson('/api/v1/admin/providers')->assertForbidden();
+        $provider = Proveedor::factory()->create();
+        $this->withToken(TokenApi::issue($withoutGrant))->postJson('/api/v1/admin/providers/'.$provider->id.'/approve')->assertForbidden();
+        $withGrant = $this->administrator();
+        UserFinancialPermission::query()->create([
+            'user_id' => $withGrant->id, 'financial_permission_id' => $permission->id,
+            'granted_by_user_id' => $withGrant->id, 'reason' => 'A1 test grant', 'granted_at' => now(), 'is_active' => true,
+        ]);
+        $this->withToken(TokenApi::issue($withGrant))->getJson('/api/v1/admin/providers')->assertOk();
     }
 
     public function test_administrator_list_is_paginated_and_exposes_only_the_required_fields(): void
