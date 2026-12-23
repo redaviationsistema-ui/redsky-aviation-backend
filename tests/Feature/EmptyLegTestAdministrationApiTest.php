@@ -112,6 +112,45 @@ class EmptyLegTestAdministrationApiTest extends TestCase
         $this->assertDatabaseHas('empty_legs', ['provider_id' => $providerWithLeg->id, 'is_test' => false]);
     }
 
+    public function test_provider_test_access_directory_includes_commercial_and_not_yet_authorized_providers(): void
+    {
+        $actor = $this->admin(910007);
+        $commercialProvider = Proveedor::factory()->create([
+            'approval_status' => 'approved',
+            'access_enabled' => true,
+        ]);
+        $pendingProvider = Proveedor::factory()->create(['approval_status' => 'pending']);
+        Aeronave::factory()->create(['provider_id' => $commercialProvider->id, 'is_empty_leg_test' => false]);
+        $token = TokenApi::issue($actor);
+        $this->withToken($token)->postJson('/api/v1/admin/empty-legs/test-access/providers', [
+            'provider_id' => $commercialProvider->id,
+            'reason' => 'Synthetic directory test',
+        ])->assertCreated();
+
+        $this->withToken($token)->getJson('/api/v1/admin/empty-legs/test-access/providers')
+            ->assertOk()
+            ->assertJsonPath('providers.total', 2)
+            ->assertJsonFragment([
+                'id' => (int) $commercialProvider->id,
+                'provider_id' => (int) $commercialProvider->id,
+                'approval_status' => 'approved',
+                'access_enabled' => true,
+                'active' => true,
+                'authorization_status' => 'active',
+                'aircraft_metrics' => ['commercial' => 1, 'synthetic_test' => 0],
+                'commercial_publication_count' => 0,
+                'test_publication_count' => 0,
+            ])
+            ->assertJsonFragment([
+                'id' => (int) $pendingProvider->id,
+                'provider_id' => (int) $pendingProvider->id,
+                'approval_status' => 'pending',
+                'access_enabled' => false,
+                'active' => null,
+                'authorization_status' => 'not_authorized',
+            ]);
+    }
+
     public function test_audit_rows_record_actor_target_and_before_after_values(): void
     {
         $actor = $this->admin(910006);
