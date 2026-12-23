@@ -35,7 +35,18 @@ class EmptyLegTestAdminControlador extends ControladorBase
         $actor = $this->actor($request); $data = $request->validate(['reason' => ['required', 'string', 'min:5', 'max:500']]);
         return $this->ok(['account' => $this->service->revokeAccount($actor, EmptyLegTestAccount::query()->findOrFail($account), $data['reason'], $request->ip(), $request->userAgent())]);
     }
-    public function providers(Request $request): JsonResponse { $this->actor($request); return $this->ok(['providers' => $this->service->providers()]); }
+    public function providers(Request $request): JsonResponse
+    {
+        $this->actor($request);
+        $filters = $request->validate([
+            'page' => ['sometimes', 'integer', 'min:1'],
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
+            'search' => ['sometimes', 'string', 'max:120'],
+            'approval_status' => ['sometimes', 'string', 'max:40'],
+        ]);
+
+        return $this->ok(['providers' => $this->service->providers($filters)]);
+    }
     public function associateProvider(Request $request): JsonResponse
     {
         $actor = $this->actor($request); $data = $request->validate(['provider_id' => ['required', 'integer', 'min:1'], 'reason' => ['required', 'string', 'min:5', 'max:500']]);

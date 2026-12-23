@@ -16,7 +16,7 @@ class EmptyLegTestAdministrationService
 
     public function accounts() { $this->authorization->assertSchemaReady(); return EmptyLegTestAccount::query()->with(['user:id,name,email,role', 'authorizer:id,name,email'])->latest('id')->paginate(50); }
     public function account(int $id): EmptyLegTestAccount { $this->authorization->assertSchemaReady(); return EmptyLegTestAccount::query()->with(['user:id,name,email,role', 'authorizer:id,name,email'])->findOrFail($id); }
-    public function providers()
+    public function providers(array $filters = [])
     {
         $this->authorization->assertSchemaReady();
 
@@ -35,8 +35,18 @@ class EmptyLegTestAdministrationService
                 ->whereColumn('empty_legs.provider_id', 'providers.id')->where('is_test', false), 'commercial_publication_count')
             ->selectSub(DB::table('empty_legs')->selectRaw('count(*)')
                 ->whereColumn('empty_legs.provider_id', 'providers.id')->where('is_test', true), 'test_publication_count')
-            ->latest('id')
-            ->paginate(50)
+            ->when(isset($filters['approval_status']), fn ($query) => $query->where('approval_status', $filters['approval_status']))
+            ->when(! empty($filters['search']), function ($query) use ($filters) {
+                $search = trim((string) $filters['search']);
+                $query->where(function ($scope) use ($search) {
+                    $scope->where('company_name', 'ilike', '%'.$search.'%')
+                        ->orWhere('commercial_name', 'ilike', '%'.$search.'%')
+                        ->orWhereHas('user', fn ($user) => $user->where('name', 'ilike', '%'.$search.'%')
+                            ->orWhere('email', 'ilike', '%'.$search.'%'));
+                });
+            })
+            ->orderBy('id')
+            ->paginate((int) ($filters['per_page'] ?? 50))
             ->through(function (Proveedor $provider): array {
                 $scopes = $this->authorization->providerAllowedScopes($provider);
 

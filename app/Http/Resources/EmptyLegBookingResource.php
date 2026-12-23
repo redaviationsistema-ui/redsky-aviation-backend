@@ -19,6 +19,8 @@ class EmptyLegBookingResource
             'id' => $booking->id,
             'folio' => $booking->folio,
             'publication_id' => $booking->publication_id,
+            'is_test' => (bool) $booking->is_test,
+            'financial_scope' => $booking->is_test ? 'test' : 'live',
             'status' => $status->value,
             'quantity' => $booking->quantity,
             'unit_price_minor' => $booking->unit_price_minor,

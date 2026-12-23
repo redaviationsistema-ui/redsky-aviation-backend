@@ -537,10 +537,62 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->withToken(TokenApi::issue($provider->user));
         $this->getJson('/api/v1/operator/empty-legs')->assertOk()->assertJsonFragment(['id' => $first->id])->assertJsonMissing(['id' => $second->id]);
         $this->getJson('/api/v1/operator/empty-legs/'.$second->id)->assertNotFound();
-        $this->getJson('/api/v1/operator/empty-legs/'.$first->id.'/financial-summary')->assertNotFound();
+        $this->getJson('/api/v1/operator/empty-legs/'.$first->id.'/financial-summary')->assertOk()
+            ->assertJsonPath('financial_scope', 'test')
+            ->assertJsonPath('currencies.MXN.booking_count', 0)
+            ->assertJsonPath('currencies.MXN.received_minor', 0);
 
         EmptyLegTestProvider::query()->where('provider_id', $provider->id)->update(['active' => false]);
         $this->getJson('/api/v1/operator/empty-legs/'.$first->id)->assertNotFound();
         $this->postJson('/api/v1/operator/empty-legs/'.$first->id.'/archive')->assertNotFound();
+    }
+
+    public function test_provider_leg_summary_returns_zeroes_for_owned_test_and_live_publications_without_bookings(): void
+    {
+        $test = $this->publishedTest();
+        $live = $this->publishedLive();
+        $token = TokenApi::issue($test->provider->user);
+
+        $this->withToken($token)->getJson('/api/v1/operator/empty-legs/'.$test->id.'/financial-summary')
+            ->assertOk()->assertJsonPath('financial_scope', 'test')->assertJsonPath('is_test', true)
+            ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.USD.booking_count', 0)
+            ->assertJsonPath('currencies.MXN.received_minor', 0)->assertJsonPath('currencies.MXN.outstanding_minor', 0);
+        $this->withToken(TokenApi::issue($live->provider->user))->getJson('/api/v1/operator/empty-legs/'.$live->id.'/financial-summary')
+            ->assertOk()->assertJsonPath('financial_scope', 'live')->assertJsonPath('is_test', false)
+            ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.MXN.received_minor', 0);
+    }
+
+    public function test_provider_general_financial_summary_keeps_test_and_live_totals_in_separate_buckets(): void
+    {
+        $test = $this->publishedTest();
+        $provider = $test->provider;
+        $liveDraft = $this->legForProvider((int) $provider->id, false);
+        $live = app(EmptyLegService::class)->transition((int) $provider->id, (int) $liveDraft->id, EmptyLegPublicationStatus::Published, null);
+
+        $testClient = $this->client();
+        $this->authorizeClient($testClient);
+        $this->withToken(TokenApi::issue($testClient))->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'scope-summary-test-'.Str::uuid()])->assertCreated();
+        $liveClient = $this->client();
+        $this->withToken(TokenApi::issue($liveClient))->postJson('/api/v1/client/empty-legs/'.$live->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'scope-summary-live-'.Str::uuid()])->assertCreated();
+
+        $summary = $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/financial-summary')->assertOk();
+        $summary->assertJsonPath('financial_scopes.test.financial_scope', 'test')
+            ->assertJsonPath('financial_scopes.test.currencies.MXN.booking_count', 1)
+            ->assertJsonPath('financial_scopes.live.financial_scope', 'live')
+            ->assertJsonPath('financial_scopes.live.currencies.MXN.booking_count', 1);
+    }
+
+    public function test_revoked_test_access_cannot_read_test_summary_and_foreign_publication_remains_hidden(): void
+    {
+        $test = $this->publishedTest();
+        $provider = $test->provider;
+        $token = TokenApi::issue($provider->user);
+        $foreignTest = $this->publishedTest();
+
+        $this->withToken($token)->getJson('/api/v1/operator/empty-legs/'.$foreignTest->id.'/financial-summary')->assertNotFound();
+        EmptyLegTestProvider::query()->where('provider_id', $provider->id)->update(['active' => false]);
+        $this->withToken($token)->getJson('/api/v1/operator/empty-legs/'.$test->id.'/financial-summary')->assertForbidden();
     }
 }

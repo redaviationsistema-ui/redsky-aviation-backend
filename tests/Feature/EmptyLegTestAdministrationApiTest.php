@@ -43,6 +43,31 @@ class EmptyLegTestAdministrationApiTest extends TestCase
         $this->withToken(TokenApi::issue($actor))->getJson('/api/v1/admin/empty-legs/test-access/accounts')->assertOk();
     }
 
+    public function test_provider_test_directory_includes_commercial_and_pending_candidates_without_test_rows_and_paginates(): void
+    {
+        $actor = $this->admin(910007);
+        $commercial = Proveedor::factory()->create([
+            'company_name' => 'A1 Directory Commercial Candidate', 'approval_status' => 'approved', 'access_enabled' => true,
+        ]);
+        $pending = Proveedor::factory()->create([
+            'company_name' => 'A1 Directory Pending Candidate', 'approval_status' => 'pending', 'access_enabled' => false,
+        ]);
+
+        $base = '/api/v1/admin/empty-legs/test-access/providers?search=A1%20Directory&per_page=1';
+        $first = $this->withToken(TokenApi::issue($actor))->getJson($base.'&page=1')->assertOk()
+            ->assertJsonPath('providers.total', 2)->assertJsonPath('providers.per_page', 1)
+            ->assertJsonPath('providers.data.0.provider_id', (int) $commercial->id)
+            ->assertJsonPath('providers.data.0.active', null)
+            ->assertJsonPath('providers.data.0.allowed_scopes.0', 'live');
+        $second = $this->getJson($base.'&page=2')->assertOk()
+            ->assertJsonPath('providers.data.0.provider_id', (int) $pending->id)
+            ->assertJsonPath('providers.data.0.active', null)
+            ->assertJsonPath('providers.data.0.allowed_scopes', []);
+
+        self::assertSame(1, $first->json('providers.current_page'));
+        self::assertSame(2, $second->json('providers.current_page'));
+    }
+
     public function test_admin_without_explicit_allowlist_is_forbidden(): void
     {
         $actor = $this->admin(910002, false);

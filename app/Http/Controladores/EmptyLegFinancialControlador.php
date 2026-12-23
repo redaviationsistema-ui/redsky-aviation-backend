@@ -26,18 +26,40 @@ class EmptyLegFinancialControlador extends ControladorBase
 
     public function providerSummary(Request $request): JsonResponse
     {
-        return $this->ok(['currencies' => $this->summary($this->providerBookings($request))]);
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $scopes = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)
+            ->providerAllowedScopes((int) $providerId)['allowed_scopes'];
+        $financialScopes = [];
+        foreach ($scopes as $scope) {
+            $isTest = $scope === 'test';
+            $bookings = $this->providerBookings($request)->where('is_test', $isTest);
+            $financialScopes[$scope] = [
+                'financial_scope' => $scope,
+                'currencies' => $this->summary($bookings),
+            ];
+        }
+
+        return $this->ok(['financial_scopes' => $financialScopes]);
     }
 
     public function providerLegSummary(Request $request, int $leg): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        abort_unless(app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerCommerciallyApproved((int) $providerId), 403,
-            'provider_commercial_approval_required');
-        abort_unless(EmptyLeg::query()->where('provider_id', $providerId)->where('is_test', false)->whereKey($leg)->exists(), 404);
+        $publication = EmptyLeg::query()->where('provider_id', $providerId)->whereKey($leg)->firstOrFail();
+        $isTest = (bool) $publication->is_test;
+        abort_unless(app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)
+            ->providerCanAccessScope((int) $providerId, $isTest), 403,
+        $isTest ? 'empty_leg_test_provider_not_authorized' : 'provider_commercial_approval_required');
+        abort_unless((bool) $publication->publication?->is_test === $isTest, 409, 'empty_leg_scope_mismatch');
 
-        return $this->ok(['currencies' => $this->summary(EmptyLegBooking::query()->where('is_test', false)
-            ->whereHas('publication', fn ($q) => $q->where('empty_leg_id', $leg)->where('is_test', false)))]);
+        $bookings = EmptyLegBooking::query()->where('is_test', $isTest)
+            ->whereHas('publication', fn ($q) => $q->where('empty_leg_id', $leg)->where('is_test', $isTest));
+
+        return $this->ok([
+            'financial_scope' => $isTest ? 'test' : 'live',
+            'is_test' => $isTest,
+            'currencies' => $this->summary($bookings),
+        ]);
     }
 
     public function providerPayments(Request $request, int $booking): JsonResponse
@@ -413,6 +435,7 @@ class EmptyLegFinancialControlador extends ControladorBase
     private function paymentDto(EmptyLegPaymentAttempt $p, bool $includeReasonDetails = true): array
     {
         return ['id' => $p->uuid, 'booking_id' => $p->booking_id, 'purpose' => $p->purpose->value, 'status' => $p->status->value,
+            'financial_scope' => (string) $p->financial_scope,
             'currency' => $p->currency, 'amount_requested_minor' => (int) $p->amount_requested_minor,
             'amount_received_minor' => (int) $p->amount_received_minor, 'amount_received_currency' => $p->amount_received_currency,
             'paid_at' => $p->paid_at?->toISOString(), 'created_at' => $p->created_at?->toISOString(),
@@ -422,6 +445,7 @@ class EmptyLegFinancialControlador extends ControladorBase
     private function refundDto(EmptyLegRefund $r, bool $includeReasonDetails = true): array
     {
         return ['id' => $r->uuid, 'booking_id' => $r->booking_id, 'payment_id' => $r->attempt?->uuid,
+            'financial_scope' => $r->attempt?->financial_scope,
             'amount_minor' => (int) $r->amount_minor, 'currency' => $r->currency, 'status' => $r->status->value,
             'reason' => $r->reason, 'reason_details' => $includeReasonDetails ? $r->reason_details : null, 'failure_code' => $r->failure_code,
             'requested_at' => $r->requested_at?->toISOString(), 'refunded_at' => $r->refunded_at?->toISOString()];
