@@ -42,13 +42,21 @@ HTTP `200`:
   "test_inventory": {
     "provider_authorized_scope": "test",
     "provider_authorized_scopes": ["test"],
+    "source_aircraft_available": true,
+    "source_aircraft_status": "available",
+    "source_aircraft_count": 1,
     "feature_enabled": true,
+    "traceability_schema_available": true,
+    "generator_schema_available": true,
     "generator_available": true,
+    "test_reference_aircraft_ids": [345],
+    "generation_unavailable_reasons": [],
     "source_aircraft": [
       {
         "id": 345,
         "manufacturer": "Gulfstream",
         "model": "G280",
+        "registration": "XA-ABC",
         "model_year": 2020,
         "category": "Midsize Jet",
         "capacity": 8,
@@ -56,15 +64,19 @@ HTTP `200`:
         "speed_kmh": 850,
         "base_airport_id": 1,
         "images": [{ "kind": "gallery", "image_url": "https://example.test/visible-aircraft-image.jpg", "is_main": true }],
+        "test_reference_eligible": true,
         "publication_eligibility": { "aircraft_preflight_eligible": true, "reason_codes": [], "final_route_and_schedule_validation_required": true },
         "test_representation": null
       }
     ],
     "unavailable_reasons": [],
     "financial_environment": {
+      "status": "available",
       "stripe_mode": "test",
       "product_configuration": { "product": "empty_legs", "bookings_enabled": true, "payments_enabled": true, "mode_payments_enabled": true },
-      "stripe": { "credentials_compatible": true, "webhook_configured": true, "connectivity_verified": false },
+      "credentials_compatible": true,
+      "webhook_configured": true,
+      "connectivity_verified": false,
       "payments_available": true,
       "unavailable_reasons": []
     }
@@ -72,7 +84,9 @@ HTTP `200`:
 }
 ```
 
-Each source item contains a whitelist of technical fields and only images marked visible to clients. `test_representation` is either `null` or a compact description of the reusable isolated synthetic aircraft traced to that source. No documents, subscriptions, credentials, hidden images or other-provider data are returned. `generator_available` reflects authorization, the feature flag, schema and existence of at least one owned source aircraft. Financial availability describes Empty Legs TEST configuration; it does not guarantee that a future reservation is payable. Booking-specific amounts and actions are determined by the existing payment availability endpoint after a booking exists. `charter_test_payments_disabled` is a Charter-only reason and is excluded from this Empty Legs response.
+Each source item contains a whitelist of technical fields, the provider-owned registration, and only images marked visible to clients. `test_reference_eligible` is a preliminary TEST preflight and does not guarantee route or publication approval. `test_representation` is either `null` or a compact description of the reusable isolated synthetic aircraft traced to that source. No documents, subscriptions, credentials, hidden images or other-provider data are returned.
+
+`source_aircraft_available/status/count` describe only the authenticated provider's fleet read. `traceability_schema_available` and `generator_schema_available` describe creation prerequisites separately. If `aircraft.test_source_aircraft_id` is missing, Laravel still returns owned real aircraft, marks TEST generation unavailable, and includes `empty_leg_test_schema_unavailable` in `generation_unavailable_reasons`. Stripe credentials, webhook or payment switches do not control fleet visibility. Financial availability is a separate diagnostic and does not guarantee that a future reservation is payable. Booking-specific amounts and actions are determined by the existing payment availability endpoint after a booking exists. `charter_test_payments_disabled` is a Charter-only reason and is excluded from this Empty Legs response.
 
 Con el flag apagado la consulta devuelve `200`, `feature_enabled: false`, `generator_available: false` y `unavailable_reasons: ["empty_leg_test_auto_inventory_disabled"]`. También informa `empty_leg_test_schema_unavailable` si faltan tablas o columnas de aislamiento, idempotencia o auditoría. El estado financiero se informa por separado.
 

@@ -6,6 +6,8 @@ use App\Modelos\EmptyLegTestProvider;
 use App\Modelos\EmptyLegTestAccount;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
+use App\Servicios\Administracion\FinancialEnvironmentService;
+use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
@@ -259,6 +261,66 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             ->assertJsonPath('test_inventory.feature_enabled', false)
             ->assertJsonPath('test_inventory.generator_available', false)
             ->assertJsonFragment(['empty_leg_test_auto_inventory_disabled']);
+    }
+
+    public function test_owned_aircraft_remain_visible_when_traceability_schema_generator_and_financial_status_are_unavailable(): void
+    {
+        $provider = $this->provider();
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        EmptyLegTestProvider::query()->create([
+            'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'independent fleet read',
+        ]);
+        $source = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => false,
+            'manufacturer' => 'Gulfstream', 'model' => 'G280', 'registration' => 'XA-TRACE',
+        ]);
+        config(['empty_legs.test_auto_inventory_enabled' => false]);
+        $authorization = \Mockery::mock(EmptyLegTestAuthorization::class)->makePartial();
+        $authorization->shouldReceive('traceabilitySchemaReady')->andReturn(false);
+        $this->app->instance(EmptyLegTestAuthorization::class, $authorization);
+        $financial = \Mockery::mock(FinancialEnvironmentService::class);
+        $financial->shouldReceive('status')->andThrow(new \RuntimeException('financial check unavailable'));
+        $this->app->instance(FinancialEnvironmentService::class, $financial);
+
+        $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/test-inventory')
+            ->assertOk()
+            ->assertJsonPath('test_inventory.source_aircraft_status', 'available')
+            ->assertJsonPath('test_inventory.source_aircraft_count', 1)
+            ->assertJsonPath('test_inventory.source_aircraft.0.id', $source->id)
+            ->assertJsonPath('test_inventory.source_aircraft.0.registration', 'XA-TRACE')
+            ->assertJsonPath('test_inventory.traceability_schema_available', false)
+            ->assertJsonPath('test_inventory.generator_available', false)
+            ->assertJsonFragment(['empty_leg_test_schema_unavailable'])
+            ->assertJsonPath('test_inventory.financial_environment.status', 'unavailable')
+            ->assertJsonFragment(['empty_legs_financial_status_unavailable']);
+        $this->assertDatabaseHas('aircraft', [
+            'id' => $source->id, 'provider_id' => $provider->id,
+            'is_empty_leg_test' => false, 'registration' => 'XA-TRACE',
+        ]);
+    }
+
+    public function test_owned_aircraft_read_is_independent_of_disabled_test_and_live_payment_switches(): void
+    {
+        $provider = $this->provider();
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        EmptyLegTestProvider::query()->create([
+            'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'payment isolation read',
+        ]);
+        $source = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => false,
+        ]);
+        config([
+            'empty_legs.payments_enabled' => false,
+            'empty_legs.test_payments_enabled' => false,
+            'empty_legs.live_payments_enabled' => false,
+        ]);
+
+        $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/test-inventory')
+            ->assertOk()
+            ->assertJsonPath('test_inventory.source_aircraft_status', 'available')
+            ->assertJsonPath('test_inventory.source_aircraft.0.id', $source->id)
+            ->assertJsonPath('test_inventory.financial_environment.product_configuration.payments_enabled', false)
+            ->assertJsonPath('test_inventory.financial_environment.product_configuration.mode_payments_enabled', false);
     }
 
     public function test_test_inventory_read_contract_never_lists_another_providers_synthetic_aircraft(): void

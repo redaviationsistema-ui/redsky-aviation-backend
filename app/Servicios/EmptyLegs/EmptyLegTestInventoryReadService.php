@@ -3,13 +3,12 @@
 namespace App\Servicios\EmptyLegs;
 
 use App\Modelos\Aeronave;
-use App\Modelos\EmptyLeg;
 use App\Servicios\Administracion\FinancialEnvironmentService;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
 
-/** Read-only, provider-scoped source aircraft and TEST financial readiness contract. */
+/** Provider-owned fleet read with independent TEST generation and payment diagnostics. */
 class EmptyLegTestInventoryReadService
 {
     public function __construct(
@@ -24,43 +23,64 @@ class EmptyLegTestInventoryReadService
         abort_unless($this->authorization->providerAuthorized($providerId), 403, 'EMPTY_LEG_TEST_PROVIDER_NOT_AUTHORIZED');
 
         $enabled = (bool) config('empty_legs.test_auto_inventory_enabled');
-        $schemaReady = $this->authorization->schemaReady()
-            && Schema::hasColumn('aircraft', 'test_source_aircraft_id')
-            && Schema::hasTable('idempotency_keys') && Schema::hasTable('audit_logs');
-        $sourceAircraft = $schemaReady ? Aeronave::query()
-            ->where('provider_id', $providerId)->where('is_empty_leg_test', false)
-            ->select([
-                'id', 'provider_id', 'manufacturer', 'model', 'model_year', 'category', 'capacity',
-                'base_airport', 'base_airport_id', 'range_km', 'speed_kmh', 'is_empty_leg_test',
-            ])
-            ->with([
-                'baseAirport:id,icao',
-                'images' => fn ($query) => $query->select([
-                    'id', 'aircraft_id', 'kind', 'title', 'image_url', 'is_main', 'visible_to_client', 'sort_order',
-                ])->where('visible_to_client', true)->whereNotNull('image_url')
-                    ->orderByDesc('is_main')->orderBy('sort_order')->orderBy('id'),
-            ])
-            ->orderBy('id')->get() : collect();
+        // This read deliberately does not require the new source-trace column or Stripe.
+        $sourceQueryAvailable = Schema::hasTable('aircraft')
+            && Schema::hasColumns('aircraft', ['provider_id', 'is_empty_leg_test']);
+        $traceabilityAvailable = $this->authorization->traceabilitySchemaReady();
+        $generatorSchemaAvailable = $this->authorization->schemaReady()
+            && $traceabilityAvailable
+            && Schema::hasTable('idempotency_keys')
+            && Schema::hasTable('audit_logs');
 
-        $reusable = $schemaReady ? Aeronave::query()->where('provider_id', $providerId)
-            ->where('is_empty_leg_test', true)->whereNotNull('test_source_aircraft_id')
-            ->where('status', 'inactive')->whereNull('approved_at')
-            ->whereDoesntHave('documents')->whereDoesntHave('suscripcionesAeronave')
-            ->with('images:id,aircraft_id,image_url,is_main,visible_to_client,sort_order')
-            ->orderBy('id')->get()
-            ->filter(fn (Aeronave $aircraft) => $this->eligibility->isSafeSyntheticTestAircraft($aircraft))
-            ->keyBy('test_source_aircraft_id') : collect();
+        $sourceColumns = [
+            'id', 'provider_id', 'manufacturer', 'model', 'model_year', 'category', 'capacity',
+            'base_airport', 'base_airport_id', 'range_km', 'speed_kmh', 'is_empty_leg_test',
+        ];
+        if (Schema::hasColumn('aircraft', 'registration')) $sourceColumns[] = 'registration';
+        $sourceAircraft = $sourceQueryAvailable
+            ? Aeronave::query()->where('provider_id', $providerId)->where('is_empty_leg_test', false)
+                ->select($sourceColumns)
+                ->with([
+                    'baseAirport:id,icao',
+                    'images' => fn ($query) => $query->select([
+                        'id', 'aircraft_id', 'kind', 'title', 'image_url', 'is_main', 'visible_to_client', 'sort_order',
+                    ])->where('visible_to_client', true)->whereNotNull('image_url')
+                        ->orderByDesc('is_main')->orderBy('sort_order')->orderBy('id'),
+                ])->orderBy('id')->get()
+            : collect();
+
+        // Only query for reusable TEST rows when the traceability column exists.
+        $reusable = $generatorSchemaAvailable
+            ? Aeronave::query()->where('provider_id', $providerId)
+                ->where('is_empty_leg_test', true)->whereNotNull('test_source_aircraft_id')
+                ->where('status', 'inactive')->whereNull('approved_at')
+                ->whereDoesntHave('documents')->whereDoesntHave('suscripcionesAeronave')
+                ->orderBy('id')->get()
+                ->filter(fn (Aeronave $aircraft) => $this->eligibility->isSafeSyntheticTestAircraft($aircraft))
+                ->keyBy('test_source_aircraft_id')
+            : collect();
 
         $scopes = $this->authorization->providerAllowedScopes($providerId);
         $sourceRows = $sourceAircraft->map(function (Aeronave $source) use ($reusable): array {
-            $preview = $this->syntheticPreflightCandidate($source);
-            $preflight = $this->eligibility->evaluateSyntheticTest($preview, ['passengers' => 1]);
+            try {
+                $preflight = $this->eligibility->evaluateSyntheticTest(
+                    $this->syntheticPreflightCandidate($source),
+                    ['passengers' => 1],
+                );
+            } catch (\Throwable) {
+                $preflight = [
+                    'eligible' => false,
+                    'reason_codes' => ['test_reference_preflight_unavailable'],
+                ];
+            }
+            $eligible = (bool) ($preflight['eligible'] ?? false);
             $synthetic = $reusable->get((int) $source->id);
 
             return [
                 'id' => (int) $source->id,
                 'manufacturer' => $source->manufacturer,
                 'model' => $source->model,
+                'registration' => $source->registration,
                 'model_year' => $source->model_year,
                 'category' => $source->category,
                 'capacity' => (int) $source->capacity,
@@ -74,9 +94,10 @@ class EmptyLegTestInventoryReadService
                     'image_url' => $image->image_url,
                     'is_main' => (bool) $image->is_main,
                 ])->values()->all(),
+                'test_reference_eligible' => $eligible,
                 'publication_eligibility' => [
                     'state' => 'preflight',
-                    'aircraft_preflight_eligible' => (bool) ($preflight['eligible'] ?? false),
+                    'aircraft_preflight_eligible' => $eligible,
                     'reason_codes' => $preflight['reason_codes'] ?? [],
                     'final_route_and_schedule_validation_required' => true,
                 ],
@@ -91,30 +112,48 @@ class EmptyLegTestInventoryReadService
             ];
         })->values()->all();
 
-        $global = $this->financialEnvironment->status();
-        $stripe = $global['configuration']['stripe_test'] ?? [];
-        $financialReasons = $this->payments->readinessReasons('test');
-        $paymentsAvailable = (bool) ($global['availability']['stripe_test']['empty_legs'] ?? false)
-            && $financialReasons === [];
-        $unavailableReasons = [];
-        if (! $enabled) $unavailableReasons[] = 'empty_leg_test_auto_inventory_disabled';
-        if (! $schemaReady) $unavailableReasons[] = 'empty_leg_test_schema_unavailable';
-        if ($sourceRows === []) $unavailableReasons[] = 'empty_leg_test_source_aircraft_unavailable';
-        $testReasons = array_values(array_diff($global['unavailable_reasons']['test'] ?? [], [
-            // Charter and Empty Legs are independent products. Do not surface Charter readiness
-            // as a reason that blocks or mislabels this Empty Legs TEST form.
-            'charter_test_payments_disabled',
-        ]));
+        $eligibleSourceIds = array_values(array_map(
+            static fn (array $aircraft): int => (int) $aircraft['id'],
+            array_filter($sourceRows, static fn (array $aircraft): bool => $aircraft['test_reference_eligible']),
+        ));
+        $generatorReasons = [];
+        if (! $enabled) $generatorReasons[] = 'empty_leg_test_auto_inventory_disabled';
+        if (! $generatorSchemaAvailable) $generatorReasons[] = 'empty_leg_test_schema_unavailable';
+        if ($sourceRows === []) {
+            $generatorReasons[] = $sourceQueryAvailable
+                ? 'empty_leg_test_source_aircraft_unavailable'
+                : 'empty_leg_test_source_aircraft_schema_unavailable';
+        } elseif ($eligibleSourceIds === []) {
+            $generatorReasons[] = 'empty_leg_test_no_eligible_source_aircraft';
+        }
+        $generatorAvailable = $enabled && $generatorSchemaAvailable && $eligibleSourceIds !== [];
 
-        return [
-            'provider_id' => $providerId,
-            'provider_authorized_scope' => count($scopes['allowed_scopes']) > 1 ? 'both' : 'test',
-            'provider_authorized_scopes' => $scopes['allowed_scopes'],
-            'feature_enabled' => $enabled,
-            'generator_available' => $enabled && $schemaReady && $sourceRows !== [],
-            'source_aircraft' => $sourceRows,
-            'unavailable_reasons' => array_values(array_unique($unavailableReasons)),
-            'financial_environment' => [
+        // Financial readiness is diagnostic only; it cannot fail or empty the fleet read.
+        $financial = [
+            'status' => 'unavailable',
+            'stripe_mode' => 'test',
+            'product_configuration' => [
+                'product' => 'empty_legs',
+                'bookings_enabled' => (bool) config('empty_legs.bookings_enabled'),
+                'payments_enabled' => (bool) config('empty_legs.payments_enabled'),
+                'mode_payments_enabled' => (bool) config('empty_legs.test_payments_enabled'),
+            ],
+            'credentials_compatible' => false,
+            'webhook_configured' => false,
+            'connectivity_verified' => false,
+            'connectivity_check_performed' => false,
+            'payments_available' => false,
+            'unavailable_reasons' => ['empty_legs_financial_status_unavailable'],
+        ];
+        try {
+            $global = $this->financialEnvironment->status();
+            $stripe = $global['configuration']['stripe_test'] ?? [];
+            $financialReasons = $this->payments->readinessReasons('test');
+            $testReasons = array_values(array_diff($global['unavailable_reasons']['test'] ?? [], [
+                'charter_test_payments_disabled',
+            ]));
+            $financial = [
+                'status' => 'available',
                 'stripe_mode' => 'test',
                 'product_configuration' => [
                     'product' => 'empty_legs',
@@ -126,9 +165,31 @@ class EmptyLegTestInventoryReadService
                 'webhook_configured' => (bool) ($stripe['webhook_configured'] ?? false),
                 'connectivity_verified' => false,
                 'connectivity_check_performed' => false,
-                'payments_available' => $paymentsAvailable,
+                'payments_available' => (bool) ($global['availability']['stripe_test']['empty_legs'] ?? false)
+                    && $financialReasons === [],
                 'unavailable_reasons' => array_values(array_unique([...$testReasons, ...$financialReasons])),
-            ],
+            ];
+        } catch (\Throwable) {
+            // Keep the available source fleet and report financial state as unavailable.
+        }
+
+        return [
+            'provider_id' => $providerId,
+            'provider_authorized_scope' => count($scopes['allowed_scopes']) > 1 ? 'both' : 'test',
+            'provider_authorized_scopes' => $scopes['allowed_scopes'],
+            'source_aircraft_available' => $sourceQueryAvailable,
+            'source_aircraft_status' => ! $sourceQueryAvailable ? 'unavailable' : ($sourceRows === [] ? 'empty' : 'available'),
+            'source_aircraft_count' => count($sourceRows),
+            'source_aircraft' => $sourceRows,
+            'test_reference_aircraft_ids' => $eligibleSourceIds,
+            'feature_enabled' => $enabled,
+            'traceability_schema_available' => $traceabilityAvailable,
+            'generator_schema_available' => $generatorSchemaAvailable,
+            'generator_available' => $generatorAvailable,
+            'generation_unavailable_reasons' => array_values(array_unique($generatorReasons)),
+            // Backward-compatible alias; these reasons describe creation, not fleet visibility.
+            'unavailable_reasons' => array_values(array_unique($generatorReasons)),
+            'financial_environment' => $financial,
         ];
     }
 

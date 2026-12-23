@@ -35,6 +35,12 @@ class EmptyLegSyntheticInventoryService
         if (! (bool) config('empty_legs.test_auto_inventory_enabled')) {
             throw new ServiceUnavailableHttpException(null, 'EMPTY_LEG_TEST_AUTO_INVENTORY_DISABLED');
         }
+        if (! Schema::hasColumn('aircraft', 'test_source_aircraft_id')
+            || ! $this->authorization->schemaReady()
+            || ! Schema::hasTable('idempotency_keys')
+            || ! Schema::hasTable('audit_logs')) {
+            throw new ServiceUnavailableHttpException(null, 'EMPTY_LEG_TEST_SCHEMA_UNAVAILABLE');
+        }
 
         return DB::transaction(function () use (
             $actor, $providerId, $sourceAircraftId, $publicationData, $ipAddress, $userAgent, $requestId,

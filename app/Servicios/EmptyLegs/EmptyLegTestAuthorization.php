@@ -33,10 +33,15 @@ class EmptyLegTestAuthorization
     {
         return Schema::hasTable('empty_leg_test_accounts') && Schema::hasTable('empty_leg_test_providers')
             && Schema::hasColumns('aircraft', ['is_empty_leg_test'])
-            && Schema::hasColumns('aircraft', ['test_source_aircraft_id'])
+            && $this->traceabilitySchemaReady()
             && Schema::hasColumns('empty_legs', ['is_test'])
             && Schema::hasColumns('empty_leg_publications', ['is_test'])
             && Schema::hasColumns('empty_leg_bookings', ['is_test']);
+    }
+
+    public function traceabilitySchemaReady(): bool
+    {
+        return Schema::hasTable('aircraft') && Schema::hasColumn('aircraft', 'test_source_aircraft_id');
     }
 
     public function assertSchemaReady(): void
