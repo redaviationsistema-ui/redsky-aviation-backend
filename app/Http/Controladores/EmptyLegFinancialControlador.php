@@ -32,7 +32,8 @@ class EmptyLegFinancialControlador extends ControladorBase
     public function providerLegSummary(Request $request, int $leg): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        abort_if(app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerHasTestClassification((int) $providerId), 404);
+        abort_unless(app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerCommerciallyApproved((int) $providerId), 403,
+            'provider_commercial_approval_required');
         abort_unless(EmptyLeg::query()->where('provider_id', $providerId)->where('is_test', false)->whereKey($leg)->exists(), 404);
 
         return $this->ok(['currencies' => $this->summary(EmptyLegBooking::query()->where('is_test', false)
@@ -313,9 +314,13 @@ class EmptyLegFinancialControlador extends ControladorBase
     private function providerBookings(Request $request): Builder
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $scopes = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class)->providerAllowedScopes((int) $providerId)['allowed_scopes'];
+        abort_unless($scopes !== [], 403, 'EMPTY_LEG_PROVIDER_HAS_NO_ALLOWED_SCOPE');
+        $testScopes = array_map(static fn (string $scope): bool => $scope === 'test', $scopes);
 
-        return EmptyLegBooking::query()->where('is_test', false)
-            ->whereHas('publication.emptyLeg', fn ($q) => $q->where('provider_id', $providerId)->where('is_test', false));
+        return EmptyLegBooking::query()->whereIn('is_test', $testScopes)
+            ->whereHas('publication.emptyLeg', fn ($q) => $q->where('provider_id', $providerId)
+                ->whereColumn('empty_legs.is_test', 'empty_leg_bookings.is_test'));
     }
 
     private function validatedAttemptMode(EmptyLegPaymentAttempt $attempt, ?EmptyLegBooking $booking = null): string

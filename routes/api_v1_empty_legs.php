@@ -19,6 +19,9 @@ $clientTrace = app()->environment('testing') && filter_var(env('EMPTY_LEG_8A3_TR
     : [];
 $clientEmptyLegMiddleware = array_merge(['auth.token', 'role:client'], $clientTrace);
 
+Route::get('/operator/empty-legs/provider-capabilities', [EmptyLegControlador::class, 'providerCapabilities'])
+    ->middleware(['auth.token', 'role:provider']);
+
 Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->group(function () {
     Route::get('/', [EmptyLegControlador::class, 'providerIndex']);
     Route::get('/test-inventory', [EmptyLegControlador::class, 'testInventory']);
@@ -115,13 +118,13 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
 });
 
 Route::get('/operator/empty-leg-bookings/{booking}', [EmptyLegBookingControlador::class, 'providerShow'])
-    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+    ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 Route::get('/operator/empty-leg-bookings/{booking}/contract', [EmptyLegContractControlador::class, 'providerShow'])
-    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+    ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 Route::post('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'createRescheduleProposal'])
-    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+    ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 Route::get('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'providerProposals'])
-    ->middleware(['auth.token', 'role:provider', 'operator.verified'])->whereNumber('booking');
+    ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 
 Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/', [EmptyLegBookingControlador::class, 'adminIndex']);
@@ -148,7 +151,7 @@ Route::prefix('admin/empty-leg-contracts')->middleware(['auth.token', 'role:admi
     Route::get('/{contract}', [EmptyLegContractAdminControlador::class, 'contract'])->whereNumber('contract');
 });
 
-Route::prefix('operator')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
+Route::prefix('operator')->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->group(function () {
     Route::get('/empty-legs/financial-summary', [EmptyLegFinancialControlador::class, 'providerSummary']);
     Route::get('/empty-legs/{leg}/financial-summary', [EmptyLegFinancialControlador::class, 'providerLegSummary'])->whereNumber('leg');
     Route::get('/empty-leg-bookings/{booking}/payments', [EmptyLegFinancialControlador::class, 'providerPayments'])->whereNumber('booking');

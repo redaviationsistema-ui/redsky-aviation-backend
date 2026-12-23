@@ -47,9 +47,7 @@ class EmptyLegTestAdministrationService
     public function associateProvider(Usuario $actor, Proveedor $provider, string $reason, ?string $ip, ?string $agent): EmptyLegTestProvider
     {
         $this->authorization->assertSchemaReady();
-        abort_unless($this->authorization->enabled(), 409, 'empty_leg_test_payments_disabled');
-        abort_if(DB::table('empty_legs')->where('provider_id', $provider->id)->exists(), 409, 'provider_has_existing_empty_legs');
-        abort_if(DB::table('aircraft')->where('provider_id', $provider->id)->where('is_empty_leg_test', false)->exists(), 409, 'provider_has_productive_aircraft');
+        abort_unless($provider->user()->where('role', Usuario::ROLE_PROVIDER)->exists(), 422, 'test_authorization_target_must_be_provider');
         return DB::transaction(function () use ($actor, $provider, $reason, $ip, $agent) {
             $row = EmptyLegTestProvider::query()->where('provider_id', $provider->id)->lockForUpdate()->first();
             $before = $row?->only(['active', 'reason']);

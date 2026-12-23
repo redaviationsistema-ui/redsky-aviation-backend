@@ -115,7 +115,9 @@ class ProviderAircraftFinancialEnvironmentApiTest extends TestCase
         $response = $this->getFinancialEnvironment($user, (int) $aircraft->id)
             ->assertOk()
             ->assertJsonPath('financial_environment.aircraft_scope', 'test')
-            ->assertJsonPath('financial_environment.provider_authorized_scope', 'test')
+            ->assertJsonPath('financial_environment.provider_authorized_scope', 'both')
+            ->assertJsonPath('financial_environment.provider_authorized_scopes.0', 'live')
+            ->assertJsonPath('financial_environment.provider_authorized_scopes.1', 'test')
             ->assertJsonPath('financial_environment.scope_compatible', true)
             ->assertJsonPath('financial_environment.stripe_mode', 'test')
             ->assertJsonPath('financial_environment.product_configuration.product', 'empty_legs');
@@ -138,7 +140,7 @@ class ProviderAircraftFinancialEnvironmentApiTest extends TestCase
             ->assertJsonPath('financial_environment.scope_compatible', false)
             ->assertJsonPath('financial_environment.stripe_mode', null)
             ->assertJsonPath('financial_environment.payments_available', false)
-            ->assertJsonFragment(['test_aircraft_provider_not_classified']);
+            ->assertJsonFragment(['test_provider_authorization_inactive']);
     }
 
     public function test_revoked_test_provider_keeps_test_aircraft_blocked_without_live_fallback(): void
@@ -149,11 +151,33 @@ class ProviderAircraftFinancialEnvironmentApiTest extends TestCase
         $this->getFinancialEnvironment($user, (int) $aircraft->id)
             ->assertOk()
             ->assertJsonPath('financial_environment.aircraft_scope', 'test')
-            ->assertJsonPath('financial_environment.provider_authorized_scope', 'test_revoked')
+            ->assertJsonPath('financial_environment.provider_authorized_scope', 'live')
+            ->assertJsonPath('financial_environment.provider_authorized_scopes', ['live'])
             ->assertJsonPath('financial_environment.scope_compatible', false)
             ->assertJsonPath('financial_environment.stripe_mode', null)
             ->assertJsonPath('financial_environment.payments_available', false)
             ->assertJsonFragment(['test_provider_authorization_inactive']);
+    }
+
+    public function test_dual_authorization_keeps_live_and_test_aircraft_financially_separate(): void
+    {
+        [$provider, $user, $liveAircraft] = $this->ownAircraft(false);
+        $this->authorizeTestProvider((int) $provider->id);
+        $testAircraft = Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => true,
+            'capacity' => 6, 'range_km' => 4000, 'status' => 'inactive', 'approved_at' => null,
+        ]);
+
+        $this->getFinancialEnvironment($user, (int) $liveAircraft->id)
+            ->assertOk()->assertJsonPath('financial_environment.provider_authorized_scope', 'both')
+            ->assertJsonPath('financial_environment.aircraft_scope', 'live')
+            ->assertJsonPath('financial_environment.stripe_mode', 'live')
+            ->assertJsonPath('financial_environment.scope_compatible', true);
+        $this->getFinancialEnvironment($user, (int) $testAircraft->id)
+            ->assertOk()->assertJsonPath('financial_environment.provider_authorized_scope', 'both')
+            ->assertJsonPath('financial_environment.aircraft_scope', 'test')
+            ->assertJsonPath('financial_environment.stripe_mode', 'test')
+            ->assertJsonPath('financial_environment.scope_compatible', true);
     }
 
     public function test_provider_cannot_read_another_providers_aircraft_financial_environment(): void

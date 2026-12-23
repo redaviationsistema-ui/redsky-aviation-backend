@@ -176,8 +176,8 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
         $payload = $this->requestPayload();
         $this->withToken(TokenApi::issue($provider->user))
             ->postJson('/api/v1/operator/empty-legs', $payload, ['Idempotency-Key' => 'revoked-'.Str::uuid()])
-            ->assertNotFound();
-        $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/test-inventory')->assertNotFound();
+            ->assertForbidden();
+        $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/test-inventory')->assertForbidden();
         self::assertSame(0, $provider->aircraft()->count());
     }
 

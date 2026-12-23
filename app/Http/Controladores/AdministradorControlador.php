@@ -259,12 +259,18 @@ class AdministradorControlador extends ControladorBase
     public function providers()
     {
         $providers = Proveedor::query()
+            ->selectSub(DB::table('empty_legs')->selectRaw('count(*)')->whereColumn('empty_legs.provider_id', 'providers.id')
+                ->where('is_test', false), 'commercial_empty_legs_count')
+            ->selectSub(DB::table('empty_legs')->selectRaw('count(*)')->whereColumn('empty_legs.provider_id', 'providers.id')
+                ->where('is_test', true), 'test_empty_legs_count')
             ->with([
                 'user.profile',
                 'companyDocuments:id,provider_id,document_slot,status,document_section',
             ])
             ->withCount([
                 'aircraft',
+                'aircraft as commercial_aircraft_count' => fn ($query) => $query->where('is_empty_leg_test', false),
+                'aircraft as synthetic_test_aircraft_count' => fn ($query) => $query->where('is_empty_leg_test', true),
                 'companyDocuments',
                 'aircraft as active_aircraft_count' => fn ($query) => $query->whereIn('status', ['active', 'approved', 'aprobado', 'aprobada']),
                 'aircraft as trial_aircraft_count' => fn ($query) => $query->where('status', 'trial_active'),
@@ -1375,6 +1381,8 @@ class AdministradorControlador extends ControladorBase
             'legal_documents_count' => count($documents),
             'company_documents_count' => count($documents),
             'aircraft_metrics' => $aircraftMetrics,
+            'commercial_publication_count' => (int) ($provider->commercial_empty_legs_count ?? 0),
+            'test_publication_count' => (int) ($provider->test_empty_legs_count ?? 0),
             'user' => $this->serializeProviderUserSummary($provider->user),
             'aircraft' => $aircraft,
         ];
@@ -1429,6 +1437,8 @@ class AdministradorControlador extends ControladorBase
 
         return [
             'aircraft' => $aircraftCount,
+            'commercial' => (int) ($provider->commercial_aircraft_count ?? $aircraftCount),
+            'synthetic_test' => (int) ($provider->synthetic_test_aircraft_count ?? 0),
             'active' => $activeCount,
             'trial' => $trialCount,
             'pending' => $pendingCount,

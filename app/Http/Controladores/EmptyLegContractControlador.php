@@ -27,14 +27,12 @@ class EmptyLegContractControlador extends ControladorBase
     public function providerShow(Request $request, int $booking)
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification((int) $providerId);
-        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized((int) $providerId), 404);
         $record = EmptyLegBooking::query()->with('publication.emptyLeg.aircraft')
             ->whereKey($booking)
-            ->where('is_test', $classifiedTestProvider)
-            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId)->where('is_test', $classifiedTestProvider))
+            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId))
             ->firstOrFail();
-        if ($classifiedTestProvider) abort_unless($this->testAuthorization->bookingIsSynthetic($record), 404);
+        abort_unless($this->testAuthorization->providerCanAccessScope((int) $providerId, (bool) $record->is_test), 404);
+        if ($record->is_test) abort_unless($this->testAuthorization->bookingIsSynthetic($record), 404);
 
         return $this->ok(['contract_state' => $this->contracts->providerState($record)]);
     }

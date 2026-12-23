@@ -21,25 +21,25 @@ class ProviderEmptyLegFinancialEnvironmentService
         abort_unless((int) $aircraft->provider_id === $providerId, 404);
 
         $isTestAircraft = (bool) $aircraft->is_empty_leg_test;
-        $providerHasTestClassification = $this->testAuthorization->providerHasTestClassification($providerId);
         $providerTestAuthorized = $this->testAuthorization->providerAuthorized($providerId);
-        $providerScope = ! $providerHasTestClassification
-            ? 'live'
-            : ($providerTestAuthorized ? 'test' : 'test_revoked');
-        $scopeCompatible = $isTestAircraft
-            ? ($providerHasTestClassification && $providerTestAuthorized)
-            : ! $providerHasTestClassification;
+        $providerLiveAuthorized = $this->testAuthorization->providerCommerciallyApproved($providerId);
+        $allowedScopes = array_keys(array_filter([
+            'live' => $providerLiveAuthorized,
+            'test' => $providerTestAuthorized,
+        ], static fn (bool $allowed): bool => $allowed));
+        $providerScope = match (count($allowedScopes)) {
+            2 => 'both', 1 => $allowedScopes[0], default => 'none',
+        };
+        $scopeCompatible = $isTestAircraft ? $providerTestAuthorized : $providerLiveAuthorized;
         $stripeMode = $isTestAircraft
             ? ($scopeCompatible ? 'test' : null)
             : 'live';
 
         $scopeReasons = [];
-        if ($isTestAircraft && ! $providerHasTestClassification) {
-            $scopeReasons[] = 'test_aircraft_provider_not_classified';
-        } elseif ($isTestAircraft && ! $providerTestAuthorized) {
+        if ($isTestAircraft && ! $providerTestAuthorized) {
             $scopeReasons[] = 'test_provider_authorization_inactive';
-        } elseif (! $isTestAircraft && $providerHasTestClassification) {
-            $scopeReasons[] = 'provider_test_scope_aircraft_scope_mismatch';
+        } elseif (! $isTestAircraft && ! $providerLiveAuthorized) {
+            $scopeReasons[] = 'provider_commercial_approval_required';
         }
 
         $globalFinancialStatus = $this->financialEnvironment->status();
@@ -65,6 +65,8 @@ class ProviderEmptyLegFinancialEnvironmentService
             'aircraft_scope' => $isTestAircraft ? 'test' : 'live',
             'aircraft_scope_source' => 'aircraft.is_empty_leg_test',
             'provider_authorized_scope' => $providerScope,
+            'provider_authorized_scopes' => $allowedScopes,
+            'provider_commercially_approved' => $providerLiveAuthorized,
             'provider_test_authorized' => $providerTestAuthorized,
             'scope_compatible' => $scopeCompatible,
             'stripe_mode' => $stripeMode,

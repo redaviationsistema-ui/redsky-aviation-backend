@@ -13,6 +13,7 @@ use App\Servicios\EmptyLegs\EmptyLegSyntheticInventoryService;
 use App\Servicios\EmptyLegs\EmptyLegTestInventoryReadService;
 use App\Servicios\EmptyLegs\EmptyLegTimezone;
 use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
+use App\Servicios\EmptyLegs\ProviderEmptyLegCapabilitiesReadService;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use App\Servicios\Reservas\IdempotencyService;
 use Illuminate\Http\JsonResponse;
@@ -30,14 +31,22 @@ class EmptyLegControlador extends ControladorBase
 
     public function providerIndex(Request $request): JsonResponse
     {
-        $filters = $request->validate(['status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived,deleted']]);
+        $filters = $request->validate([
+            'status' => ['sometimes', 'string', 'in:all,draft,published,paused,cancelled,expired,completed,archived,deleted'],
+            'scope' => ['sometimes', 'in:live,test'],
+        ]);
         $status = $filters['status'] ?? 'all';
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
         $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
-        $classifiedTestProvider = $testAuthorization->providerHasTestClassification($providerId);
-        abort_if($classifiedTestProvider && ! $testAuthorization->providerAuthorized($providerId), 404);
+        $allowedScopes = $testAuthorization->providerAllowedScopes($providerId)['allowed_scopes'];
+        if (isset($filters['scope'])) {
+            abort_unless(in_array($filters['scope'], $allowedScopes, true), 403, 'empty_leg_provider_scope_not_authorized');
+            $requestedScopes = [$filters['scope']];
+        } else {
+            $requestedScopes = $allowedScopes;
+        }
         $query = $this->emptyLegs->query()->where('provider_id', $providerId)
-            ->where('is_test', $classifiedTestProvider);
+            ->whereIn('is_test', array_map(static fn (string $scope): bool => $scope === 'test', $requestedScopes));
         if ($status === 'deleted') {
             $query->withTrashed()->whereNotNull('deleted_at')
                 ->whereHas('publication', fn ($publication) => $publication->where('status', Status::Draft->value));
@@ -73,6 +82,14 @@ class EmptyLegControlador extends ControladorBase
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
 
         return $this->ok(['test_inventory' => $inventory->forProvider($providerId)]);
+    }
+
+    public function providerCapabilities(Request $request, ProviderEmptyLegCapabilitiesReadService $capabilities): JsonResponse
+    {
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $provider = \App\Modelos\Proveedor::query()->findOrFail($providerId);
+
+        return $this->ok(['provider_capabilities' => $capabilities->forProvider($provider)]);
     }
 
     public function archive(Request $request, int $leg): JsonResponse
@@ -117,11 +134,9 @@ class EmptyLegControlador extends ControladorBase
     public function providerShow(Request $request, int $leg): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        $testAuthorization = app(\App\Servicios\EmptyLegs\EmptyLegTestAuthorization::class);
-        $classifiedTestProvider = $testAuthorization->providerHasTestClassification($providerId);
-        abort_if($classifiedTestProvider && ! $testAuthorization->providerAuthorized($providerId), 404);
         $result = $this->emptyLegs->query()->withTrashed()->where('provider_id', $providerId)
-            ->where('is_test', $classifiedTestProvider)->findOrFail($leg);
+            ->findOrFail($leg);
+        abort_unless(app(EmptyLegTestAuthorization::class)->providerCanAccessScope($providerId, (bool) $result->is_test), 404);
 
         return $this->ok(['empty_leg' => $this->represent($result)]);
     }
@@ -173,9 +188,20 @@ class EmptyLegControlador extends ControladorBase
             );
         }
 
+        $commercialAircraft = \App\Modelos\Aeronave::query()
+            ->where('provider_id', $providerId)
+            ->where('is_empty_leg_test', false)
+            ->whereKey((int) ($data['aircraft_id'] ?? 0))
+            ->firstOrFail();
+        abort_unless(app(EmptyLegTestAuthorization::class)->providerCommerciallyApproved($providerId), 403,
+            'provider_commercial_approval_required');
+        $data['aircraft_id'] = (int) $commercialAircraft->id;
         $leg = $this->emptyLegs->save($providerId, null, $data);
 
-        return $this->ok(['empty_leg' => $this->represent($leg)], 201);
+        return $this->ok([
+            'empty_leg' => $this->represent($leg),
+            'financial_scope' => 'live',
+        ], 201);
     }
 
     public function update(SaveEmptyLegRequest $request, int $leg): JsonResponse

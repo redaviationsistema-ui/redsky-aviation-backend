@@ -8,6 +8,7 @@ use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegPublication;
 use App\Modelos\Proveedor;
 use App\Modelos\Usuario;
+use App\Servicios\Proveedores\ProveedorServicio;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Database\Eloquent\Builder;
@@ -98,19 +99,43 @@ class EmptyLegTestAuthorization
     public function providerAuthorized(int|Proveedor $provider): bool
     {
         $id = $provider instanceof Proveedor ? (int) $provider->id : $provider;
-        if ($this->inVerifiedDemo()) {
-            return Proveedor::query()->whereKey($id)->whereHas('user', fn (Builder $user) => $user
-                ->where('role', Usuario::ROLE_PROVIDER)->where('status', 'active'))->exists();
-        }
         return Schema::hasTable('empty_leg_test_providers')
             && (bool) \App\Modelos\EmptyLegTestProvider::query()->where('provider_id', $id)->where('active', true)->exists();
+    }
+
+    public function providerCommerciallyApproved(int|Proveedor $provider): bool
+    {
+        $record = $provider instanceof Proveedor ? $provider : Proveedor::query()->find($provider);
+
+        return $record !== null && app(ProveedorServicio::class)->isApproved($record);
+    }
+
+    /** Scope grants are independent and additive: a provider may be LIVE, TEST, both, or neither. */
+    public function providerAllowedScopes(int|Proveedor $provider): array
+    {
+        $live = $this->providerCommerciallyApproved($provider);
+        $test = $this->providerAuthorized($provider);
+
+        return [
+            'live' => $live,
+            'test' => $test,
+            'allowed_scopes' => array_values(array_filter(['live', 'test'], fn (string $scope): bool => $scope === 'live' ? $live : $test)),
+            'unavailable_reasons' => [
+                'live' => $live ? [] : ['provider_commercial_approval_required'],
+                'test' => $test ? [] : ['empty_leg_test_provider_not_authorized'],
+            ],
+        ];
+    }
+
+    public function providerCanAccessScope(int|Proveedor $provider, bool $test): bool
+    {
+        return $test ? $this->providerAuthorized($provider) : $this->providerCommerciallyApproved($provider);
     }
 
     /** Preserve provider TEST classification after revocation. */
     public function providerHasTestClassification(int|Proveedor $provider): bool
     {
         $id = $provider instanceof Proveedor ? (int) $provider->id : $provider;
-        if ($this->inVerifiedDemo()) return Proveedor::query()->whereKey($id)->exists();
         return Schema::hasTable('empty_leg_test_providers')
             && (bool) \App\Modelos\EmptyLegTestProvider::query()->where('provider_id', $id)->exists();
     }

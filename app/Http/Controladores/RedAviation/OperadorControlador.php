@@ -205,6 +205,7 @@ class OperadorControlador extends ControladorBase
                     ->latest('id'),
             ])
             ->where('provider_id', $providerId)
+            ->where('is_empty_leg_test', false)
             ->latest()
             ->paginate($perPage);
 
@@ -232,6 +233,7 @@ class OperadorControlador extends ControladorBase
     public function showAircraft(Request $request, Aeronave $aircraft)
     {
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403);
+        $this->assertCommercialAircraft($aircraft);
 
         $user = $request->user()->loadMissing('activeSuscripcion.plan');
 
@@ -254,6 +256,7 @@ class OperadorControlador extends ControladorBase
     {
         $this->ensureOperationalProviderAccess($request);
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403);
+        $this->assertCommercialAircraft($aircraft);
         $this->rejectForbiddenPayloadFields($request, self::PROVIDER_FORBIDDEN_AIRCRAFT_FIELDS, 'El proveedor no puede modificar estados comerciales u operativos de la aeronave.');
 
         $aircraft->update($this->normalizeAircraftInput($request->validate($this->aircraftRules(false, $aircraft)), $aircraft));
@@ -288,6 +291,7 @@ class OperadorControlador extends ControladorBase
 
         $aircraft = Aeronave::findOrFail($data['aircraft_id']);
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403);
+        $this->assertCommercialAircraft($aircraft);
 
         $availability = DB::transaction(fn () => DisponibilidadAeronave::create($data), 3);
 
@@ -425,6 +429,7 @@ class OperadorControlador extends ControladorBase
     public function subscribeAircraft(Request $request, Aeronave $aircraft)
     {
         abort_if($aircraft->provider_id !== $this->resolvedProviderIdOrAbort($request, 403), 403, 'No puedes suscribir aeronaves de otro proveedor.');
+        $this->assertCommercialAircraft($aircraft);
         $this->ensureOperationalProviderAccess($request);
 
         $data = $request->validate([
@@ -472,6 +477,11 @@ class OperadorControlador extends ControladorBase
             'redirect_to' => '/provider/aircraft/'.$aircraft->id.'/billing',
             'message' => 'La aeronave quedó pendiente de pago. Continúa con la activación mensual en Stripe.',
         ], 201);
+    }
+
+    private function assertCommercialAircraft(Aeronave $aircraft): void
+    {
+        abort_if((bool) $aircraft->is_empty_leg_test, 404, 'El inventario sintético TEST no pertenece a la flota comercial.');
     }
 
     private function aircraftRules(bool $creating = true, ?Aeronave $aircraft = null): array

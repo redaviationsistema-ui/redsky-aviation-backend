@@ -75,10 +75,9 @@ class EmptyLegBookingControlador extends ControladorBase
     public function providerIndex(Request $request, int $leg): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification($providerId);
-        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized($providerId), 404);
-        $testScope = $classifiedTestProvider;
-        $result = EmptyLeg::query()->where('provider_id', $providerId)->where('is_test', $testScope)->findOrFail($leg);
+        $result = EmptyLeg::query()->where('provider_id', $providerId)->findOrFail($leg);
+        $testScope = (bool) $result->is_test;
+        abort_unless($this->testAuthorization->providerCanAccessScope($providerId, $testScope), 404);
 
         return $this->listing(
             $this->bookings->query()->where('publication_id', $result->publication->id)->where('is_test', $testScope),
@@ -89,12 +88,12 @@ class EmptyLegBookingControlador extends ControladorBase
     public function providerShow(Request $request, int $booking): JsonResponse
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
-        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification($providerId);
-        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized($providerId), 404);
+        $record = $this->bookings->query()->whereHas('publication.emptyLeg', fn (Builder $query) => $query
+            ->where('provider_id', $providerId))->findOrFail($booking);
+        abort_unless($this->testAuthorization->providerCanAccessScope($providerId, (bool) $record->is_test), 404);
+        if ($record->is_test) abort_unless($this->testAuthorization->bookingIsSynthetic($record), 404);
 
-        return $this->detail($this->bookings->query()->whereHas('publication.emptyLeg', fn (Builder $query) => $query
-            ->where('provider_id', $providerId)->where('is_test', $classifiedTestProvider))
-            ->where('is_test', $classifiedTestProvider)->findOrFail($booking));
+        return $this->detail($record);
     }
 
     public function adminIndex(Request $request): JsonResponse

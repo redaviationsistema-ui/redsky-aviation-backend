@@ -82,14 +82,15 @@ class EmptyLegTestAdministrationApiTest extends TestCase
         $this->assertSame(3, RegistroAuditoria::query()->where('module', 'empty_leg_test_access')->where('entity', 'empty_leg_test_account')->where('entity_id', $client->id)->count());
     }
 
-    public function test_provider_association_rejects_provider_with_productive_aircraft_or_empty_legs(): void
+    public function test_test_authorization_is_additive_for_providers_with_live_aircraft_and_publications(): void
     {
         $actor = $this->admin(910005);
         $provider = Proveedor::factory()->create();
         Aeronave::factory()->create(['provider_id' => $provider->id]);
 
-        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $provider->id, 'reason' => 'Synthetic provider test'])->assertStatus(409);
-        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $provider->id]);
+        $this->withToken(TokenApi::issue($actor))->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $provider->id, 'reason' => 'Synthetic provider test'])->assertCreated();
+        $this->assertDatabaseHas('empty_leg_test_providers', ['provider_id' => $provider->id, 'active' => true]);
+        $this->assertDatabaseHas('aircraft', ['id' => $provider->aircraft()->firstOrFail()->id, 'is_empty_leg_test' => false]);
 
         $providerWithLeg = Proveedor::factory()->create();
         $aircraft = Aeronave::factory()->create(['provider_id' => $providerWithLeg->id]);
@@ -106,8 +107,9 @@ class EmptyLegTestAdministrationApiTest extends TestCase
             'created_at' => now(),
             'updated_at' => now(),
         ]);
-        $this->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $providerWithLeg->id, 'reason' => 'Existing leg test'])->assertStatus(409);
-        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $providerWithLeg->id]);
+        $this->postJson('/api/v1/admin/empty-legs/test-access/providers', ['provider_id' => $providerWithLeg->id, 'reason' => 'Existing leg test'])->assertCreated();
+        $this->assertDatabaseHas('empty_leg_test_providers', ['provider_id' => $providerWithLeg->id, 'active' => true]);
+        $this->assertDatabaseHas('empty_legs', ['provider_id' => $providerWithLeg->id, 'is_test' => false]);
     }
 
     public function test_audit_rows_record_actor_target_and_before_after_values(): void

@@ -25,6 +25,8 @@
             <file>tests/Feature/EmptyLegBookingTest.php</file>
             <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>
             <file>tests/Feature/EmptyLegTestAdministrationApiTest.php</file>
+            <file>tests/Feature/EmptyLegProviderScopeAuthorizationA1Test.php</file>
+            <file>tests/Feature/ProviderAircraftFinancialEnvironmentApiTest.php</file>
             <file>tests/Feature/EmptyLegTestLiveIsolationApiTest.php</file>
             <file>tests/Feature/EmptyLegSyntheticInventoryCreationTest.php</file>
             <file>tests/Unit/EmptyLegTestSideEffectIsolationTest.php</file>

@@ -24,6 +24,7 @@ class EmptyLegOperationalControlador extends ControladorBase
     {
         $providerId = $request->user()->resolvedProviderId();
         abort_unless($providerId, 403);
+        abort_unless($this->testAuthorization->providerCommerciallyApproved((int) $providerId), 403, 'provider_commercial_approval_required');
         abort_unless(EmptyLeg::query()->where('provider_id', $providerId)->whereKey($leg)->exists(), 404);
 
         return $this->complete($request, $leg);
@@ -40,7 +41,7 @@ class EmptyLegOperationalControlador extends ControladorBase
     {
         $providerId = $request->user()->resolvedProviderId();
         abort_unless($providerId, 403);
-        abort_if($this->testAuthorization->providerHasTestClassification((int) $providerId), 404);
+        abort_unless($this->testAuthorization->providerCommerciallyApproved((int) $providerId), 403, 'provider_commercial_approval_required');
 
         return $this->ok(['completions' => EmptyLegOperationalCompletion::query()
             ->whereIn('empty_leg_id', EmptyLeg::query()->select('id')->where('provider_id', $providerId)->where('is_test', false))
@@ -92,14 +93,11 @@ class EmptyLegOperationalControlador extends ControladorBase
         $user = $request->user();
         $providerId = $user->resolvedProviderId();
         abort_unless($providerId, 403);
-        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification((int) $providerId);
-        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized((int) $providerId), 404);
         $row = EmptyLegBooking::query()->with('publication.emptyLeg')
             ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId))
-            ->where('is_test', $classifiedTestProvider)->findOrFail($booking);
-        abort_unless($classifiedTestProvider
-            ? $this->testAuthorization->bookingIsSynthetic($row)
-            : ! $row->is_test, 404);
+            ->findOrFail($booking);
+        abort_unless($this->testAuthorization->providerCanAccessScope((int) $providerId, (bool) $row->is_test), 404);
+        if ($row->is_test) abort_unless($this->testAuthorization->bookingIsSynthetic($row), 404);
         abort_unless($row->status === EmptyLegBookingStatus::Confirmed, 409, 'Solo se pueden proponer cambios para reservaciones confirmadas.');
         $data = $request->validate([
             'proposed_departure_at' => ['required', 'date'],
@@ -142,13 +140,10 @@ class EmptyLegOperationalControlador extends ControladorBase
     {
         $providerId = $request->user()->resolvedProviderId();
         abort_unless($providerId, 403);
-        $classifiedTestProvider = $this->testAuthorization->providerHasTestClassification((int) $providerId);
-        abort_if($classifiedTestProvider && ! $this->testAuthorization->providerAuthorized((int) $providerId), 404);
-        $owned = EmptyLegBooking::query()->whereKey($booking)
-            ->where('is_test', $classifiedTestProvider)
-            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId)
-                ->where('is_test', $classifiedTestProvider))->exists();
-        abort_unless($owned, 404);
+        $owned = EmptyLegBooking::query()->whereKey($booking)->with('publication.emptyLeg')
+            ->whereHas('publication.emptyLeg', fn ($query) => $query->where('provider_id', $providerId))->first();
+        abort_unless($owned && $this->testAuthorization->providerCanAccessScope((int) $providerId, (bool) $owned->is_test), 404);
+        if ($owned->is_test) abort_unless($this->testAuthorization->bookingIsSynthetic($owned), 404);
 
         return $this->ok(['proposals' => EmptyLegRescheduleProposal::query()->where('booking_id', $booking)->latest('id')->paginate(25)]);
     }

@@ -126,12 +126,13 @@ class EmptyLegService
             $aircraft = Aeronave::query()->where('provider_id', $providerId)
                 ->lockForUpdate()->findOrFail($leg->aircraft_id);
             $testAuth = app(EmptyLegTestAuthorization::class);
-            $testProvider = $testAuth->providerAuthorized($providerId);
-            abort_unless((bool) $aircraft->is_empty_leg_test === $testProvider, 409, 'empty_leg_aircraft_scope_mismatch');
-            if ($leg->exists) abort_unless((bool) $leg->is_test === $testProvider && (bool) $publication->is_test === $testProvider, 409, 'empty_leg_scope_immutable');
+            $testScope = (bool) $aircraft->is_empty_leg_test;
+            abort_unless($testAuth->providerCanAccessScope($providerId, $testScope), 403,
+                $testScope ? 'empty_leg_test_provider_not_authorized' : 'provider_commercial_approval_required');
+            if ($leg->exists) abort_unless((bool) $leg->is_test === $testScope && (bool) $publication->is_test === $testScope, 409, 'empty_leg_scope_immutable');
             else {
-                $leg->is_test = $testProvider;
-                $publication->is_test = $testProvider;
+                $leg->is_test = $testScope;
+                $publication->is_test = $testScope;
             }
 
             if ($leg->exists) {
@@ -340,12 +341,7 @@ class EmptyLegService
     private function assertProviderScope(int $providerId, EmptyLeg $leg): void
     {
         $authorization = app(EmptyLegTestAuthorization::class);
-        if ($authorization->providerHasTestClassification($providerId)) {
-            abort_unless($authorization->providerAuthorized($providerId) && (bool) $leg->is_test, 404);
-            return;
-        }
-
-        abort_unless(! (bool) $leg->is_test, 404);
+        abort_unless($authorization->providerCanAccessScope($providerId, (bool) $leg->is_test), 404);
     }
 
     public function permanentDeletionBlockReason(EmptyLeg $leg, ?EmptyLegPublication $publication = null): ?string

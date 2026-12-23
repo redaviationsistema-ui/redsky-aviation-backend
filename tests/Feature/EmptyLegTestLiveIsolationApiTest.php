@@ -79,6 +79,11 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
         config(['financial_environment.environment' => 'demo']);
         $provider = $this->provider();
+        $admin = Usuario::factory()->create(['role' => Usuario::ROLE_ADMIN, 'status' => 'active']);
+        EmptyLegTestProvider::query()->create([
+            'provider_id' => $provider->id, 'authorized_by' => $admin->id,
+            'active' => true, 'reason' => 'Explicit provider TEST authorization for A1 fixture',
+        ]);
         $leg = $this->legForProvider($provider->id, true);
         return app(EmptyLegService::class)->transition($provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, null);
     }
@@ -134,14 +139,14 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->getJson('/api/v1/client/empty-legs/'.$live->id)->assertNotFound();
     }
 
-    public function test_verified_demo_client_can_book_and_pay_test_without_individual_test_authorization(): void
+    public function test_verified_demo_client_can_book_and_pay_test_without_account_authorization_but_provider_requires_explicit_test_grant(): void
     {
         $leg = $this->publishedDemo();
         self::assertSame('demo-synthetic-v1', app(EmptyLegContractService::class)->approvedTemplateVersion());
         $client = $this->client();
         $client->forceFill(['status' => 'active'])->save();
         $this->assertDatabaseMissing('empty_leg_test_accounts', ['user_id' => $client->id]);
-        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $leg->provider_id]);
+        $this->assertDatabaseHas('empty_leg_test_providers', ['provider_id' => $leg->provider_id, 'active' => true]);
 
         $this->withToken(TokenApi::issue($client));
         $this->getJson('/api/v1/client/empty-legs/'.$leg->id)->assertOk();
