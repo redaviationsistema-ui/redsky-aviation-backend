@@ -2,7 +2,6 @@
 
 namespace App\Servicios\Administracion;
 
-use App\Servicios\EmptyLegs\EmptyLegPaymentService;
 use Illuminate\Support\Facades\DB;
 
 class FinancialEnvironmentService
@@ -24,30 +23,43 @@ class FinancialEnvironmentService
         };
         $test = $stripe('test');
         $live = $stripe('live');
-        $reasons = [];
+        $reasons = ['test' => [], 'live' => []];
         foreach (['test' => $test, 'live' => $live] as $mode => $state) {
-            if (! $state['credentials_compatible']) $reasons[] = "stripe_{$mode}_credentials_incompatible";
-            if (! $state['webhook_configured']) $reasons[] = "stripe_{$mode}_webhook_unconfigured_or_mode_mismatch";
+            if (! $state['credentials_compatible']) $reasons[$mode][] = "stripe_{$mode}_credentials_incompatible";
+            if (! $state['webhook_configured']) $reasons[$mode][] = "stripe_{$mode}_webhook_unconfigured_or_mode_mismatch";
         }
         $pg = DB::getDriverName() === 'pgsql';
-        $environment = app()->environment('production') ? 'live' : ($test['credentials_compatible'] ? 'demo' : 'unknown');
+        $modeAvailable = static fn (string $mode, array $state): bool => $state['credentials_compatible'] && $state['webhook_configured'];
+        $testBaseAvailable = $modeAvailable('test', $test) && $pg;
+        $liveBaseAvailable = $modeAvailable('live', $live) && $pg;
+        foreach (['test' => $testBaseAvailable, 'live' => $liveBaseAvailable] as $mode => $available) {
+            if (! $pg) $reasons[$mode][] = 'postgresql_required';
+            if (! $available) continue;
+            if ($mode === 'test') {
+                if (! config('empty_legs.payments_enabled') || ! config('empty_legs.test_payments_enabled')) $reasons[$mode][] = 'empty_legs_test_payments_disabled';
+                if (! config('charter_payments.test_payments_enabled') || ! config('charter_payments.payment_writes_enabled')) $reasons[$mode][] = 'charter_test_payments_disabled';
+            } else {
+                if (! config('empty_legs.payments_enabled') || ! config('empty_legs.live_payments_enabled')) $reasons[$mode][] = 'empty_legs_live_payments_disabled';
+                if (! config('charter_payments.live_payments_enabled') || ! config('charter_payments.payment_writes_enabled')) $reasons[$mode][] = 'charter_live_payments_disabled';
+            }
+        }
         return [
-            'environment' => $environment,
-            'stripe_mode_allowed' => $environment === 'demo' ? 'test' : ($environment === 'live' ? 'live' : 'unknown'),
+            // There is one backend. TEST and LIVE are isolated per persisted booking/reservation.
+            'environment' => app()->environment('production') ? 'live' : 'unknown',
+            'stripe_mode_allowed' => 'per_booking',
             'products' => ['charter' => true, 'empty_legs' => true],
             'availability' => [
-                'charter_payments' => (bool) config('charter_payments.payment_writes_enabled') && (bool) config('charter_payments.test_payments_enabled') && $test['credentials_compatible'] && $test['webhook_configured'],
-                'empty_legs_payments' => (bool) config('empty_legs.payments_enabled') && (bool) config('empty_legs.test_payments_enabled') && $test['credentials_compatible'] && $test['webhook_configured'],
+                'stripe_test' => ['configured' => $testBaseAvailable, 'empty_legs' => $testBaseAvailable && (bool) config('empty_legs.payments_enabled') && (bool) config('empty_legs.test_payments_enabled'), 'charter' => $testBaseAvailable && (bool) config('charter_payments.payment_writes_enabled') && (bool) config('charter_payments.test_payments_enabled')],
+                'stripe_live' => ['configured' => $liveBaseAvailable, 'empty_legs' => $liveBaseAvailable && (bool) config('empty_legs.payments_enabled') && (bool) config('empty_legs.live_payments_enabled'), 'charter' => $liveBaseAvailable && (bool) config('charter_payments.payment_writes_enabled') && (bool) config('charter_payments.live_payments_enabled')],
             ],
             'configuration' => [
-                'database_isolated' => $pg && ! app()->environment('production'),
-                'credentials_compatible' => $environment === 'demo' ? $test['credentials_compatible'] : $live['credentials_compatible'],
-                'webhook_configured' => $environment === 'demo' ? $test['webhook_configured'] : $live['webhook_configured'],
+                'database_driver' => DB::getDriverName(),
+                'test_live_isolated_by_persisted_reservation_scope' => true,
                 'operational' => false,
                 'stripe_test' => $test,
                 'stripe_live' => $live,
             ],
-            'unavailable_reasons' => array_values(array_unique($reasons)),
+            'unavailable_reasons' => $reasons,
         ];
     }
 }
