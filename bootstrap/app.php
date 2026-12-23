@@ -36,6 +36,7 @@ use App\Http\Intermediarios\VerificarAccesoActivo;
 use App\Http\Intermediarios\VerificarDemo;
 use App\Http\Intermediarios\VerificarLimitePlanIntermediario;
 use App\Http\Intermediarios\VerificarProveedorAprobado;
+use App\Http\Intermediarios\VerificarProveedorEmptyLeg;
 use App\Http\Intermediarios\VerificarSuscripcion;
 use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
 use Illuminate\Auth\AuthenticationException;
@@ -163,6 +164,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'premium' => AsegurarAccesoPremium::class,
             'anti_broker.filter' => FiltroAntiBrokerIntermediario::class,
             'operator.verified' => VerificarProveedorAprobado::class,
+            'operator.empty-leg-provider' => VerificarProveedorEmptyLeg::class,
             'plan.limit' => VerificarLimitePlanIntermediario::class,
             'subscription.active' => VerificarAccesoActivo::class,
             'trial.active' => VerificarDemo::class,

@@ -315,6 +315,60 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.MXN.received_minor', 0);
     }
 
+    public function test_test_payments_run_in_production_app_environment_while_live_payment_gate_stays_closed(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+        config([
+            'financial_environment.environment' => 'live',
+            'empty_legs.bookings_enabled' => true,
+            'empty_legs.payments_enabled' => true,
+            'empty_legs.test_payments_enabled' => true,
+            'empty_legs.live_payments_enabled' => false,
+        ]);
+
+        $test = $this->publishedTest();
+        $testClient = $this->client();
+        $this->authorizeClient($testClient);
+        $this->withToken(TokenApi::issue($testClient));
+        $testBooking = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'prod-test-hold-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $testPath = '/api/v1/client/empty-leg-bookings/'.$testBooking;
+        $this->putJson($testPath.'/passengers', ['passengers' => [['full_name' => 'Production TEST passenger']]])->assertOk();
+        $testPayment = $this->postJson($testPath.'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'prod-test-payment-'.Str::uuid()])->assertCreated()
+            ->assertJsonPath('payment.payment_mode', 'test');
+        $testAttempt = EmptyLegPaymentAttempt::query()->where('uuid', $testPayment->json('payment.id'))->firstOrFail();
+        self::assertSame('test', $testAttempt->stripe_mode);
+        self::assertSame('test', $testAttempt->financial_scope);
+        self::assertFalse((bool) $testAttempt->livemode);
+        self::assertStringStartsWith('pi_test_', (string) $testAttempt->stripe_payment_intent_id);
+        $testIntent = $this->gateway->retrievePaymentIntent((string) $testAttempt->stripe_payment_intent_id, 'test');
+        $testIntent->status = 'succeeded';
+        $testIntent->amount_received = $testIntent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent(
+            $testIntent, 'payment_intent.succeeded', 'evt_prod_test_'.Str::uuid(), now('UTC')->timestamp,
+            'webhook', null, false,
+        );
+        $this->assertDatabaseHas('empty_leg_bookings', [
+            'id' => $testBooking, 'is_test' => true, 'financial_status' => 'partially_paid',
+        ]);
+        $this->assertDatabaseCount('reservations', 0);
+        $this->assertDatabaseCount('payments', 0);
+
+        $live = $this->publishedLive();
+        $liveClient = $this->client();
+        $this->withToken(TokenApi::issue($liveClient));
+        $liveBooking = (int) $this->postJson('/api/v1/client/empty-legs/'.$live->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'prod-live-hold-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $livePath = '/api/v1/client/empty-leg-bookings/'.$liveBooking;
+        $this->putJson($livePath.'/passengers', ['passengers' => [['full_name' => 'Commercial passenger']]])->assertOk();
+        $this->postJson($livePath.'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'prod-live-payment-'.Str::uuid()])->assertServiceUnavailable()
+            ->assertJsonPath('code', 'EMPTY_LEG_PAYMENTS_UNAVAILABLE');
+        self::assertCount(1, $this->gateway->createdParameters);
+        self::assertSame(0, EmptyLegPaymentAttempt::query()->where('booking_id', $liveBooking)->count());
+    }
+
     public function test_test_switch_and_credentials_fail_closed_and_revoked_account_cannot_start_payment(): void
     {
         $test = $this->publishedTest();

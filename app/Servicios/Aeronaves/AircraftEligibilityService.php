@@ -34,12 +34,52 @@ final class AircraftEligibilityService
             : Aeronave::query()
                 ->with(['provider', 'documents', 'baseAirport'])
                 ->find($aircraft);
+        return $this->evaluateResolved($resolved, $context, false);
+    }
+
+    /** TEST-only commercial/operational preflight that never asserts live approvals or documents. */
+    public function evaluateSyntheticTest(Aeronave $aircraft, array $context): array
+    {
+        $resolved = $aircraft->loadMissing(['provider', 'documents', 'baseAirport']);
+        if (! $this->isSafeSyntheticTestAircraft($resolved)) {
+            return $this->result($resolved, $context, ['SYNTHETIC_TEST_TEMPLATE_REQUIRED'], [], [], true, true);
+        }
+
+        return $this->evaluateResolved($resolved, $context, true);
+    }
+
+    public function isSafeSyntheticTestAircraft(Aeronave $aircraft): bool
+    {
+        $aircraft->loadMissing(['documents', 'suscripcionesAeronave']);
+        if (! (bool) $aircraft->is_empty_leg_test
+            || ! str_starts_with(strtoupper((string) $aircraft->registration), 'TST-')
+            || $this->normalize($aircraft->status) !== 'inactive'
+            || $aircraft->approved_at !== null
+            || $aircraft->documents->isNotEmpty()
+            || $aircraft->suscripcionesAeronave->isNotEmpty()) {
+            return false;
+        }
+
+        foreach ((array) config('empty_legs.test_aircraft_templates', []) as $template) {
+            if ((string) ($template['model'] ?? '') === (string) $aircraft->model
+                && (string) ($template['category'] ?? '') === (string) $aircraft->category
+                && (int) $aircraft->capacity >= (int) ($template['capacity'] ?? PHP_INT_MAX)
+                && (int) $aircraft->range_km >= (int) ($template['range_km'] ?? PHP_INT_MAX)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function evaluateResolved(?Aeronave $resolved, array $context, bool $syntheticTest): array
+    {
         $reasons = [];
         $warnings = [];
         $rules = [];
 
         if (! $resolved) {
-            return $this->result(null, $context, ['AIRCRAFT_NOT_FOUND'], [], ['aircraft_exists' => false]);
+            return $this->result(null, $context, ['AIRCRAFT_NOT_FOUND'], [], ['aircraft_exists' => false], true, $syntheticTest);
         }
 
         $provider = $resolved->provider;
@@ -48,12 +88,12 @@ final class AircraftEligibilityService
         $rules['aircraft_status'] = $status;
         $rules['aircraft_operational_status'] = $operationalStatus;
 
-        if (
+        if (! $syntheticTest && (
             ! in_array($status, self::ACTIVE_AIRCRAFT_STATUSES, true)
             || in_array($status, self::NON_OPERATIONAL_STATUSES, true)
             || in_array($operationalStatus, self::NON_OPERATIONAL_STATUSES, true)
             || ($resolved->is_active !== null && ! $resolved->is_active)
-        ) {
+        )) {
             $reasons[] = in_array($status, ['maintenance', 'mantenimiento'], true)
                 || in_array($operationalStatus, ['maintenance', 'mantenimiento'], true)
                     ? 'AIRCRAFT_IN_MAINTENANCE'
@@ -64,11 +104,11 @@ final class AircraftEligibilityService
         $providerOperatorStatus = $this->normalize($provider?->operator_status);
         if (! $provider) {
             $reasons[] = 'PROVIDER_NOT_FOUND';
-        } elseif (
+        } elseif (! $syntheticTest && (
             ! $provider->isApprovedForOperations()
             || in_array($providerStatus, self::NON_OPERATIONAL_STATUSES, true)
             || in_array($providerOperatorStatus, self::NON_OPERATIONAL_STATUSES, true)
-        ) {
+        )) {
             $reasons[] = 'PROVIDER_NOT_APPROVED';
         }
         $rules['provider_approval_status'] = $provider?->resolvedApprovalStatus();
@@ -130,27 +170,31 @@ final class AircraftEligibilityService
             $reasons[] = 'REQUIRED_AMENITY_MISSING';
         }
 
-        $documentState = $this->aircraftStateService->evaluateDocuments($resolved);
-        $documentFiles = (int) ($documentState['files_count'] ?? 0);
-        if ($documentFiles === 0) {
-            $warnings[] = 'DOCUMENTS_NOT_DIGITIZED';
+        if ($syntheticTest) {
+            $rules['documents'] = ['policy' => 'not_applicable_to_synthetic_test', 'valid' => null];
         } else {
-            if ((int) ($documentState['expired'] ?? 0) > 0) {
-                $reasons[] = 'DOCUMENT_EXPIRED';
+            $documentState = $this->aircraftStateService->evaluateDocuments($resolved);
+            $documentFiles = (int) ($documentState['files_count'] ?? 0);
+            if ($documentFiles === 0) {
+                $warnings[] = 'DOCUMENTS_NOT_DIGITIZED';
+            } else {
+                if ((int) ($documentState['expired'] ?? 0) > 0) {
+                    $reasons[] = 'DOCUMENT_EXPIRED';
+                }
+                if ((int) ($documentState['rejected'] ?? 0) > 0) {
+                    $reasons[] = 'DOCUMENT_NOT_APPROVED';
+                }
+                if ((int) ($documentState['pending'] ?? 0) > 0 || (int) ($documentState['missing'] ?? 0) > 0) {
+                    $reasons[] = 'DOCUMENT_NOT_APPROVED';
+                }
             }
-            if ((int) ($documentState['rejected'] ?? 0) > 0) {
-                $reasons[] = 'DOCUMENT_NOT_APPROVED';
-            }
-            if ((int) ($documentState['pending'] ?? 0) > 0 || (int) ($documentState['missing'] ?? 0) > 0) {
-                $reasons[] = 'DOCUMENT_NOT_APPROVED';
-            }
+            $rules['documents'] = [
+                'required_keys' => collect($documentState['requirements'] ?? [])->pluck('key')->values()->all(),
+                'files_count' => $documentFiles,
+                'valid' => (bool) ($documentState['valid'] ?? false),
+                'legacy_missing_policy' => 'warning_until_global_enforcement',
+            ];
         }
-        $rules['documents'] = [
-            'required_keys' => collect($documentState['requirements'] ?? [])->pluck('key')->values()->all(),
-            'files_count' => $documentFiles,
-            'valid' => (bool) ($documentState['valid'] ?? false),
-            'legacy_missing_policy' => 'warning_until_global_enforcement',
-        ];
 
         $start = $context['requested_start'] ?? null;
         $end = $context['requested_end'] ?? null;
@@ -183,7 +227,7 @@ final class AircraftEligibilityService
             || array_key_exists('temporally_available', $context)
             || (bool) ($start && $end);
 
-        return $this->result($resolved, $context, $reasons, $warnings, $rules, $temporallyAvailable);
+        return $this->result($resolved, $context, $reasons, $warnings, $rules, $temporallyAvailable, $syntheticTest);
     }
 
     private function result(
@@ -193,6 +237,7 @@ final class AircraftEligibilityService
         array $warnings,
         array $rules,
         bool $temporallyAvailable = true,
+        bool $syntheticTest = false,
     ): array {
         $reasonCodes = array_values(array_unique($reasons));
         $commercialReasons = array_intersect($reasonCodes, [
@@ -205,16 +250,16 @@ final class AircraftEligibilityService
         ]);
         $checks = [
             'aircraft_exists' => ! in_array('AIRCRAFT_NOT_FOUND', $reasonCodes, true),
-            'aircraft_active' => ! in_array('AIRCRAFT_NOT_ACTIVE', $reasonCodes, true)
-                && ! in_array('AIRCRAFT_IN_MAINTENANCE', $reasonCodes, true),
-            'provider_approved' => ! in_array('PROVIDER_NOT_FOUND', $reasonCodes, true)
-                && ! in_array('PROVIDER_NOT_APPROVED', $reasonCodes, true),
+            'aircraft_active' => $syntheticTest ? null : (! in_array('AIRCRAFT_NOT_ACTIVE', $reasonCodes, true)
+                && ! in_array('AIRCRAFT_IN_MAINTENANCE', $reasonCodes, true)),
+            'provider_approved' => $syntheticTest ? null : (! in_array('PROVIDER_NOT_FOUND', $reasonCodes, true)
+                && ! in_array('PROVIDER_NOT_APPROVED', $reasonCodes, true)),
             'capacity_valid' => ! in_array('INSUFFICIENT_CAPACITY', $reasonCodes, true)
                 && ! in_array('INVALID_AIRCRAFT_DATA', $reasonCodes, true),
             'range_valid' => ! in_array('INSUFFICIENT_RANGE', $reasonCodes, true)
                 && ! in_array('INVALID_AIRCRAFT_DATA', $reasonCodes, true),
-            'documents_valid' => ! in_array('DOCUMENT_EXPIRED', $reasonCodes, true)
-                && ! in_array('DOCUMENT_NOT_APPROVED', $reasonCodes, true),
+            'documents_valid' => $syntheticTest ? null : (! in_array('DOCUMENT_EXPIRED', $reasonCodes, true)
+                && ! in_array('DOCUMENT_NOT_APPROVED', $reasonCodes, true)),
             'available' => $temporallyAvailable && ! in_array('AIRCRAFT_NOT_AVAILABLE', $reasonCodes, true),
         ];
 
@@ -230,6 +275,7 @@ final class AircraftEligibilityService
             'warnings' => array_values(array_unique($warnings)),
             'evaluated_rules' => $rules,
             'rule_version' => self::RULE_VERSION,
+            'eligibility_scope' => $syntheticTest ? 'synthetic_test' : 'live',
             'aircraft_id' => $aircraft?->id,
             'provider_id' => $aircraft?->provider_id,
             'evaluated_at' => Carbon::parse($context['evaluated_at'] ?? Carbon::now())->toISOString(),

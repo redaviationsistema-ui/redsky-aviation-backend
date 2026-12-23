@@ -12,8 +12,13 @@ class SaveEmptyLegRequest extends FormRequest
         $presence = $this->isMethod('POST') ? 'required' : 'sometimes';
         $instant = ['required', 'date', 'date_format:Y-m-d\TH:i:sP,Y-m-d\TH:i:s\Z,Y-m-d\TH:i:s.vP,Y-m-d\TH:i:s.v\Z,Y-m-d\TH:i:s.uP,Y-m-d\TH:i:s.u\Z'];
 
+        $aircraftReference = $this->isMethod('POST')
+            ? ['sometimes', 'required_without:aircraft_id', 'string', Rule::in(array_keys((array) config('empty_legs.test_aircraft_templates', []))), Rule::prohibitedIf($this->filled('aircraft_id'))]
+            : ['missing'];
+
         return [
-            'aircraft_id' => [$presence, 'required', 'integer', 'min:1'],
+            'aircraft_id' => [$this->isMethod('POST') ? 'required_without:aircraft_reference' : 'sometimes', 'nullable', 'integer', 'min:1', Rule::prohibitedIf($this->filled('aircraft_reference'))],
+            'aircraft_reference' => $aircraftReference,
             'origin_airport_id' => [$presence, 'required', 'integer', 'min:1'],
             'destination_airport_id' => [$presence, 'required', 'integer', 'min:1'],
             'origin_timezone' => ['sometimes', 'nullable', 'string', 'max:100', Rule::in([...\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC), 'UTC'])],

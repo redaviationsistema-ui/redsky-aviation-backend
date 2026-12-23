@@ -19,8 +19,9 @@ $clientTrace = app()->environment('testing') && filter_var(env('EMPTY_LEG_8A3_TR
     : [];
 $clientEmptyLegMiddleware = array_merge(['auth.token', 'role:client'], $clientTrace);
 
-Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider', 'operator.verified'])->group(function () {
+Route::prefix('operator/empty-legs')->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->group(function () {
     Route::get('/', [EmptyLegControlador::class, 'providerIndex']);
+    Route::get('/test-inventory', [EmptyLegControlador::class, 'testInventory']);
     Route::post('/', [EmptyLegControlador::class, 'store']);
     Route::get('/{leg}', [EmptyLegControlador::class, 'providerShow'])->whereNumber('leg');
     Route::get('/{leg}/bookings', [EmptyLegBookingControlador::class, 'providerIndex'])->whereNumber('leg');

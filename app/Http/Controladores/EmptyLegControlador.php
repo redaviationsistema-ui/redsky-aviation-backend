@@ -9,8 +9,12 @@ use App\Modelos\EmptyLeg;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegAircraftProtection;
 use App\Servicios\EmptyLegs\EmptyLegInventory;
+use App\Servicios\EmptyLegs\EmptyLegSyntheticInventoryService;
+use App\Servicios\EmptyLegs\EmptyLegTestInventoryReadService;
 use App\Servicios\EmptyLegs\EmptyLegTimezone;
+use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
 use App\Servicios\EmptyLegs\EmptyLegService;
+use App\Servicios\Reservas\IdempotencyService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -20,6 +24,8 @@ class EmptyLegControlador extends ControladorBase
         private readonly EmptyLegService $emptyLegs,
         private readonly EmptyLegInventory $inventory,
         private readonly EmptyLegAircraftProtection $protection,
+        private readonly IdempotencyService $idempotency,
+        private readonly EmptyLegSyntheticInventoryService $syntheticInventory,
     ) {}
 
     public function providerIndex(Request $request): JsonResponse
@@ -60,6 +66,13 @@ class EmptyLegControlador extends ControladorBase
             ->latest('id')->paginate(20)->through(fn (EmptyLeg $leg) => $this->represent($leg));
 
         return $this->ok(['empty_legs' => $legs]);
+    }
+
+    public function testInventory(Request $request, EmptyLegTestInventoryReadService $inventory): JsonResponse
+    {
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+
+        return $this->ok(['test_inventory' => $inventory->forProvider($providerId)]);
     }
 
     public function archive(Request $request, int $leg): JsonResponse
@@ -115,7 +128,52 @@ class EmptyLegControlador extends ControladorBase
 
     public function store(SaveEmptyLegRequest $request): JsonResponse
     {
-        $leg = $this->emptyLegs->save($this->resolvedProviderIdOrAbort($request, 403), null, $request->validated());
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        $data = $request->validated();
+        if (filled($data['aircraft_reference'] ?? null)) {
+            abort_unless(app(EmptyLegTestAuthorization::class)->providerAuthorized($providerId),
+                403, 'EMPTY_LEG_TEST_PROVIDER_NOT_AUTHORIZED');
+            abort_unless((bool) config('empty_legs.test_auto_inventory_enabled'),
+                503, 'EMPTY_LEG_TEST_AUTO_INVENTORY_DISABLED');
+            $idempotencyKey = trim((string) $request->header('Idempotency-Key', ''));
+            abort_unless(strlen($idempotencyKey) >= 8 && strlen($idempotencyKey) <= 128,
+                422, 'EMPTY_LEG_TEST_AUTO_INVENTORY_IDEMPOTENCY_KEY_REQUIRED');
+
+            return $this->idempotency->replayOrRun(
+                $request,
+                'empty_leg.test_auto_inventory.create',
+                '',
+                ['provider_id' => $providerId, ...$data],
+                function () use ($request, $providerId, $data): JsonResponse {
+                    $result = $this->syntheticInventory->createDraft(
+                        $request->user(),
+                        $providerId,
+                        (string) $data['aircraft_reference'],
+                        $data,
+                        $request->ip(),
+                        $request->userAgent(),
+                        $request->header('X-Request-ID'),
+                    );
+                    $leg = $result['empty_leg'];
+
+                    return $this->ok([
+                        'empty_leg' => $this->represent($leg),
+                        'financial_scope' => 'test',
+                        'test_inventory' => [
+                            'template_code' => $result['template_code'],
+                            'aircraft_id' => (int) $result['aircraft']->id,
+                            'aircraft_created' => $result['aircraft_created'],
+                            'synthetic' => true,
+                            'operationally_approved' => false,
+                            'documents_created' => false,
+                            'subscriptions_created' => false,
+                        ],
+                    ], 201);
+                },
+            );
+        }
+
+        $leg = $this->emptyLegs->save($providerId, null, $data);
 
         return $this->ok(['empty_leg' => $this->represent($leg)], 201);
     }
@@ -229,6 +287,8 @@ class EmptyLegControlador extends ControladorBase
         if ($client) {
             $data['publication']['can_book'] = $availabilityStatus === 'available';
         } else {
+            $data['is_test'] = (bool) $leg->is_test;
+            $data['financial_scope'] = $leg->is_test ? 'test' : 'live';
             $data['provider_id'] = $leg->provider_id;
             $data['publication']['allowed_actions'] = $this->emptyLegs->allowedActions($leg);
             if ($publication->archived_at) {

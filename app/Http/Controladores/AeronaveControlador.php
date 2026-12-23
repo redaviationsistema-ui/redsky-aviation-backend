@@ -11,6 +11,7 @@ use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Aeronaves\AircraftStateService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
+use App\Servicios\EmptyLegs\ProviderEmptyLegFinancialEnvironmentService;
 use App\Servicios\Vuelos\ClimbDescentCategoryResolver;
 use Carbon\Carbon;
 use Illuminate\Http\UploadedFile;
@@ -178,6 +179,18 @@ class AeronaveControlador extends ControladorBase
             'aircraft' => $this->buildProviderAircraftResponse($aircraft, $state),
             'state' => $state,
         ]);
+    }
+
+    public function financialEnvironment(
+        Request $request,
+        Aeronave $aircraft,
+        ProviderEmptyLegFinancialEnvironmentService $financialEnvironment,
+    ) {
+        abort_unless($request->user()->hasRole('provider') && ! $request->user()->hasRole('admin'), 403);
+        $providerId = $this->resolvedProviderIdOrAbort($request, 403);
+        abort_unless((int) $aircraft->provider_id === $providerId, 404);
+
+        return $this->ok(['financial_environment' => $financialEnvironment->forAircraft($providerId, $aircraft)]);
     }
 
     public function update(Request $request, Aeronave $aircraft)

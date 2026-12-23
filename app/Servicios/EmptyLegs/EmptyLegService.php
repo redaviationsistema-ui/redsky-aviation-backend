@@ -66,6 +66,18 @@ class EmptyLegService
             : app(EmptyLegTestAuthorization::class)->scopeForClient($query, $clientId);
     }
 
+    /** Preflight only; publishing still validates the complete route and schedule. */
+    public function aircraftPublicationPreflight(Aeronave $aircraft): array
+    {
+        $testAuthorization = app(EmptyLegTestAuthorization::class);
+        if ((bool) $aircraft->is_empty_leg_test && $testAuthorization->providerAuthorized((int) $aircraft->provider_id)
+            && $this->eligibility->isSafeSyntheticTestAircraft($aircraft)) {
+            return $this->eligibility->evaluateSyntheticTest($aircraft, ['passengers' => 1]);
+        }
+
+        return $this->eligibility->evaluate($aircraft, ['passengers' => 1]);
+    }
+
     public function isVisible(EmptyLeg $leg): bool
     {
         try {
@@ -531,21 +543,31 @@ class EmptyLegService
     private function isEligible(EmptyLeg $leg, array $route): bool
     {
         $aircraft = $leg->aircraft;
-
-        if ((int) $aircraft->provider_id !== (int) $leg->provider_id || ! $aircraft->isAdministrativelyApproved()) {
+        if ((int) $aircraft->provider_id !== (int) $leg->provider_id) {
             return false;
         }
+
+        $testAuthorization = app(EmptyLegTestAuthorization::class);
+        if ((bool) $leg->is_test && ! $testAuthorization->providerAuthorized((int) $leg->provider_id)) return false;
+        $syntheticTest = (bool) $leg->is_test && (bool) $aircraft->is_empty_leg_test
+            && $testAuthorization->providerAuthorized((int) $leg->provider_id)
+            && $this->eligibility->isSafeSyntheticTestAircraft($aircraft);
+        if (! $syntheticTest && ! $aircraft->isAdministrativelyApproved()) return false;
 
         // Charter stores and compares its availability windows in the application timezone.
         $start = $leg->departure_at->setTimezone(config('app.timezone'));
         $end = $leg->arrival_at->setTimezone(config('app.timezone'));
         $available = $this->availability->applyAvailabilityConstraints(Aeronave::query()->whereKey($aircraft->id), $start, $end, $leg->protection?->id)->exists();
 
-        return $this->eligibility->evaluate($aircraft, [
+        $context = [
             'route' => $route,
             'passengers' => $leg->publication->offered_seats,
             'precomputed_availability_conflict' => ! $available,
-        ])['eligible'];
+        ];
+
+        return ($syntheticTest
+            ? $this->eligibility->evaluateSyntheticTest($aircraft, $context)
+            : $this->eligibility->evaluate($aircraft, $context))['eligible'];
     }
 
     private function hasPublishedOverlap(EmptyLeg $leg): bool

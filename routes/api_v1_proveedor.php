@@ -21,6 +21,8 @@ Route::prefix('proveedor')->middleware(['auth.token', 'role:provider,admin'])->g
     Route::put('/perfil', [AutenticacionControlador::class, 'updatePerfil']);
 
     Route::get('/mis-aeronaves', [AeronaveControlador::class, 'index']);
+    Route::get('/aeronaves/{aircraft}/financial-environment', [AeronaveControlador::class, 'financialEnvironment'])
+        ->whereNumber('aircraft')->middleware('role:provider');
     Route::apiResource('aeronaves', AeronaveControlador::class)
         ->parameters(['aeronaves' => 'aircraft']);
     Route::post('/aeronaves/{aircraft}/billing', [ProviderAircraftBillingControlador::class, 'create']);

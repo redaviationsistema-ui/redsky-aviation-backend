@@ -5,6 +5,23 @@ return [
     'payments_enabled' => env('EMPTY_LEG_PAYMENTS_ENABLED', false),
     'live_payments_enabled' => env('EMPTY_LEG_LIVE_PAYMENTS_ENABLED', false),
     'test_payments_enabled' => env('EMPTY_LEG_TEST_PAYMENTS_ENABLED', false),
+    'test_auto_inventory_enabled' => env('EMPTY_LEG_TEST_AUTO_INVENTORY_ENABLED', false),
+    'test_aircraft_templates' => [
+        'synthetic-light-jet-v1' => [
+            'model' => 'Synthetic TEST Light Jet v1',
+            'category' => 'Light Jet',
+            'capacity' => 8,
+            'range_km' => 4500,
+            'speed_kmh' => 700,
+        ],
+        'synthetic-turboprop-v1' => [
+            'model' => 'Synthetic TEST Turboprop v1',
+            'category' => 'Turboprop',
+            'capacity' => 6,
+            'range_km' => 1800,
+            'speed_kmh' => 500,
+        ],
+    ],
     'notifications_enabled' => env('EMPTY_LEG_NOTIFICATIONS_ENABLED', false),
     'push_enabled' => env('EMPTY_LEG_PUSH_ENABLED', false),
     'email_enabled' => env('EMPTY_LEG_EMAIL_ENABLED', false),
