@@ -16,6 +16,8 @@ use App\Servicios\EmptyLegs\EmptyLegNotificationPresenter;
 use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\EmptyLegs\EmptyLegService;
+use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Schema;
@@ -70,6 +72,17 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         return app(EmptyLegService::class)->transition($provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, null);
     }
 
+    private function publishedDemo(): \App\Modelos\EmptyLeg
+    {
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+        config(['financial_environment.environment' => 'demo']);
+        $provider = $this->provider();
+        $leg = $this->legForProvider($provider->id, true);
+        return app(EmptyLegService::class)->transition($provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, null);
+    }
+
     private function legForProvider(int $providerId, bool $test): \App\Modelos\EmptyLeg
     {
         $provider = \App\Modelos\Proveedor::query()->findOrFail($providerId);
@@ -119,6 +132,33 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         EmptyLegTestAccount::query()->where('user_id', $client->id)->update(['active' => false]);
         $this->getJson('/api/v1/client/empty-legs/'.$test->id)->assertNotFound();
         $this->getJson('/api/v1/client/empty-legs/'.$live->id)->assertNotFound();
+    }
+
+    public function test_verified_demo_client_can_book_and_pay_test_without_individual_test_authorization(): void
+    {
+        $leg = $this->publishedDemo();
+        self::assertSame('demo-synthetic-v1', app(EmptyLegContractService::class)->approvedTemplateVersion());
+        $client = $this->client();
+        $client->forceFill(['status' => 'active'])->save();
+        $this->assertDatabaseMissing('empty_leg_test_accounts', ['user_id' => $client->id]);
+        $this->assertDatabaseMissing('empty_leg_test_providers', ['provider_id' => $leg->provider_id]);
+
+        $this->withToken(TokenApi::issue($client));
+        $this->getJson('/api/v1/client/empty-legs/'.$leg->id)->assertOk();
+        $bookingResponse = $this->postJson('/api/v1/client/empty-legs/'.$leg->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'demo-autonomous-hold-'.Str::uuid()])->assertCreated();
+        $bookingId = (int) $bookingResponse->json('booking.id');
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true]);
+        $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers',
+            ['passengers' => [['full_name' => 'Synthetic DEMO Passenger']]])->assertOk();
+        $this->getJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-availability')
+            ->assertOk()->assertJsonPath('availability.payment_mode', 'test')
+            ->assertJsonPath('availability.payments_available', true)
+            ->assertJsonPath('availability.actions.deposit.allowed', true)
+            ->assertJsonPath('availability.stripe_publishable_key', 'pk_test_isolationfakeonly');
+        $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'demo-autonomous-payment-'.Str::uuid()])
+            ->assertCreated()->assertJsonPath('payment.payment_mode', 'test');
     }
 
     public function test_test_hold_is_marked_test_and_cannot_be_opened_or_mutated_after_revocation(): void

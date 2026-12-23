@@ -8,6 +8,7 @@ use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Servicios\Contratos\ContratoPdfServicio;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -23,12 +24,14 @@ class EmptyLegContractService
 
     public function approvedTemplateVersion(): ?string
     {
-        return $this->templates->active()?->version;
+        return config('financial_environment.environment') === 'demo'
+            ? ($this->demoIdentityVerified() ? 'demo-synthetic-v1' : null)
+            : $this->templates->active()?->version;
     }
 
     public function allowsRealContract(EmptyLegBooking $booking): bool
     {
-        return ! (bool) ($booking->is_test ?? false);
+        return ! (bool) ($booking->is_test ?? false) || $this->demoIdentityVerified();
     }
 
     public function state(EmptyLegBooking $booking): array
@@ -71,7 +74,7 @@ class EmptyLegContractService
             $reasons[] = 'financial_review_open';
         }
 
-        $template = $this->templates->active();
+        $template = $this->templateFor($booking);
         if ($template === null) {
             $reasons[] = 'approved_template_unavailable';
         }
@@ -94,7 +97,9 @@ class EmptyLegContractService
 
         return [
             'booking_id' => (int) $booking->id,
-            'contract' => $contract ? ['id' => (int) $contract->id, 'uuid' => $contract->contract_uuid, 'status' => $contractStatus, 'template_version' => $contract->template_version, 'document_version' => (int) $contract->current_document_version] : null,
+            'contract' => $contract ? ['id' => (int) $contract->id, 'uuid' => $contract->contract_uuid, 'status' => $contractStatus,
+                'template_version' => $contract->template_version, 'document_version' => (int) $contract->current_document_version,
+                'synthetic' => (bool) $booking->is_test, 'commercially_valid' => ! (bool) $booking->is_test] : null,
             'status' => $contractStatus,
             'template' => ['status' => $template ? 'active' : $this->latestTemplateStatus(), 'version' => $template?->version],
             'eligible' => $reasons === [],
@@ -107,6 +112,8 @@ class EmptyLegContractService
                 'sign' => false,
             ],
             'reasons' => $reasons,
+            'synthetic' => (bool) $booking->is_test,
+            'commercially_valid' => ! (bool) $booking->is_test,
             'contract_id' => $contract?->id,
             'document_available' => $documentAvailable,
             'signed_document_available' => $signedDocumentAvailable,
@@ -121,7 +128,7 @@ class EmptyLegContractService
         $claim = DB::transaction(function () use ($bookingId, $clientId, $actorId, $idempotencyKey): array {
             $booking = EmptyLegBooking::query()->whereKey($bookingId)->where('client_id', $clientId)->lockForUpdate()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts', 'financialExceptions', 'contract.documents'])->firstOrFail();
             abort_unless($this->allowsRealContract($booking), 409, 'test_booking_contracts_disabled');
-            $template = $this->templates->active();
+            $template = $this->templateFor($booking);
             $state = $this->state($booking);
             if (! $state['eligible'] || ! $template) {
                 $reason = $state['reasons'][0] ?? 'generation_not_available';
@@ -362,8 +369,29 @@ class EmptyLegContractService
                 'balance_status' => $balance === 0 ? 'Liquidado' : 'Pendiente',
                 'payments' => $succeeded->map(fn ($attempt) => ['purpose' => $attempt->purpose?->value ?? (string) $attempt->purpose, 'amount_minor' => (int) $attempt->amount_received_minor, 'currency' => $currency, 'confirmed_at' => $attempt->paid_at?->toIso8601String()])->values()->all(),
             ],
-            'legal_sections' => array_values($template->legal_sections),
+            'legal_sections' => (bool) $booking->is_test
+                ? ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.']
+                : array_values($template->legal_sections),
+            'demo_scope' => (bool) $booking->is_test
+                ? ['synthetic' => true, 'commercially_valid' => false, 'signature_provider' => 'none'] : null,
         ];
+    }
+
+    private function demoIdentityVerified(): bool
+    {
+        if (config('financial_environment.environment') !== 'demo') return false;
+        return app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'];
+    }
+
+    private function templateFor(EmptyLegBooking $booking): ?EmptyLegContractTemplate
+    {
+        if (! (bool) $booking->is_test) return $this->templates->active();
+        if (! $this->demoIdentityVerified()) return null;
+
+        return new EmptyLegContractTemplate([
+            'version' => 'demo-synthetic-v1', 'status' => 'active',
+            'legal_sections' => ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.'],
+        ]);
     }
 
     private function localFlightTime(?CarbonImmutable $time, string $timezone): array

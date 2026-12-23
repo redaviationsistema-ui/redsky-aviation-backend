@@ -37,7 +37,11 @@ class EmptyLegCapabilitiesControlador extends ControladorBase
             'can_reconcile_payments' => $writesEnabled && $has('empty_legs.payments.reconcile'),
             'can_reconcile_refunds' => $writesEnabled && $has('empty_legs.refunds.reconcile'),
             'can_resolve_exceptions' => $writesEnabled && $has('empty_legs.exceptions.resolve'),
-            'can_manage_financial_permissions' => $has('financial_permissions.read') && $has('financial_permissions.assign'),
+            'can_view_financial_permissions' => $has('financial_permissions.read'),
+            'can_assign_financial_permissions' => $has('financial_permissions.assign'),
+            'can_revoke_financial_permissions' => $has('financial_permissions.revoke'),
+            'can_manage_financial_permissions' => $has('financial_permissions.read')
+                && $has('financial_permissions.assign') && $has('financial_permissions.revoke'),
             'can_view_charter_exceptions' => $charterAllowed,
         ], 'availability' => [
             'financial_writes' => $writesAvailable ? 'available_by_backend_configuration_and_permission' : 'disabled_or_not_authorized',

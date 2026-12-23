@@ -128,12 +128,45 @@ class ReservaControlador extends ControladorBase
             abort_if($reservation->provider_id !== $request->user()->provider?->id, 403);
         }
 
-        $availability = $this->aircraftAvailabilityService->evaluateReservationPaymentAvailability($reservation, true);
-        $invalidReason = (string) ($availability['invalid_reason'] ?? '');
+        $availability = $reservation->is_test
+            ? ['can_pay' => true, 'hold_valid' => true, 'reservation_booked' => false,
+                'availability' => ['available' => true, 'scope' => 'test'], 'invalid_reason' => null]
+            : $this->aircraftAvailabilityService->evaluateReservationPaymentAvailability($reservation, true);
+        $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
+        $mode = $reservation->is_test ? 'test' : 'live';
+        $modeReady = true;
+        $modeReason = null;
+        try {
+            app(\App\Servicios\Pagos\CharterStripeModeResolver::class)->forNewOperation($reservation, (int) $request->user()->id);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $modeReady = false;
+            $modeReason = trim((string) $exception->getMessage()) ?: 'stripe_mode_unavailable';
+        }
+        $paymentsEnabled = \App\Servicios\Pagos\CharterPaymentWriteSwitch::enabled()
+            && (bool) config('charter_payments.'.$mode.'_payments_enabled', false);
+        $publishableKey = trim((string) config($mode === 'test' ? 'services.stripe.test_publishable' : 'services.stripe.publishable'));
+        $publishableKeyCompatible = preg_match('/^pk_'.preg_quote($mode, '/').'_[A-Za-z0-9]+$/', $publishableKey) === 1;
+        $amountMinor = (int) round(((float) data_get($reservation->commercial_snapshot, 'total_amount', $reservation->total_amount)) * 100);
+        $reasons = array_values(array_unique(array_filter([
+            ...(array) ($authorization['blocking_reasons'] ?? []),
+            ! ($availability['can_pay'] ?? false) ? (string) ($availability['invalid_reason'] ?? 'aircraft_unavailable') : null,
+            ! $paymentsEnabled ? 'charter_payment_writes_disabled' : null,
+            ! $modeReady ? $modeReason : null,
+            ! $publishableKeyCompatible ? 'stripe_publishable_key_mode_mismatch' : null,
+            $amountMinor < 1 ? 'charter_amount_invalid' : null,
+        ])));
+        $paymentsAvailable = $reasons === [];
 
         return $this->ok([
             ...$availability,
-            'message' => $this->paymentAvailabilityMessage($invalidReason, (bool) ($availability['can_pay'] ?? false)),
+            'payment_mode' => $mode,
+            'payments_enabled' => $paymentsEnabled,
+            'payments_available' => $paymentsAvailable,
+            'stripe_key_present' => $publishableKeyCompatible,
+            'stripe_publishable_key' => $paymentsAvailable ? $publishableKey : null,
+            'actions' => $paymentsAvailable ? ['full' => ['allowed' => true, 'amount_minor' => $amountMinor]] : [],
+            'unavailable_reasons' => $reasons,
+            'message' => $this->paymentAvailabilityMessage((string) ($availability['invalid_reason'] ?? ''), $paymentsAvailable),
         ]);
     }
 
@@ -303,6 +336,7 @@ class ReservaControlador extends ControladorBase
                     'total_amount' => $amount,
                     'currency' => $acceptedQuote?->currency ?? $flightRequest->currency ?? 'USD',
                 ]);
+                app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markReservationScope($reservation);
             }
 
             $this->ensureReservationAircraftAvailabilityForContractStage($reservation, $flightRequest);
@@ -604,6 +638,25 @@ class ReservaControlador extends ControladorBase
     {
         $reservation = $this->resolveReservation($reservation);
         $this->authorizeReservationClient($request, $reservation);
+        if ($reservation->is_test) {
+            abort_unless(config('financial_environment.environment') === 'demo', 409, 'CHARTER_TEST_CONTRACT_GENERATION_NOT_IMPLEMENTED');
+            app(\App\Servicios\Pagos\FinancialEnvironmentIdentityResolver::class)->assertDemoIdentity();
+            $data = $request->validate(['accept_demo_terms' => ['required', 'accepted']]);
+
+            return $this->idempotencyService->replayOrRun(
+                $request,
+                'charter.demo-contract.accept',
+                'demo-contract:'.$reservation->id,
+                ['reservation_id' => $reservation->id, 'accept_demo_terms' => (bool) $data['accept_demo_terms']],
+                function () use ($request, $reservation) {
+                    $contract = $this->acceptSyntheticDemoContract($reservation, (int) $request->user()->id);
+                    $this->writeAudit($request, 'accept_demo', 'reservation_contracts',
+                        'Contrato sintético DEMO aceptado; no tiene validez comercial.');
+
+                    return $this->ok(['contract' => $contract, 'reservation' => $reservation->fresh()]);
+                },
+            );
+        }
         $this->ensureContractFlowAvailability($reservation);
 
         return $this->idempotencyService->replayOrRun(
@@ -621,6 +674,45 @@ class ReservaControlador extends ControladorBase
                 ]);
             },
         );
+    }
+
+    private function acceptSyntheticDemoContract(Reserva $reservation, int $clientId): ContratoReserva
+    {
+        return DB::transaction(function () use ($reservation, $clientId): ContratoReserva {
+            $locked = Reserva::query()->whereKey($reservation->id)->where('client_id', $clientId)->lockForUpdate()->firstOrFail();
+            abort_unless($locked->is_test && $locked->flightRequest?->is_test === true,
+                409, 'CHARTER_DEMO_SYNTHETIC_SCOPE_MISMATCH');
+            $this->commercialSnapshotService->persistIfMissing($locked);
+            $existing = $locked->contract()->lockForUpdate()->first();
+            if ($existing && $existing->is_test && $existing->completed_at && blank($existing->docusign_envelope_id)) {
+                return $existing;
+            }
+            abort_if($existing && filled($existing->docusign_envelope_id), 409, 'CHARTER_DEMO_REAL_ENVELOPE_FORBIDDEN');
+
+            $snapshot = [...(array) $locked->commercial_snapshot,
+                'commercial_snapshot_hash' => (string) $locked->commercial_snapshot_hash,
+                'demo_contract' => ['synthetic' => true, 'commercially_valid' => false,
+                    'accepted_by_user_id' => $clientId, 'accepted_at' => now()->toIso8601String()],
+            ];
+            $attributes = [
+                'contract_code' => $existing?->contract_code ?: 'DEMO-CTR-'.$locked->id,
+                'status' => 'completed', 'terms_snapshot' => $snapshot,
+                'docusign_envelope_id' => null, 'docusign_status' => 'completed',
+                'signed_by_user_id' => $clientId, 'client_user_id' => $clientId,
+                'signer_name' => (string) ($locked->client?->name ?? 'Synthetic DEMO client'),
+                'signer_email' => (string) ($locked->client?->email ?? 'demo-client@example.invalid'),
+                'generated_at' => now(), 'signed_at' => now(), 'completed_at' => now(),
+            ];
+            if ($existing) {
+                $existing->forceFill($attributes)->save();
+                $contract = $existing->fresh();
+            } else {
+                $contract = $locked->contract()->create($attributes);
+                $contract->forceFill(['is_test' => true])->save();
+            }
+
+            return $contract;
+        }, 3);
     }
 
     public function showContractStatusById(

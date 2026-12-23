@@ -8,6 +8,7 @@ use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegPublication;
 use App\Modelos\Proveedor;
 use App\Modelos\Usuario;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -15,6 +16,18 @@ use Illuminate\Http\Exceptions\HttpResponseException;
 /** Resolves test scope from persisted Laravel-owned records; request flags are ignored. */
 class EmptyLegTestAuthorization
 {
+    private ?bool $verifiedDemo = null;
+
+    private function inVerifiedDemo(): bool
+    {
+        if (config('financial_environment.environment') !== 'demo') return false;
+        if ($this->verifiedDemo === null) {
+            $this->verifiedDemo = app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'];
+        }
+
+        return $this->verifiedDemo;
+    }
+
     public function schemaReady(): bool
     {
         return Schema::hasTable('empty_leg_test_accounts') && Schema::hasTable('empty_leg_test_providers')
@@ -45,6 +58,9 @@ class EmptyLegTestAuthorization
     public function userAuthorized(int|Usuario $user): bool
     {
         $id = $user instanceof Usuario ? (int) $user->id : $user;
+        if ($this->inVerifiedDemo()) {
+            return Usuario::query()->whereKey($id)->where('role', Usuario::ROLE_CLIENT)->where('status', 'active')->exists();
+        }
         return Schema::hasTable('empty_leg_test_accounts')
             && (bool) \App\Modelos\EmptyLegTestAccount::query()->where('user_id', $id)->where('active', true)->exists();
     }
@@ -53,6 +69,7 @@ class EmptyLegTestAuthorization
     public function userHasTestClassification(int|Usuario $user): bool
     {
         $id = $user instanceof Usuario ? (int) $user->id : $user;
+        if ($this->inVerifiedDemo()) return Usuario::query()->whereKey($id)->exists();
         return Schema::hasTable('empty_leg_test_accounts')
             && (bool) \App\Modelos\EmptyLegTestAccount::query()->where('user_id', $id)->exists();
     }
@@ -69,16 +86,22 @@ class EmptyLegTestAuthorization
         if (! $this->userHasTestClassification($user)) return $query->where('is_test', false);
         if (! $this->userAuthorized($user)) return $query->whereRaw('1 = 0');
 
-        return $query->where('is_test', true)
+        $query->where('is_test', true)
             ->whereHas('publication', fn (Builder $publication) => $publication
                 ->where('is_test', true)->whereColumn('is_test', 'empty_legs.is_test'))
-            ->whereHas('aircraft', fn (Builder $aircraft) => $aircraft->where('is_empty_leg_test', true)
-                ->whereHas('provider.testAuthorization', fn (Builder $provider) => $provider->where('active', true)));
+            ->whereHas('aircraft', fn (Builder $aircraft) => $aircraft->where('is_empty_leg_test', true));
+        if ($this->inVerifiedDemo()) return $query;
+
+        return $query->whereHas('aircraft.provider.testAuthorization', fn (Builder $provider) => $provider->where('active', true));
     }
 
     public function providerAuthorized(int|Proveedor $provider): bool
     {
         $id = $provider instanceof Proveedor ? (int) $provider->id : $provider;
+        if ($this->inVerifiedDemo()) {
+            return Proveedor::query()->whereKey($id)->whereHas('user', fn (Builder $user) => $user
+                ->where('role', Usuario::ROLE_PROVIDER)->where('status', 'active'))->exists();
+        }
         return Schema::hasTable('empty_leg_test_providers')
             && (bool) \App\Modelos\EmptyLegTestProvider::query()->where('provider_id', $id)->where('active', true)->exists();
     }
@@ -87,6 +110,7 @@ class EmptyLegTestAuthorization
     public function providerHasTestClassification(int|Proveedor $provider): bool
     {
         $id = $provider instanceof Proveedor ? (int) $provider->id : $provider;
+        if ($this->inVerifiedDemo()) return Proveedor::query()->whereKey($id)->exists();
         return Schema::hasTable('empty_leg_test_providers')
             && (bool) \App\Modelos\EmptyLegTestProvider::query()->where('provider_id', $id)->exists();
     }

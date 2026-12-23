@@ -55,9 +55,13 @@ class CharterTestFixtureGenerator
 
         try {
             return DB::transaction(function () use ($actor, $client, $canonical, $fingerprint, $storedKey, $ip, $agent) {
-                $authorization = CharterTestPaymentAuthorization::query()->where('user_id', $client->id)
-                    ->lockForUpdate()->first();
-                abort_unless($authorization && $authorization->active, 403, 'CHARTER_TEST_ACCOUNT_NOT_AUTHORIZED');
+                if (config('financial_environment.environment') === 'demo') {
+                    app(CharterDemoPaymentPrincipal::class)->authorization();
+                } else {
+                    $authorization = CharterTestPaymentAuthorization::query()->where('user_id', $client->id)
+                        ->lockForUpdate()->first();
+                    abort_unless($authorization && $authorization->active, 403, 'CHARTER_TEST_ACCOUNT_NOT_AUTHORIZED');
+                }
 
                 $existing = SolicitudVuelo::query()->where('client_id', $client->id)->where('idempotency_key', $storedKey)->first();
                 if ($existing) {

@@ -63,6 +63,9 @@ class CharterTestPaymentAdminControlador extends ControladorBase
 
     public function revokeUser(Request $request, int $user)
     {
+        abort_if(config('financial_environment.environment') === 'demo'
+            && $user === (int) config('financial_environment.demo_system_admin_user_id'),
+            409, 'charter_demo_system_principal_cannot_be_revoked');
         $data = $request->validate(['reason' => ['required', 'string', 'min:8', 'max:500']]);
         $target = Usuario::query()->findOrFail($user);
         $actor = $request->user();

@@ -29,6 +29,9 @@ class EmptyLegNotificationDispatcher
     /** Returns processed, no_recipients, or deferred without discarding an event. */
     public function dispatch(OutboxRecord $event): string
     {
+        if (config('financial_environment.environment') === 'demo') {
+            return 'demo_external_notifications_suppressed';
+        }
         [$booking, $publication, $providerId] = $this->aggregate($event);
         // Keep the event durable/idempotent for audit, but never route synthetic
         // records into real client/provider in-app, email, or push channels.

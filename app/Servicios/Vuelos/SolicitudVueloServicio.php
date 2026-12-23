@@ -9,6 +9,9 @@ class SolicitudVueloServicio
 {
     public function create(Usuario $client, array $data): SolicitudVuelo
     {
-        return SolicitudVuelo::create($data + ['client_id' => $client->id, 'status' => 'pending']);
+        $request = SolicitudVuelo::create($data + ['client_id' => $client->id, 'status' => 'pending']);
+        app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markDemoRecord($request);
+
+        return $request;
     }
 }

@@ -136,7 +136,7 @@ Checklist operativo (sin enviar eventos):
 
 ## Contratos API y compatibilidad de clientes
 
-La referencia de permisos, rutas administrativas, payloads, paginación y estados HTTP está en `docs/financial-permissions-phase-5c-5-2d-3b.md`. Los permisos de lectura, autorización, revocación y auditoría son distintos; `503 financial_permission_schema_unavailable` indica que la ruta no debe reintentarse como si fuera un rechazo de credenciales. `financial-capabilities` es solo guía UI, no autorización.
+La referencia de permisos, rutas administrativas, payloads, paginación y estados HTTP está en `docs/financial-permissions-phase-5c-5-2d-3b.md`. `financial-capabilities` distingue `can_view_financial_permissions`, `can_assign_financial_permissions` y `can_revoke_financial_permissions`; `can_manage_financial_permissions` requiere las tres. Los permisos de lectura, autorización, revocación y auditoría son distintos; `503 financial_permission_schema_unavailable` indica que la ruta no debe reintentarse como si fuera un rechazo de credenciales. `financial-capabilities` es solo guía UI, no autorización.
 
 Flutter no requiere cambios para esta transición: Laravel sigue entregando `payment_mode`, `payments_enabled`, `payments_available`, `stripe_publishable_key`, `actions` (`deposit`, `full`, `balance` y `amount_minor`), `unavailable_reasons`, estado financiero y contrato. El cliente no puede elegir modo Stripe. El estado y confirmación contractual siguen siendo respuesta de Laravel. Esta fase no modifica Vue ni Flutter.
 
@@ -156,14 +156,14 @@ Este procedimiento no se ejecutó ni se configuró Render. Existe un riesgo de v
 
 ## Pruebas, alcance y credenciales
 
-El perfil `phpunit.a1-prepared.xml` incluye 196 pruebas/1,414 assertions y `scripts/testing/run-a1-prepared-tests.sh` carga `.env.integration`, fuerza PostgreSQL A1 y compara identidad, ledger, esquema y filas. No se trasladó toda la suite general Laravel; las pruebas que declaran `sqlite` en perfiles generales todavía requieren inventario y adaptación progresiva a PostgreSQL. No se afirma equivalencia total.
+El perfil `phpunit.a1-prepared.xml` incluye 196 pruebas. Baseline 3C.1: 1,414 assertions. Tras añadir la comprobación separada de capabilities en F.1A, el runner protegido pasó **196 pruebas/1,422 assertions**; verificó identidad, ledger, esquema y filas. `scripts/testing/run-a1-prepared-tests.sh` carga `.env.integration` y fuerza PostgreSQL A1. No se trasladó toda la suite general Laravel; las pruebas que declaran `sqlite` en perfiles generales todavía requieren inventario y adaptación progresiva a PostgreSQL. No se afirma equivalencia total.
 
 No se leyó `.env` ni se imprimieron credenciales. El contexto de sesión incluyó previamente un valor con formato Stripe webhook secret; se debe tratar como expuesto y rotar el secreto de firma del endpoint/modo correspondiente desde el proveedor y actualizar solo su variable de ámbito correspondiente en una operación autorizada. No inferir si era TEST o LIVE por el valor. No rotar automáticamente. Para PostgreSQL, rotar credenciales coordinando API y cron. Stripe: rotar cada modo y webhook por separado. AWS, DocuSign y Pusher: revisar/renovar claves si se confirma exposición y actualizar consumidores coordinadamente. **No rotar `APP_KEY` como secreto ordinario:** puede invalidar datos cifrados, sesiones/cookies y payloads; primero identificar cifrados persistentes y compatibilidad Laravel previous keys, plan de re-encriptado/restauración y prueba. Ninguna rotación se ejecutó.
 
 ## Límites y decisión
 
 - Archivos de consulta: solo backend; Vue y Flutter no se modificaron.
-- Git: el estado no pudo consultarse en esta fase porque los comandos Git en el host fallaron con el aviso de licencia de Xcode no aceptada (exit 69). Los cambios locales de las fases anteriores permanecen sin tocar; no se hizo commit ni push en esta preparación. Antes de release, volver a obtener `git status`, diff y SHA en un entorno donde Git pueda ejecutarse.
+- Git: rama `main`, HEAD `9a26ed7` (`22dic3`). Git Apple devolvió exit 69 por licencia Xcode; Git Homebrew funcionó. El árbol local muestra cuatro archivos modificados: capabilities, prueba de capabilities y dos documentos. `git diff --check` pasó. No se hizo commit ni push; los cambios previos locales continúan tal como estaban antes de esta fase.
 - Producción/Render/PostgreSQL productivo: no accedidos.
 - **GO para 5C.5.2D.3F.1:** preparar ensayo y transición controlada. Antes de ejecutar: aprobación de inventario de administradores/permisos, procedimiento de concesiones pre-tráfico, backup productivo y ventana/orden de migración.
 - **NO-GO para despliegue o transición productiva ahora:** no existe evidencia de inventario productivo ni ensayo de Render, y las variables Legacy no se retiraron.

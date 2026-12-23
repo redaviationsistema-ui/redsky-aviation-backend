@@ -427,6 +427,13 @@ class EmptyLegPaymentService
     {
         if (! in_array($mode, ['test', 'live'], true)) return ['invalid_payment_mode'];
         $reasons = [];
+        if (config('financial_environment.environment') === 'demo' && $mode !== 'test') {
+            $reasons[] = 'demo_live_payment_forbidden';
+        }
+        if (config('financial_environment.environment') === 'demo' && $mode === 'test'
+            && ! app(\App\Servicios\Pagos\FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified']) {
+            $reasons[] = 'demo_database_identity_unverified';
+        }
         if (! config('empty_legs.payments_enabled')) {
             $reasons[] = 'payments_disabled';
         }

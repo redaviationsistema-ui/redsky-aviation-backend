@@ -14,7 +14,7 @@ return [
     |
     */
 
-    'default' => env('MAIL_MAILER', 'smtp'),
+    'default' => env('FINANCIAL_ENVIRONMENT') === 'demo' ? 'array' : env('MAIL_MAILER', 'smtp'),
 
     'production_blocked_mailers' => [
         'log',

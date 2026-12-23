@@ -21,6 +21,7 @@ class DocuSignWebhookControlador extends ControladorBase
         ContratoPdfServicio $contratoPdfServicio,
         ContratoReservaServicio $contratoReservaServicio,
     ) {
+        abort_if(config('financial_environment.environment') === 'demo', 503, 'DOCUSIGN_DISABLED_IN_FINANCIAL_DEMO');
         $secret = trim((string) config('services.docusign.webhook_secret'));
         $signature = trim((string) $request->header('X-DocuSign-Signature-1'));
         $expectedSignature = $secret !== ''

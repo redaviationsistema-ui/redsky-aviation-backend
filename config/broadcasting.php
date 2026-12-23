@@ -1,7 +1,7 @@
 <?php
 
 return [
-    'default' => env('BROADCAST_CONNECTION', env('BROADCAST_DRIVER', 'null')),
+    'default' => env('FINANCIAL_ENVIRONMENT') === 'demo' ? 'null' : env('BROADCAST_CONNECTION', env('BROADCAST_DRIVER', 'null')),
 
     'connections' => [
         'reverb' => [

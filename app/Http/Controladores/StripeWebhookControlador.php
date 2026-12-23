@@ -16,6 +16,7 @@ use App\Servicios\Billing\FlightMembershipService;
 use App\Servicios\Billing\ProviderAircraftSubscriptionService;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\Pagos\StripeWebhookSignatureVerifier;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use App\Servicios\RedAviation\ProviderFlightNotificationService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -69,9 +70,18 @@ class StripeWebhookControlador extends ControladorBase
 
     public function handle(Request $request)
     {
+        $demoEnvironment = config('financial_environment.environment') === 'demo';
+        if ($demoEnvironment) {
+            $identity = app(FinancialEnvironmentIdentityResolver::class)->demoIdentity();
+            abort_unless($identity['verified'], 503, 'FINANCIAL_DEMO_ISOLATION_UNVERIFIED');
+        }
+
         $payload = $request->getContent();
         $signature = (string) $request->header('Stripe-Signature');
         $secrets = $this->configuredWebhookSecrets();
+        if ($demoEnvironment) {
+            $secrets = array_values(array_filter($secrets, fn (array $entry): bool => $entry['mode'] === 'test'));
+        }
         $liveSecretConfigured = collect($secrets)->contains(fn (array $entry) => $entry['mode'] === 'live');
         $testSecretConfigured = collect($secrets)->contains(fn (array $entry) => $entry['mode'] === 'test');
 

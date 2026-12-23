@@ -1,0 +1,18 @@
+<?php
+
+return [
+    // This selects the intended financial context; APP_ENV is deliberately not used.
+    'environment' => strtolower(trim((string) env('FINANCIAL_ENVIRONMENT', 'live'))),
+    // DEMO is a separate Laravel service whose dedicated PostgreSQL is its default DB.
+    'demo_database_name' => env('FINANCIAL_DEMO_DB_NAME'),
+    'demo_database_host' => env('FINANCIAL_DEMO_DB_HOST'),
+    'demo_database_server_address' => env('FINANCIAL_DEMO_DB_SERVER_ADDRESS'),
+    'demo_database_username' => env('FINANCIAL_DEMO_DB_USERNAME'),
+    'demo_isolation_marker' => env('FINANCIAL_DEMO_ISOLATION_MARKER'),
+    'demo_system_admin_user_id' => (int) env('FINANCIAL_DEMO_SYSTEM_ADMIN_USER_ID', 0),
+    'commercial_database_names' => array_values(array_filter(array_map(
+        'trim', explode(',', (string) env('FINANCIAL_COMMERCIAL_DB_NAMES', env('FINANCIAL_PRODUCTION_DB_NAME', '')))
+    ))),
+    'charter_enabled' => (bool) env('FINANCIAL_CHARTER_ENABLED', true),
+    'empty_legs_enabled' => (bool) env('FINANCIAL_EMPTY_LEGS_ENABLED', true),
+];

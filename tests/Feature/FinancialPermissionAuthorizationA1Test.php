@@ -68,13 +68,56 @@ class FinancialPermissionAuthorizationA1Test extends TestCase
 
     public function test_capabilities_report_separate_read_write_and_permission_management_grants(): void
     {
-        $admin = $this->administrator(['empty_legs.payments.read', 'financial_permissions.read']);
+        $admin = $this->administrator(['empty_legs.payments.read', 'financial_permissions.read', 'financial_permissions.assign']);
         $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-capabilities')
             ->assertOk()
             ->assertJsonPath('capabilities.can_view_payments', true)
             ->assertJsonPath('capabilities.can_view_financials', false)
             ->assertJsonPath('capabilities.can_request_refunds', false)
+            ->assertJsonPath('capabilities.can_view_financial_permissions', true)
+            ->assertJsonPath('capabilities.can_assign_financial_permissions', true)
+            ->assertJsonPath('capabilities.can_revoke_financial_permissions', false)
             ->assertJsonPath('capabilities.can_manage_financial_permissions', false);
+
+        $revoker = $this->administrator(['financial_permissions.read', 'financial_permissions.revoke']);
+        $this->withToken(TokenApi::issue($revoker))->getJson('/api/v1/admin/empty-legs/financial-capabilities')
+            ->assertOk()->assertJsonPath('capabilities.can_view_financial_permissions', true)
+            ->assertJsonPath('capabilities.can_assign_financial_permissions', false)
+            ->assertJsonPath('capabilities.can_revoke_financial_permissions', true)
+            ->assertJsonPath('capabilities.can_manage_financial_permissions', false);
+    }
+
+    public function test_financial_environment_status_is_read_only_and_requires_financial_read_permission(): void
+    {
+        config([
+            'financial_environment.environment' => 'demo',
+            'financial_environment.demo_database_connection' => 'demo_missing_for_test',
+            'financial_environment.demo_database_name' => 'synthetic_demo',
+            'financial_environment.commercial_database_names' => ['production_db'],
+            'financial_environment.charter_enabled' => true,
+            'financial_environment.empty_legs_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_api_secret',
+            'services.stripe.test_publishable' => 'pk_test_api_public',
+            'services.stripe.test_webhook_secret' => 'whsec_api_secret',
+            'services.stripe.test_webhook_secret_mode' => 'test',
+        ]);
+
+        $reader = $this->administrator(['financial_permissions.read']);
+        $this->withToken(TokenApi::issue($reader))->getJson('/api/v1/admin/financial-environment')
+            ->assertOk()
+            ->assertJsonPath('financial_environment.environment', 'demo')
+            ->assertJsonPath('financial_environment.stripe_mode_allowed', 'test')
+            ->assertJsonPath('financial_environment.configuration.demo_database_isolated', false)
+            ->assertJsonPath('financial_environment.configuration.operational', false)
+            ->assertJsonPath('financial_environment.availability.charter_payments', false)
+            ->assertJsonPath('financial_environment.availability.empty_legs_payments', false)
+            ->assertJsonPath('financial_environment.configuration.demo_autonomous_payments_ready', false)
+            ->assertJsonPath('financial_environment.configuration.docusign_blocked', true)
+            ->assertDontSee('sk_test_api_secret')->assertDontSee('whsec_api_secret');
+
+        $adminWithoutPermission = $this->administrator(['empty_legs.payments.read']);
+        $this->withToken(TokenApi::issue($adminWithoutPermission))->getJson('/api/v1/admin/financial-environment')
+            ->assertForbidden();
     }
 
     public function test_administrator_list_is_paginated_and_exposes_only_the_required_fields(): void

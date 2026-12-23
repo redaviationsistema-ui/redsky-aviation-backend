@@ -24,6 +24,10 @@ class DocuSignServicio
 
     public function estaConfigurado(): bool
     {
+        if (config('financial_environment.environment') === 'demo') {
+            return false;
+        }
+
         return $this->configurationDiagnostics()['ok'];
     }
 
@@ -335,6 +339,10 @@ class DocuSignServicio
 
     private function getApiClient(): ApiClient
     {
+        if (config('financial_environment.environment') === 'demo') {
+            throw new RuntimeException('DOCUSIGN_DISABLED_IN_FINANCIAL_DEMO');
+        }
+
         if ($this->apiClient instanceof ApiClient) {
             return $this->apiClient;
         }

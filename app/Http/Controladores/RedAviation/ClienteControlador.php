@@ -1500,6 +1500,7 @@ class ClienteControlador extends ControladorBase
                 'selected_card_price' => $resolvedSelectedPrice > 0 ? $resolvedSelectedPrice : null,
             ],
         ]);
+                app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markDemoRecord($solicitud);
     }
 
     private function ensureAircraftIsAvailableForFlightRequest(int $aircraftId, SolicitudVuelo $solicitud, array $requestData = []): void
@@ -1619,6 +1620,11 @@ class ClienteControlador extends ControladorBase
 
         if ($existingQuote) {
             $existingQuote->update($attributes);
+            $scope = app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class);
+            $scope->markDemoRecord($solicitud);
+            $scope->markDemoRecord(\App\Modelos\Proveedor::query()->find($providerId));
+            $scope->markDemoRecord(\App\Modelos\Aeronave::query()->find($aircraftId));
+            $scope->markDemoRecord($existingQuote);
 
             Log::info('Accepted quote updated for flight request', [
                 'flight_request_id' => $solicitud->id,
@@ -1641,6 +1647,11 @@ class ClienteControlador extends ControladorBase
             'provider_id' => $providerId,
             'aircraft_id' => $aircraftId,
         ]);
+        $scope = app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class);
+        $scope->markDemoRecord($solicitud);
+        $scope->markDemoRecord(\App\Modelos\Proveedor::query()->find($providerId));
+        $scope->markDemoRecord(\App\Modelos\Aeronave::query()->find($aircraftId));
+        $scope->markDemoRecord($quote);
 
         Log::info('Accepted quote created for flight request', [
             'flight_request_id' => $solicitud->id,

@@ -1466,7 +1466,7 @@ class StripePagoControlador extends ControladorBase
                 $acceptedQuote?->id ? (int) $acceptedQuote->id : null,
             );
 
-            return Reserva::create([
+            $reservation = Reserva::create([
                 'client_id' => $userId,
                 'provider_id' => $providerId,
                 'aircraft_id' => $aircraftId,
@@ -1477,6 +1477,9 @@ class StripePagoControlador extends ControladorBase
                 'total_amount' => $amount,
                 'currency' => $acceptedQuote?->currency ?? $flightRequest->currency ?? 'USD',
             ]);
+            app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markReservationScope($reservation);
+
+            return $reservation;
         });
     }
 

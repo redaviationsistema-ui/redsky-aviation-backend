@@ -72,6 +72,7 @@ class SolicitudVueloControlador extends ControladorBase
             'destination_airport_id' => $destinationAirport?->id,
             'status' => EstadoSolicitudVuelo::Pending->value,
         ]);
+        app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markDemoRecord($flightRequest);
 
         $this->matchAeronave($flightRequest);
         $this->writeAudit($request, 'create', 'flight_requests', 'Solicitud de vuelo creada.');

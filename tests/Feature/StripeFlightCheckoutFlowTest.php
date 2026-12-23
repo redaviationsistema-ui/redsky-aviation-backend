@@ -7,12 +7,14 @@ use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\ContratoReserva;
 use App\Modelos\Cotizacion;
 use App\Modelos\CharterPaymentOperation;
+use App\Modelos\CharterTestPaymentAuthorization;
 use App\Modelos\Pago;
 use App\Modelos\Proveedor;
 use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Mockery;
@@ -374,6 +376,57 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'pi_test_server_owned_a2_secret_test',
             DB::table('charter_payment_operations')->where('id', $operation->id)->value('client_secret'),
         );
+    }
+
+    #[RunInSeparateProcess]
+    public function test_verified_demo_charter_payment_intent_uses_system_principal_without_client_authorization(): void
+    {
+        config()->set('logging.default', 'null');
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        $admin = Usuario::factory()->create(['role' => Usuario::ROLE_ADMIN, 'status' => 'active']);
+        $principal = CharterTestPaymentAuthorization::query()->create([
+            'user_id' => $admin->id, 'authorized_by' => $admin->id, 'active' => true,
+            'reason' => 'verified_demo_environment_system_principal', 'authorized_at' => now(),
+        ]);
+        $context['provider']->forceFill(['is_test' => true])->save();
+        $context['aircraft']->forceFill(['is_test' => true])->save();
+        $context['flightRequest']->forceFill(['is_test' => true])->save();
+        $context['quote']->forceFill(['is_test' => true])->save();
+        $context['reservation']->forceFill(['is_test' => true])->save();
+        $context['reservation']->contract->forceFill(['is_test' => true, 'docusign_envelope_id' => null])->save();
+        config(['financial_environment.environment' => 'demo', 'financial_environment.demo_system_admin_user_id' => $admin->id,
+            'charter_payments.test_payments_enabled' => true, 'charter_payments.payment_writes_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_demo_payment_only',
+            'services.stripe.test_publishable' => 'pk_test_demopaymentonly',
+            'services.stripe.test_webhook_secret' => 'whsec_demo_payment_only',
+            'services.stripe.test_webhook_secret_mode' => 'test']);
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+
+        $snapshot = (array) $context['reservation']->commercial_snapshot;
+        $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
+        $intentAlias->shouldReceive('create')->once()->andReturn((object) [
+            'id' => 'pi_demo_autonomous_only', 'client_secret' => 'pi_demo_autonomous_only_secret',
+            'status' => 'requires_payment_method', 'livemode' => false,
+            'amount' => (int) round(((float) $snapshot['total_amount']) * 100),
+            'currency' => strtolower((string) $snapshot['currency']),
+            'metadata' => (object) ['payment_mode' => 'test', 'financial_product' => 'charter_reservation'],
+        ]);
+        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
+
+        $paymentResponse = $this->withToken($context['token'])->withHeader('Idempotency-Key', 'demo-charter-payment-01')
+            ->postJson('/api/v1/cliente/stripe/payment-intent', ['flight_request_id' => $context['flightRequest']->id]);
+        $operation = CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->first();
+        self::assertSame(200, $paymentResponse->status(), json_encode([
+            'response' => $paymentResponse->json(), 'state' => $operation?->state, 'last_error' => $operation?->last_error,
+        ]));
+        $paymentResponse->assertJsonPath('payment_intent_id', 'pi_demo_autonomous_only');
+        $this->assertDatabaseMissing('charter_test_payment_authorizations', ['user_id' => $context['user']->id]);
+        $this->assertDatabaseHas('charter_payment_operations', ['reservation_id' => $context['reservation']->id,
+            'stripe_mode' => 'test', 'livemode' => false, 'test_authorization_id' => $principal->id]);
     }
 
     #[RunInSeparateProcess]

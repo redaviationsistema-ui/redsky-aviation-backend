@@ -95,6 +95,11 @@ class CotizacionControlador extends ControladorBase
             'currency' => $data['currency'] ?? 'USD',
             'status' => 'sent',
         ]);
+        $scope = app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class);
+        $scope->markDemoRecord(SolicitudVuelo::query()->find($data['flight_request_id']));
+        $scope->markDemoRecord($provider);
+        $scope->markDemoRecord($provider->aircraft()->find($data['aircraft_id']));
+        $scope->markDemoRecord($quote);
 
         SolicitudVuelo::whereKey($data['flight_request_id'])->update(['status' => 'quoted']);
         $this->writeAudit($request, 'create', 'quotes', 'Cotizacion enviada por proveedor.');

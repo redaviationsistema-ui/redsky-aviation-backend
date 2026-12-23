@@ -59,7 +59,7 @@ Denegaciones: `401` sin sesión o cuenta suspendida; `403` sin rol/permiso o aut
 
 ## Capacidades Vue
 
-`GET /api/v1/admin/empty-legs/financial-capabilities` conserva claves previas y añade booleanos por lectura, autorización/revocación TEST, auditoría y administración de permisos. Las claves de escritura solo se habilitan si se cumplen tanto el permiso persistido como el switch de negocio. `can_view_charter_exceptions` sigue derivado del allowlist Charter propio hasta su fase específica. Esta respuesta solo controla presentación; las rutas vuelven a autorizar.
+`GET /api/v1/admin/empty-legs/financial-capabilities` conserva claves previas y añade booleanos por lectura, autorización/revocación TEST, auditoría y administración de permisos. La administración expone independientemente `can_view_financial_permissions`, `can_assign_financial_permissions` y `can_revoke_financial_permissions`; `can_manage_financial_permissions` es true solo si las tres lo son. Las claves de escritura solo se habilitan si se cumplen tanto el permiso persistido como el switch de negocio. `can_view_charter_exceptions` sigue derivado del allowlist Charter propio hasta su fase específica. Esta respuesta solo controla presentación; las rutas vuelven a autorizar.
 
 ## Transición de administradores
 

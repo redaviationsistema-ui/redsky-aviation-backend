@@ -9,6 +9,7 @@ use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Mockery;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
@@ -65,6 +66,71 @@ class CharterTestFixtureAdminApiTest extends TestCase
         $this->assertDatabaseMissing('payments', ['reservation_id' => $reservation->id]);
         $this->assertDatabaseMissing('aircraft_availability_blocks', ['reservation_id' => $reservation->id]);
         $this->assertDatabaseHas('audit_logs', ['entity' => 'charter_test_fixture', 'entity_id' => (string) $reservation->id]);
+    }
+
+    public function test_verified_demo_fixture_uses_system_principal_without_customer_authorization(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $client = Usuario::factory()->create(['role' => 'client', 'status' => 'active']);
+        CharterTestPaymentAuthorization::query()->create([
+            'user_id' => $admin->id, 'authorized_by' => $admin->id, 'active' => true,
+            'reason' => 'verified_demo_environment_system_principal', 'authorized_at' => now(),
+        ]);
+        config(['financial_environment.environment' => 'demo', 'financial_environment.demo_system_admin_user_id' => $admin->id,
+            'charter_payments.test_payment_admin_user_ids' => [(int) $admin->id], 'charter_payments.test_fixtures_enabled' => true,
+            'charter_payments.test_payments_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_demofixtureonly',
+            'services.stripe.test_publishable' => 'pk_test_demofixtureonly',
+            'services.stripe.test_webhook_secret' => 'whsec_demo_fixture_only',
+            'services.stripe.test_webhook_secret_mode' => 'test']);
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+
+        $this->postFixture($admin, $this->payload($client), 'demo-fixture-key-01')->assertCreated()
+            ->assertJsonPath('fixture.payment_mode', 'test');
+        $this->assertDatabaseMissing('charter_test_payment_authorizations', ['user_id' => $client->id]);
+    }
+
+    public function test_demo_client_can_accept_a_noncommercial_synthetic_contract_without_docusign(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $client = Usuario::factory()->create(['role' => 'client', 'status' => 'active']);
+        CharterTestPaymentAuthorization::query()->create([
+            'user_id' => $admin->id, 'authorized_by' => $admin->id, 'active' => true,
+            'reason' => 'verified_demo_environment_system_principal', 'authorized_at' => now(),
+        ]);
+        config(['financial_environment.environment' => 'demo', 'financial_environment.demo_system_admin_user_id' => $admin->id,
+            'charter_payments.test_payment_admin_user_ids' => [(int) $admin->id], 'charter_payments.test_fixtures_enabled' => true,
+            'charter_payments.test_payments_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_demofixtureonly',
+            'services.stripe.test_publishable' => 'pk_test_demofixtureonly',
+            'services.stripe.test_webhook_secret' => 'whsec_demo_fixture_only',
+            'services.stripe.test_webhook_secret_mode' => 'test']);
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+
+        $response = $this->postFixture($admin, $this->payload($client), 'demo-contract-key-01')->assertCreated();
+        $reservation = Reserva::query()->with('contract')->findOrFail($response->json('fixture.reservation_id'));
+        $reservation->contract->forceFill(['status' => 'generated', 'docusign_status' => 'created',
+            'completed_at' => null, 'signed_at' => null])->save();
+
+        $this->withToken(TokenApi::issue($client))
+            ->postJson('/api/v1/cliente/reservas/'.$reservation->id.'/contrato/generar',
+                ['accept_demo_terms' => true], ['Idempotency-Key' => 'demo-contract-accept-01'])
+            ->assertOk()->assertJsonPath('contract.docusign_envelope_id', null)
+            ->assertJsonPath('contract.terms_snapshot.demo_contract.synthetic', true)
+            ->assertJsonPath('contract.terms_snapshot.demo_contract.commercially_valid', false);
+
+        $availability = $this->getJson('/api/v1/cliente/reservas/'.$reservation->id.'/payment-availability');
+        self::assertTrue((bool) $availability->json('payments_available'), json_encode($availability->json('unavailable_reasons')));
+        $availability
+            ->assertOk()->assertJsonPath('payment_mode', 'test')->assertJsonPath('payments_enabled', true)
+            ->assertJsonPath('payments_available', true)->assertJsonPath('stripe_key_present', true)
+            ->assertJsonPath('stripe_publishable_key', 'pk_test_demofixtureonly')
+            ->assertJsonPath('actions.full.allowed', true)->assertJsonPath('actions.full.amount_minor', 250000)
+            ->assertJsonPath('unavailable_reasons', []);
     }
 
     public function test_fixture_replay_is_idempotent_and_changed_payload_conflicts(): void

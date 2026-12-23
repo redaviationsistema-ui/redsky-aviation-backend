@@ -11,6 +11,9 @@ class FirebaseCloudMessagingGateway
 {
     public function send(DispositivoUsuario $device, array $notification, array $data): void
     {
+        if (config('financial_environment.environment') === 'demo') {
+            throw new RuntimeException('firebase_delivery_disabled_in_financial_demo');
+        }
         $projectId = (string) config('services.firebase.project_id');
         if ($projectId === '') {
             throw new RuntimeException('firebase_not_configured');

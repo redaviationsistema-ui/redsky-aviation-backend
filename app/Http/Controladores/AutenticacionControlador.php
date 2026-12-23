@@ -390,6 +390,7 @@ class AutenticacionControlador extends ControladorBase
                         'document_expiration' => $data['document_expiration'] ?? null,
                         'approval_status' => 'pending',
                     ]);
+                    app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markDemoRecord($provider);
 
                     $user->forceFill(['provider_id' => $provider->id])->save();
 

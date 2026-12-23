@@ -9,7 +9,7 @@ class ReservaServicio
 {
     public function createFromCotizacion(Cotizacion $quote, string $code): Reserva
     {
-        return Reserva::create([
+        $reservation = Reserva::create([
             'client_id' => $quote->flightRequest->client_id,
             'provider_id' => $quote->provider_id,
             'aircraft_id' => $quote->aircraft_id,
@@ -19,5 +19,8 @@ class ReservaServicio
             'status' => 'pending_payment',
             'total_amount' => $quote->total,
         ]);
+        app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markReservationScope($reservation);
+
+        return $reservation;
     }
 }
