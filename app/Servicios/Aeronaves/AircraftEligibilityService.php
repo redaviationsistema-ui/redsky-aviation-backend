@@ -60,6 +60,12 @@ final class AircraftEligibilityService
             return false;
         }
 
+        // Source-linked TEST representations inherit safe technical fields from an owned
+        // commercial aircraft and do not need a generic category template.
+        if ((int) $aircraft->test_source_aircraft_id > 0) {
+            return true;
+        }
+
         foreach ((array) config('empty_legs.test_aircraft_templates', []) as $template) {
             if ((string) ($template['model'] ?? '') === (string) $aircraft->model
                 && (string) ($template['category'] ?? '') === (string) $aircraft->category

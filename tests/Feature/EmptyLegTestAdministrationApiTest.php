@@ -120,14 +120,23 @@ class EmptyLegTestAdministrationApiTest extends TestCase
             'access_enabled' => true,
         ]);
         $pendingProvider = Proveedor::factory()->create(['approval_status' => 'pending']);
-        Aeronave::factory()->create(['provider_id' => $commercialProvider->id, 'is_empty_leg_test' => false]);
+        $sourceAircraft = Aeronave::factory()->create([
+            'provider_id' => $commercialProvider->id, 'is_empty_leg_test' => false,
+            'manufacturer' => 'Gulfstream', 'model' => 'G280', 'capacity' => 8,
+        ]);
+        Aeronave::factory()->create([
+            'provider_id' => $commercialProvider->id, 'is_empty_leg_test' => true,
+            'test_source_aircraft_id' => $sourceAircraft->id, 'registration' => 'TST-G280',
+            'manufacturer' => 'Gulfstream', 'model' => 'G280', 'capacity' => 8,
+            'status' => 'inactive', 'approved_at' => null,
+        ]);
         $token = TokenApi::issue($actor);
         $this->withToken($token)->postJson('/api/v1/admin/empty-legs/test-access/providers', [
             'provider_id' => $commercialProvider->id,
             'reason' => 'Synthetic directory test',
         ])->assertCreated();
 
-        $this->withToken($token)->getJson('/api/v1/admin/empty-legs/test-access/providers')
+        $directory = $this->withToken($token)->getJson('/api/v1/admin/empty-legs/test-access/providers')
             ->assertOk()
             ->assertJsonPath('providers.total', 2)
             ->assertJsonFragment([
@@ -137,18 +146,23 @@ class EmptyLegTestAdministrationApiTest extends TestCase
                 'access_enabled' => true,
                 'active' => true,
                 'authorization_status' => 'active',
-                'aircraft_metrics' => ['commercial' => 1, 'synthetic_test' => 0],
+                'aircraft_metrics' => ['commercial' => 1, 'synthetic_test' => 1],
                 'commercial_publication_count' => 0,
                 'test_publication_count' => 0,
-            ])
-            ->assertJsonFragment([
-                'id' => (int) $pendingProvider->id,
-                'provider_id' => (int) $pendingProvider->id,
-                'approval_status' => 'pending',
-                'access_enabled' => false,
-                'active' => null,
-                'authorization_status' => 'not_authorized',
             ]);
+        $providerRow = collect($directory->json('providers.data'))
+            ->first(fn (array $row): bool => (int) ($row['provider_id'] ?? 0) === (int) $commercialProvider->id);
+        $this->assertNotNull($providerRow, json_encode($directory->json('providers.data')));
+        $this->assertSame((int) $sourceAircraft->id, (int) $providerRow['synthetic_aircraft'][0]['test_source_aircraft_id']);
+        $this->assertSame((int) $sourceAircraft->id, (int) $providerRow['synthetic_aircraft'][0]['test_source_aircraft']['id']);
+        $this->assertSame('G280', $providerRow['synthetic_aircraft'][0]['test_source_aircraft']['model']);
+        $pendingRow = collect($directory->json('providers.data'))
+            ->first(fn (array $row): bool => (int) ($row['provider_id'] ?? 0) === (int) $pendingProvider->id);
+        $this->assertNotNull($pendingRow);
+        $this->assertSame('pending', $pendingRow['approval_status']);
+        $this->assertFalse($pendingRow['access_enabled']);
+        $this->assertNull($pendingRow['active']);
+        $this->assertSame('not_authorized', $pendingRow['authorization_status']);
     }
 
     public function test_audit_rows_record_actor_target_and_before_after_values(): void

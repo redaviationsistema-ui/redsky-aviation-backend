@@ -32,7 +32,7 @@ La disponibilidad del endpoint es informativa, no acredita conectividad. No se d
 
 ## Consulta de referencias y entorno financiero
 
-`GET /api/v1/operator/empty-legs/test-inventory` usa `auth.token`, rol `provider` y la comprobación existente `operator.empty-leg-provider`. El endpoint requiere autorización TEST activa. Un proveedor LIVE o no autorizado recibe `403`; un proveedor TEST con autorización revocada recibe `404` por el middleware existente.
+`GET /api/v1/operator/empty-legs/test-inventory` usa `auth.token`, rol `provider` y la comprobación existente `operator.empty-leg-provider`. El endpoint requiere autorización TEST activa. Un proveedor LIVE o no autorizado recibe `403`; un proveedor TEST con autorización revocada recibe `404` por el middleware existente. La lista `source_aircraft` se consulta desde PostgreSQL y contiene únicamente aeronaves comerciales pertenecientes al proveedor autenticado (`is_empty_leg_test=false`). Un proveedor autorizado solo a TEST puede ver su flota de referencia aunque no tenga aprobación comercial.
 
 HTTP `200`:
 
@@ -41,34 +41,30 @@ HTTP `200`:
   "success": true,
   "test_inventory": {
     "provider_authorized_scope": "test",
+    "provider_authorized_scopes": ["test"],
     "feature_enabled": true,
     "generator_available": true,
-    "references": [
+    "source_aircraft": [
       {
-        "code": "synthetic-light-jet-v1",
-        "name": "Synthetic TEST Light Jet v1",
-        "category": "Light Jet",
+        "id": 345,
+        "manufacturer": "Gulfstream",
+        "model": "G280",
+        "model_year": 2020,
+        "category": "Midsize Jet",
         "capacity": 8,
-        "reusable_aircraft": [
-          { "id": 456, "category": "Light Jet", "capacity": 8 }
-        ]
-      },
-      {
-        "code": "synthetic-turboprop-v1",
-        "name": "Synthetic TEST Turboprop v1",
-        "category": "Turboprop",
-        "capacity": 6,
-        "reusable_aircraft": []
+        "range_km": 5000,
+        "speed_kmh": 850,
+        "base_airport_id": 1,
+        "images": [{ "kind": "gallery", "image_url": "https://example.test/visible-aircraft-image.jpg", "is_main": true }],
+        "publication_eligibility": { "aircraft_preflight_eligible": true, "reason_codes": [], "final_route_and_schedule_validation_required": true },
+        "test_representation": null
       }
     ],
     "unavailable_reasons": [],
     "financial_environment": {
       "stripe_mode": "test",
-      "payments_enabled": true,
-      "mode_payments_enabled": true,
-      "credentials_compatible": true,
-      "webhook_configured": true,
-      "connectivity_verified": false,
+      "product_configuration": { "product": "empty_legs", "bookings_enabled": true, "payments_enabled": true, "mode_payments_enabled": true },
+      "stripe": { "credentials_compatible": true, "webhook_configured": true, "connectivity_verified": false },
       "payments_available": true,
       "unavailable_reasons": []
     }
@@ -76,22 +72,17 @@ HTTP `200`:
 }
 ```
 
-`reusable_aircraft` contains only safe synthetic aircraft owned by the authenticated provider, identified by database ID, category and capacity. No registration, document, subscription, secret or other-provider data is returned. `generator_available` reflects authorization, the feature flag and available templates. Financial availability describes general TEST configuration; it does not guarantee that a future reservation is payable. Booking-specific amounts and actions are determined by the existing payment availability endpoint after a booking exists.
+Each source item contains a whitelist of technical fields and only images marked visible to clients. `test_representation` is either `null` or a compact description of the reusable isolated synthetic aircraft traced to that source. No documents, subscriptions, credentials, hidden images or other-provider data are returned. `generator_available` reflects authorization, the feature flag, schema and existence of at least one owned source aircraft. Financial availability describes Empty Legs TEST configuration; it does not guarantee that a future reservation is payable. Booking-specific amounts and actions are determined by the existing payment availability endpoint after a booking exists. `charter_test_payments_disabled` is a Charter-only reason and is excluded from this Empty Legs response.
 
 Con el flag apagado la consulta devuelve `200`, `feature_enabled: false`, `generator_available: false` y `unavailable_reasons: ["empty_leg_test_auto_inventory_disabled"]`. También informa `empty_leg_test_schema_unavailable` si faltan tablas o columnas de aislamiento, idempotencia o auditoría. El estado financiero se informa por separado.
 
 ## Endpoint existente
 
-`POST /api/v1/operator/empty-legs` usa la autenticación normal del proveedor. Se exige `Idempotency-Key` de 8 a 128 caracteres cuando se manda `aircraft_reference`.
+`POST /api/v1/operator/empty-legs` usa la autenticación normal del proveedor. Se exige `Idempotency-Key` de 8 a 128 caracteres cuando se manda `aircraft_reference_id`.
 
 Para LIVE, el contrato no cambia: se manda `aircraft_id` de una aeronave propia y Laravel crea una publicación comercial LIVE.
 
-Para TEST, el proveedor debe tener autorización TEST activa en Laravel. Se manda una referencia técnica permitida por el servidor en `aircraft_reference`; `aircraft_id` y `aircraft_reference` son mutuamente excluyentes. El cliente no elige un modo Stripe. Laravel crea o reutiliza una aeronave sintética propia, inactiva, sin aprobación operativa, documentos ni suscripción, y asigna el ámbito TEST.
-
-Referencias configuradas:
-
-- `synthetic-light-jet-v1`: 8 plazas, radio técnico 4500 km.
-- `synthetic-turboprop-v1`: 6 plazas, radio técnico 1800 km.
+Para TEST, el proveedor debe tener autorización TEST activa en Laravel. Se manda `aircraft_reference_id` con el ID de una aeronave real que aparece en `source_aircraft`; `aircraft_id` y `aircraft_reference_id` son mutuamente excluyentes. Laravel vuelve a validar la propiedad y crea o reutiliza una aeronave sintética separada, inactiva, sin aprobación operativa, documentos ni suscripción. El cliente no elige un modo Stripe ni envía datos técnicos para la aeronave sintética.
 
 El origen, destino, horarios, vencimiento de reservas, plazas, precio, moneda y anticipo se validan con las reglas del dominio Empty Legs. Publicar la borrador sigue siendo una transición existente: `POST /api/v1/operator/empty-legs/{id}/publish`.
 
@@ -99,7 +90,7 @@ El origen, destino, horarios, vencimiento de reservas, plazas, precio, moneda y 
 
 ```json
 {
-  "aircraft_reference": "synthetic-light-jet-v1",
+  "aircraft_reference_id": 345,
   "origin_airport_id": 1,
   "destination_airport_id": 2,
   "departure_at": "2027-01-15T16:00:00Z",
@@ -112,7 +103,7 @@ El origen, destino, horarios, vencimiento de reservas, plazas, precio, moneda y 
 }
 ```
 
-Header requerido: `Idempotency-Key: <valor-único-por-intento>`.
+Header requerido: `Idempotency-Key: <clave-estable-del-escenario-de-creación>`; los reintentos idénticos deben conservar la misma clave.
 
 ## Respuesta de creación
 
@@ -123,7 +114,7 @@ HTTP `201`:
   "success": true,
   "empty_leg": {
     "id": 123,
-    "aircraft": { "id": 456, "model": "Synthetic TEST Light Jet v1", "category": "Light Jet", "capacity": 8 },
+    "aircraft": { "id": 456, "model": "G280 TEST", "category": "Midsize Jet", "capacity": 8 },
     "publication": { "status": "draft", "offered_seats": 4, "price_per_seat_minor": 245000, "currency": "MXN", "deposit_percent": 50 },
     "is_test": true,
     "financial_scope": "test",
@@ -131,7 +122,7 @@ HTTP `201`:
   },
   "financial_scope": "test",
   "test_inventory": {
-    "template_code": "synthetic-light-jet-v1",
+    "source_aircraft_id": 345,
     "aircraft_id": 456,
     "aircraft_created": true,
     "synthetic": true,
@@ -158,7 +149,7 @@ El listado existente `GET /api/v1/operator/empty-legs` y el detalle `GET /api/v1
         "id": 123,
         "is_test": true,
         "financial_scope": "test",
-        "aircraft": { "id": 456, "model": "Synthetic TEST Light Jet v1", "category": "Light Jet", "capacity": 8 },
+        "aircraft": { "id": 456, "model": "G280 TEST", "category": "Midsize Jet", "capacity": 8 },
         "origin_airport": { "id": 1, "iata": "MEX", "icao": "MMMX", "name": "Aeropuerto TEST origen", "city": "Ciudad de México", "country": "MX", "timezone": "America/Mexico_City", "catalog_timezone": "America/Mexico_City" },
         "destination_airport": { "id": 2, "iata": "GDL", "icao": "MMGL", "name": "Aeropuerto TEST destino", "city": "Guadalajara", "country": "MX", "timezone": "America/Mexico_City", "catalog_timezone": "America/Mexico_City" },
         "origin_timezone": "America/Mexico_City",
@@ -247,7 +238,7 @@ Una clasificación TEST revocada devuelve `404` con `code: "RESOURCE_NOT_FOUND"`
   "success": false,
   "message": "Datos invalidos.",
   "errors": {
-    "aircraft_reference": ["The selected aircraft reference is invalid."]
+    "aircraft_reference_id": ["The selected source aircraft is invalid or does not belong to this provider."]
   }
 }
 ```

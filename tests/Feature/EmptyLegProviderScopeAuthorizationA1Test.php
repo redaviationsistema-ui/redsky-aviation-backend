@@ -48,6 +48,10 @@ class EmptyLegProviderScopeAuthorizationA1Test extends TestCase
     public function test_pending_test_only_provider_gets_test_capability_without_commercial_fleet_access(): void
     {
         $provider = \App\Modelos\Proveedor::factory()->create(['approval_status' => 'pending', 'status' => 'pending']);
+        $sourceAircraft = Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => false,
+            'manufacturer' => 'Test-only reference maker', 'model' => 'Reference aircraft',
+        ]);
         $this->authorizeTest((int) $provider->id);
         $token = TokenApi::issue($provider->user);
 
@@ -57,7 +61,9 @@ class EmptyLegProviderScopeAuthorizationA1Test extends TestCase
             ->assertJsonPath('provider_capabilities.test.authorized', true);
         $this->withToken($token)->getJson('/api/v1/operator/aircraft')->assertForbidden();
         $this->withToken($token)->getJson('/api/v1/operator/empty-legs/test-inventory')
-            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'test');
+            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'test')
+            ->assertJsonPath('test_inventory.provider_authorized_scopes', ['test'])
+            ->assertJsonPath('test_inventory.source_aircraft.0.id', $sourceAircraft->id);
     }
 
     public function test_commercial_provider_without_test_and_provider_without_any_scope_are_reported_independently(): void
@@ -90,6 +96,10 @@ class EmptyLegProviderScopeAuthorizationA1Test extends TestCase
         $this->withToken($token)->getJson('/api/v1/operator/empty-legs/provider-capabilities')
             ->assertOk()->assertJsonPath('provider_capabilities.allowed_scopes', ['live', 'test'])
             ->assertJsonPath('provider_capabilities.scope_selection_required', true);
+        $this->withToken($token)->getJson('/api/v1/operator/empty-legs/test-inventory')
+            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'both')
+            ->assertJsonPath('test_inventory.provider_authorized_scopes', ['live', 'test'])
+            ->assertJsonPath('test_inventory.source_aircraft.0.id', $liveAircraft->id);
 
         $this->withToken($token)->getJson('/api/v1/operator/aircraft')
             ->assertOk()->assertJsonPath('aircraft.0.id', $liveAircraft->id);
@@ -102,7 +112,7 @@ class EmptyLegProviderScopeAuthorizationA1Test extends TestCase
             'booking_deadline_at' => $departure->subHours(4)->toISOString(), 'offered_seats' => 4,
             'price_per_seat_minor' => 245000, 'currency' => 'MXN', 'deposit_percent' => 50,
         ];
-        $testPayload = ['aircraft_reference' => 'synthetic-light-jet-v1', ...$shared];
+        $testPayload = ['aircraft_reference_id' => (int) $liveAircraft->id, ...$shared];
         $testKey = 'dual-test-'.Str::uuid();
         $test = $this->withToken($token)->postJson('/api/v1/operator/empty-legs', $testPayload, ['Idempotency-Key' => $testKey])
             ->assertCreated()->assertJsonPath('financial_scope', 'test');

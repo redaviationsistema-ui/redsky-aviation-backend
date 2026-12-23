@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 /**
  * @property int $id
  * @property int|null $provider_id
+ * @property int|null $test_source_aircraft_id
  * @property string|null $model
  * @property string|null $manufacturer
  * @property string|null $category
@@ -154,6 +155,11 @@ class Aeronave extends Model
     public function baseAirport(): BelongsTo
     {
         return $this->belongsTo(Aeropuerto::class, 'base_airport_id');
+    }
+
+    public function testSourceAircraft(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'test_source_aircraft_id');
     }
 
     public function availability(): HasMany

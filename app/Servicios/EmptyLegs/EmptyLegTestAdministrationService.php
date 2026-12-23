@@ -2,6 +2,7 @@
 
 namespace App\Servicios\EmptyLegs;
 
+use App\Modelos\Aeronave;
 use App\Modelos\EmptyLegTestAccount;
 use App\Modelos\EmptyLegTestProvider;
 use App\Modelos\Proveedor;
@@ -21,7 +22,11 @@ class EmptyLegTestAdministrationService
 
         return Proveedor::query()
             ->whereHas('user', fn ($query) => $query->where('role', Usuario::ROLE_PROVIDER))
-            ->with(['testAuthorization.authorizer:id,name,email'])
+            ->with([
+                'testAuthorization.authorizer:id,name,email',
+                'aircraft' => fn ($query) => $query->where('is_empty_leg_test', true)
+                    ->with('testSourceAircraft:id,provider_id,manufacturer,model,category,capacity,range_km,speed_kmh'),
+            ])
             ->withCount([
                 'aircraft as commercial_aircraft_count' => fn ($query) => $query->where('is_empty_leg_test', false),
                 'aircraft as synthetic_test_aircraft_count' => fn ($query) => $query->where('is_empty_leg_test', true),
@@ -32,28 +37,50 @@ class EmptyLegTestAdministrationService
                 ->whereColumn('empty_legs.provider_id', 'providers.id')->where('is_test', true), 'test_publication_count')
             ->latest('id')
             ->paginate(50)
-            ->through(fn (Proveedor $provider): array => [
-                'id' => (int) $provider->id,
-                'provider_id' => (int) $provider->id,
-                'company_name' => $provider->company_name,
-                'commercial_name' => $provider->commercial_name,
-                'approval_status' => $provider->resolvedApprovalStatus(),
-                'access_enabled' => $provider->isApprovedForOperations() && (bool) $provider->access_enabled,
-                'active' => $provider->testAuthorization === null ? null : (bool) $provider->testAuthorization->active,
-                'authorization_status' => $provider->testAuthorization === null
-                    ? 'not_authorized'
-                    : ($provider->testAuthorization->active ? 'active' : 'revoked'),
-                'authorization_id' => $provider->testAuthorization?->id,
-                'reason' => $provider->testAuthorization?->reason,
-                'updated_at' => $provider->testAuthorization?->updated_at,
-                'authorizer' => $provider->testAuthorization?->authorizer,
-                'aircraft_metrics' => [
-                    'commercial' => (int) $provider->commercial_aircraft_count,
-                    'synthetic_test' => (int) $provider->synthetic_test_aircraft_count,
-                ],
-                'commercial_publication_count' => (int) $provider->commercial_publication_count,
-                'test_publication_count' => (int) $provider->test_publication_count,
-            ]);
+            ->through(function (Proveedor $provider): array {
+                $scopes = $this->authorization->providerAllowedScopes($provider);
+
+                return [
+                    'id' => (int) $provider->id,
+                    'provider_id' => (int) $provider->id,
+                    'company_name' => $provider->company_name,
+                    'commercial_name' => $provider->commercial_name,
+                    'approval_status' => $provider->resolvedApprovalStatus(),
+                    'access_enabled' => $scopes['live'],
+                    'allowed_scopes' => $scopes['allowed_scopes'],
+                    'active' => $provider->testAuthorization === null ? null : (bool) $provider->testAuthorization->active,
+                    'authorization_status' => $provider->testAuthorization === null
+                        ? 'not_authorized'
+                        : ($provider->testAuthorization->active ? 'active' : 'revoked'),
+                    'authorization_id' => $provider->testAuthorization?->id,
+                    'reason' => $provider->testAuthorization?->reason,
+                    'updated_at' => $provider->testAuthorization?->updated_at,
+                    'authorizer' => $provider->testAuthorization?->authorizer,
+                    'aircraft_metrics' => [
+                        'commercial' => (int) $provider->commercial_aircraft_count,
+                        'synthetic_test' => (int) $provider->synthetic_test_aircraft_count,
+                    ],
+                    'synthetic_aircraft' => $provider->aircraft->map(fn (Aeronave $aircraft): array => [
+                        'id' => (int) $aircraft->id,
+                        'manufacturer' => $aircraft->manufacturer,
+                        'model' => $aircraft->model,
+                        'category' => $aircraft->category,
+                        'capacity' => (int) $aircraft->capacity,
+                        'test_source_aircraft_id' => $aircraft->test_source_aircraft_id,
+                        'test_source_aircraft' => $aircraft->testSourceAircraft ? [
+                            'id' => (int) $aircraft->testSourceAircraft->id,
+                            'manufacturer' => $aircraft->testSourceAircraft->manufacturer,
+                            'model' => $aircraft->testSourceAircraft->model,
+                            'category' => $aircraft->testSourceAircraft->category,
+                            'capacity' => (int) $aircraft->testSourceAircraft->capacity,
+                            'range_km' => $aircraft->testSourceAircraft->range_km,
+                            'speed_kmh' => $aircraft->testSourceAircraft->speed_kmh,
+                        ] : null,
+                    ])->values()->all(),
+                    'commercial_publication_count' => (int) $provider->commercial_publication_count,
+                    'test_publication_count' => (int) $provider->test_publication_count,
+                ];
+            });
     }
 
     public function authorizeAccount(Usuario $actor, Usuario $user, string $reason, ?string $ip, ?string $agent): EmptyLegTestAccount

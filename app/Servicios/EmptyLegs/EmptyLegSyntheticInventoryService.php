@@ -14,7 +14,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 
-/** Creates/reuses only owned, TEST-only inventory from a server-side safe template. */
+/** Creates/reuses provider-owned TEST-only inventory based on an owned commercial aircraft. */
 class EmptyLegSyntheticInventoryService
 {
     public function __construct(
@@ -22,11 +22,11 @@ class EmptyLegSyntheticInventoryService
         private readonly EmptyLegService $emptyLegs,
     ) {}
 
-    /** @return array{empty_leg:EmptyLeg,aircraft:Aeronave,aircraft_created:bool,template_code:string} */
+    /** @return array{empty_leg:EmptyLeg,aircraft:Aeronave,aircraft_created:bool,source_aircraft_id:int} */
     public function createDraft(
         Usuario $actor,
         int $providerId,
-        string $templateCode,
+        int $sourceAircraftId,
         array $publicationData,
         ?string $ipAddress,
         ?string $userAgent,
@@ -36,28 +36,27 @@ class EmptyLegSyntheticInventoryService
             throw new ServiceUnavailableHttpException(null, 'EMPTY_LEG_TEST_AUTO_INVENTORY_DISABLED');
         }
 
-        $templates = (array) config('empty_legs.test_aircraft_templates', []);
-        $template = $templates[$templateCode] ?? null;
-        abort_unless(is_array($template), 422, 'EMPTY_LEG_TEST_AIRCRAFT_REFERENCE_NOT_AUTHORIZED');
-
         return DB::transaction(function () use (
-            $actor, $providerId, $templateCode, $template, $publicationData, $ipAddress, $userAgent, $requestId,
+            $actor, $providerId, $sourceAircraftId, $publicationData, $ipAddress, $userAgent, $requestId,
         ): array {
             $authorization = EmptyLegTestProvider::query()->where('provider_id', $providerId)->lockForUpdate()->first();
             abort_unless($authorization && $authorization->active, 403, 'EMPTY_LEG_TEST_PROVIDER_NOT_AUTHORIZED');
             abort_unless($this->authorization->providerAuthorized($providerId), 403, 'EMPTY_LEG_TEST_PROVIDER_NOT_AUTHORIZED');
 
+            // Lock the owner row before the source and reuse lookup. This serializes TEST
+            // generation for this provider without locking or changing the commercial aircraft.
             $provider = Proveedor::query()->whereKey($providerId)->lockForUpdate()->firstOrFail();
+            $source = Aeronave::query()->whereKey($sourceAircraftId)
+                ->where('provider_id', $providerId)->where('is_empty_leg_test', false)
+                ->with(['images' => fn ($query) => $query->where('visible_to_client', true)
+                    ->whereNotNull('image_url')->orderByDesc('is_main')->orderBy('sort_order')->orderBy('id')])
+                ->lockForUpdate()->firstOrFail();
             $origin = Aeropuerto::query()->whereKey((int) $publicationData['origin_airport_id'])->firstOrFail();
             abort_unless(strtolower((string) $origin->status) === 'active', 422, 'EMPTY_LEG_TEST_ORIGIN_AIRPORT_INACTIVE');
 
             $aircraft = Aeronave::query()->where('provider_id', $providerId)
                 ->where('is_empty_leg_test', true)
-                ->where('model', $template['model'])
-                ->where('category', $template['category'])
-                ->where('base_airport_id', $origin->id)
-                ->where('capacity', '>=', (int) $template['capacity'])
-                ->where('range_km', '>=', (int) $template['range_km'])
+                ->where('test_source_aircraft_id', $source->id)
                 ->where('status', 'inactive')->whereNull('approved_at')
                 ->whereDoesntHave('documents')->whereDoesntHave('suscripcionesAeronave')
                 ->lockForUpdate()->first();
@@ -65,25 +64,40 @@ class EmptyLegSyntheticInventoryService
 
             if (! $aircraft) {
                 $aircraft = $provider->aircraft()->create([
-                    'model' => (string) $template['model'],
-                    'category' => (string) $template['category'],
+                    'manufacturer' => $source->manufacturer,
+                    'model' => $source->model,
+                    'model_year' => $source->model_year,
+                    'category' => $source->category,
                     'registration' => 'TST-'.Str::upper(Str::random(12)),
-                    'capacity' => (int) $template['capacity'],
-                    'base_airport' => (string) $origin->icao,
-                    'base_airport_id' => (int) $origin->id,
-                    'range_km' => (int) $template['range_km'],
-                    'speed_kmh' => (int) $template['speed_kmh'],
+                    'capacity' => (int) $source->capacity,
+                    'base_airport' => $source->base_airport,
+                    'base_airport_id' => $source->base_airport_id,
+                    'range_km' => $source->range_km,
+                    'speed_kmh' => $source->speed_kmh,
                     'hourly_rate' => 0,
                     'currency' => (string) $publicationData['currency'],
                     'status' => 'inactive',
                     'approved_at' => null,
                 ]);
-                $aircraft->forceFill(['is_empty_leg_test' => true])->save();
+                $aircraft->forceFill([
+                    'is_empty_leg_test' => true,
+                    'test_source_aircraft_id' => (int) $source->id,
+                ])->save();
+                foreach ($source->images as $index => $image) {
+                    $aircraft->images()->create([
+                        'kind' => $image->kind,
+                        'title' => $image->title,
+                        'image_url' => $image->image_url,
+                        'is_main' => (bool) $image->is_main && $index === 0,
+                        'visible_to_client' => true,
+                        'sort_order' => (int) $image->sort_order,
+                    ]);
+                }
                 $aircraftCreated = true;
             }
 
             $publicationData['aircraft_id'] = (int) $aircraft->id;
-            unset($publicationData['aircraft_reference']);
+            unset($publicationData['aircraft_reference_id']);
             $leg = $this->emptyLegs->save($providerId, null, $publicationData);
 
             abort_unless(Schema::hasTable('audit_logs'), 503, 'EMPTY_LEG_TEST_AUTO_INVENTORY_AUDIT_UNAVAILABLE');
@@ -94,15 +108,15 @@ class EmptyLegSyntheticInventoryService
                 'entity' => 'empty_leg',
                 'entity_id' => (string) $leg->id,
                 'result' => 'success',
-                'description' => 'Inventario técnico sintético TEST creado o reutilizado desde plantilla segura.',
+                'description' => 'Representación TEST creada o reutilizada desde aeronave propia.',
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
                 'request_id' => $requestId,
                 'new_values' => [
                     'provider_id' => $providerId,
-                    'aircraft_id' => (int) $aircraft->id,
+                    'source_aircraft_id' => (int) $source->id,
+                    'test_aircraft_id' => (int) $aircraft->id,
                     'empty_leg_id' => (int) $leg->id,
-                    'template_code' => $templateCode,
                     'aircraft_created' => $aircraftCreated,
                     'synthetic_test_scope' => true,
                     'aircraft_status' => (string) $aircraft->status,
@@ -116,7 +130,7 @@ class EmptyLegSyntheticInventoryService
                 'empty_leg' => $leg,
                 'aircraft' => $aircraft->fresh(),
                 'aircraft_created' => $aircraftCreated,
-                'template_code' => $templateCode,
+                'source_aircraft_id' => (int) $source->id,
             ];
         }, 3);
     }

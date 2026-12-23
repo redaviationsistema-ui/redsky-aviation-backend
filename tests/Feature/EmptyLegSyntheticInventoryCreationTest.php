@@ -8,6 +8,7 @@ use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
@@ -27,7 +28,7 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
         config(['empty_legs.test_auto_inventory_enabled' => true]);
     }
 
-    private function requestPayload(string $template = 'synthetic-light-jet-v1'): array
+    private function requestPayload(int $sourceAircraftId): array
     {
         $airports = collect([[19.43, -99.07], [20.53, -103.31]])->map(fn (array $coords) =>
             \App\Modelos\Aeropuerto::query()->create([
@@ -37,7 +38,7 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
         $depart = now('UTC')->addDays(3)->startOfHour();
 
         return [
-            'aircraft_reference' => $template,
+            'aircraft_reference_id' => $sourceAircraftId,
             'origin_airport_id' => $airports[0]->id,
             'destination_airport_id' => $airports[1]->id,
             'departure_at' => $depart->toISOString(),
@@ -59,34 +60,61 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'isolated test fixture',
         ]);
         $token = TokenApi::issue($actor);
-        $payload = $this->requestPayload();
+        $route = $this->requestPayload(1);
+        $source = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'manufacturer' => 'Gulfstream', 'model' => 'G280',
+            'category' => 'Midsize Jet', 'capacity' => 8, 'range_km' => 5000, 'speed_kmh' => 850,
+            'base_airport_id' => $route['origin_airport_id'], 'is_empty_leg_test' => false,
+        ]);
+        $source->images()->create(['kind' => 'gallery', 'title' => 'Visible test image', 'image_url' => 'https://example.test/visible.jpg', 'is_main' => true, 'visible_to_client' => true]);
+        $source->images()->create(['kind' => 'document', 'title' => 'Private image', 'image_url' => 'https://example.test/private.jpg', 'is_main' => false, 'visible_to_client' => false]);
+        $payload = [...$route, 'aircraft_reference_id' => $source->id];
         $this->withToken($token)->getJson('/api/v1/operator/empty-legs/test-inventory')
-            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'test')
+            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'both')
             ->assertJsonPath('test_inventory.feature_enabled', true)
             ->assertJsonPath('test_inventory.generator_available', true)
-            ->assertJsonPath('test_inventory.references.0.code', 'synthetic-light-jet-v1')
-            ->assertJsonPath('test_inventory.references.0.reusable_aircraft', [])
+            ->assertJsonPath('test_inventory.provider_id', $provider->id)
+            ->assertJsonPath('test_inventory.source_aircraft.0.id', $source->id)
+            ->assertJsonPath('test_inventory.source_aircraft.0.manufacturer', 'Gulfstream')
+            ->assertJsonPath('test_inventory.source_aircraft.0.model', 'G280')
+            ->assertJsonPath('test_inventory.source_aircraft.0.capacity', 8)
+            ->assertJsonPath('test_inventory.source_aircraft.0.images.0.title', 'Visible test image')
+            ->assertJsonMissing(['title' => 'Private image'])
             ->assertJsonPath('test_inventory.financial_environment.stripe_mode', 'test')
             ->assertJsonPath('test_inventory.financial_environment.connectivity_verified', false)
+            ->assertJsonPath('test_inventory.financial_environment.product_configuration.product', 'empty_legs')
+            ->assertJsonMissing(['charter_test_payments_disabled'])
             ->assertJsonMissingPath('test_inventory.financial_environment.secret')
             ->assertJsonMissingPath('test_inventory.financial_environment.publishable_key');
         $initialAircraftCount = $provider->aircraft()->count();
+        $availabilitySnapshot = [
+            'aircraft_availability' => DB::table('aircraft_availability')->count(),
+            'aircraft_availability_blocks' => DB::table('aircraft_availability_blocks')->count(),
+        ];
         $initialLegCount = \App\Modelos\EmptyLeg::query()->where('provider_id', $provider->id)->count();
         $headers = ['Idempotency-Key' => 'synthetic-'.Str::uuid()];
         $first = $this->withToken($token)->postJson('/api/v1/operator/empty-legs', $payload, $headers)
             ->assertCreated()->assertJsonPath('financial_scope', 'test')
             ->assertJsonPath('test_inventory.synthetic', true)
+            ->assertJsonPath('test_inventory.source_aircraft_id', $source->id)
             ->assertJsonPath('test_inventory.operationally_approved', false);
         $legId = (int) $first->json('empty_leg.id');
         $aircraftId = (int) $first->json('test_inventory.aircraft_id');
         $this->withToken($token)->postJson('/api/v1/operator/empty-legs', $payload, $headers)
             ->assertCreated()->assertJsonPath('empty_leg.id', $legId);
         self::assertSame($initialAircraftCount + 1, $provider->aircraft()->count());
+        self::assertSame($availabilitySnapshot, [
+            'aircraft_availability' => DB::table('aircraft_availability')->count(),
+            'aircraft_availability_blocks' => DB::table('aircraft_availability_blocks')->count(),
+        ]);
         self::assertSame($initialLegCount + 1, \App\Modelos\EmptyLeg::query()->where('provider_id', $provider->id)->count());
         $this->assertDatabaseHas('aircraft', [
             'id' => $aircraftId, 'provider_id' => $provider->id, 'is_empty_leg_test' => true,
-            'status' => 'inactive', 'approved_at' => null,
+            'status' => 'inactive', 'approved_at' => null, 'test_source_aircraft_id' => $source->id,
+            'manufacturer' => 'Gulfstream', 'model' => 'G280', 'category' => 'Midsize Jet', 'capacity' => 8,
         ]);
+        $this->assertDatabaseHas('aircraft', ['id' => $source->id, 'provider_id' => $provider->id, 'is_empty_leg_test' => false, 'model' => 'G280']);
+        self::assertSame(1, $provider->aircraft()->findOrFail($aircraftId)->images()->count());
         $this->assertDatabaseHas('empty_legs', ['id' => $legId, 'provider_id' => $provider->id, 'is_test' => true]);
         $this->assertDatabaseHas('empty_leg_publications', ['empty_leg_id' => $legId, 'is_test' => true, 'status' => 'draft']);
         $this->assertDatabaseHas('audit_logs', ['action' => 'empty_leg.test_inventory_generated', 'entity_id' => (string) $legId]);
@@ -111,7 +139,9 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
     {
         $provider = $this->provider();
         $token = TokenApi::issue($provider->user);
-        $payload = $this->requestPayload();
+        $payload = $this->requestPayload(1);
+        $source = \App\Modelos\Aeronave::factory()->create(['provider_id' => $provider->id, 'is_empty_leg_test' => false]);
+        $payload['aircraft_reference_id'] = $source->id;
         $initialAircraftCount = \App\Modelos\Aeronave::query()->count();
         $initialLegCount = \App\Modelos\EmptyLeg::query()->count();
         $this->withToken($token)->postJson('/api/v1/operator/empty-legs', $payload, ['Idempotency-Key' => 'unauthorized-'.Str::uuid()])
@@ -123,10 +153,9 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
         EmptyLegTestProvider::query()->create([
             'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'isolated test fixture',
         ]);
-        $payload['aircraft_reference'] = 'XA-REAL-REGISTRATION';
-        unset($payload['aircraft_id']);
+        $payload['aircraft_reference_id'] = 'not-an-integer';
         $this->withToken($token)->postJson('/api/v1/operator/empty-legs', $payload, ['Idempotency-Key' => 'badref-'.Str::uuid()])
-            ->assertUnprocessable()->assertJsonValidationErrors('aircraft_reference');
+            ->assertUnprocessable()->assertJsonValidationErrors('aircraft_reference_id');
         self::assertSame($initialAircraftCount, \App\Modelos\Aeronave::query()->count());
         self::assertSame($initialLegCount, \App\Modelos\EmptyLeg::query()->count());
     }
@@ -139,7 +168,12 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'isolated test fixture',
         ]);
         $token = TokenApi::issue($provider->user);
-        $payload = $this->requestPayload();
+        $payload = $this->requestPayload(1);
+        $source = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => false, 'capacity' => 8,
+            'range_km' => 5000, 'speed_kmh' => 850, 'base_airport_id' => $payload['origin_airport_id'],
+        ]);
+        $payload['aircraft_reference_id'] = (int) $source->id;
 
         $badPayload = $payload;
         $badPayload['destination_airport_id'] = 999999999;
@@ -166,6 +200,32 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             ->assertOk()->assertJsonMissing(['id' => $legId]);
     }
 
+    public function test_test_generator_rejects_source_aircraft_owned_by_another_provider_without_mutation(): void
+    {
+        $provider = $this->provider();
+        $foreignProvider = $this->provider();
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        EmptyLegTestProvider::query()->create([
+            'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'owner isolation test',
+        ]);
+        $foreignAircraft = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $foreignProvider->id, 'is_empty_leg_test' => false,
+        ]);
+        $payload = $this->requestPayload((int) $foreignAircraft->id);
+        $aircraftCount = \App\Modelos\Aeronave::query()->count();
+        $legCount = \App\Modelos\EmptyLeg::query()->count();
+
+        $this->withToken(TokenApi::issue($provider->user))
+            ->postJson('/api/v1/operator/empty-legs', $payload, ['Idempotency-Key' => 'foreign-source-'.Str::uuid()])
+            ->assertNotFound();
+
+        self::assertSame($aircraftCount, \App\Modelos\Aeronave::query()->count());
+        self::assertSame($legCount, \App\Modelos\EmptyLeg::query()->count());
+        $this->assertDatabaseHas('aircraft', [
+            'id' => $foreignAircraft->id, 'provider_id' => $foreignProvider->id, 'is_empty_leg_test' => false,
+        ]);
+    }
+
     public function test_revoked_test_provider_cannot_fall_through_to_live_operator_access(): void
     {
         $provider = $this->provider();
@@ -173,12 +233,14 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
         EmptyLegTestProvider::query()->create([
             'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => false, 'reason' => 'revoked fixture',
         ]);
-        $payload = $this->requestPayload();
+        $source = \App\Modelos\Aeronave::factory()->create(['provider_id' => $provider->id, 'is_empty_leg_test' => false]);
+        $payload = $this->requestPayload((int) $source->id);
         $this->withToken(TokenApi::issue($provider->user))
             ->postJson('/api/v1/operator/empty-legs', $payload, ['Idempotency-Key' => 'revoked-'.Str::uuid()])
             ->assertForbidden();
         $this->withToken(TokenApi::issue($provider->user))->getJson('/api/v1/operator/empty-legs/test-inventory')->assertForbidden();
-        self::assertSame(0, $provider->aircraft()->count());
+        self::assertSame(1, $provider->aircraft()->where('is_empty_leg_test', false)->count());
+        self::assertSame(0, $provider->aircraft()->where('is_empty_leg_test', true)->count());
     }
 
     public function test_test_inventory_read_contract_reports_disabled_flag_and_rejects_unauthorized_provider(): void
@@ -193,7 +255,7 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             'provider_id' => $provider->id, 'authorized_by' => $admin->id, 'active' => true, 'reason' => 'read-contract fixture',
         ]);
         $this->withToken($token)->getJson('/api/v1/operator/empty-legs/test-inventory')
-            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'test')
+            ->assertOk()->assertJsonPath('test_inventory.provider_authorized_scope', 'both')
             ->assertJsonPath('test_inventory.feature_enabled', false)
             ->assertJsonPath('test_inventory.generator_available', false)
             ->assertJsonFragment(['empty_leg_test_auto_inventory_disabled']);
@@ -210,24 +272,27 @@ class EmptyLegSyntheticInventoryCreationTest extends TestCase
             ]);
         }
 
+        $ownerSource = \App\Modelos\Aeronave::factory()->create(['provider_id' => $owner->id, 'is_empty_leg_test' => false]);
+        $observerSource = \App\Modelos\Aeronave::factory()->create(['provider_id' => $observer->id, 'is_empty_leg_test' => false]);
         $created = $this->withToken(TokenApi::issue($owner->user))
-            ->postJson('/api/v1/operator/empty-legs', $this->requestPayload(), ['Idempotency-Key' => 'other-owner-'.Str::uuid()])
+            ->postJson('/api/v1/operator/empty-legs', $this->requestPayload((int) $ownerSource->id), ['Idempotency-Key' => 'other-owner-'.Str::uuid()])
             ->assertCreated();
         $otherAircraftId = (int) $created->json('test_inventory.aircraft_id');
         $this->withToken(TokenApi::issue($observer->user))->getJson('/api/v1/operator/empty-legs/test-inventory')
-            ->assertOk()->assertJsonMissing(['id' => $otherAircraftId]);
+            ->assertOk()->assertJsonPath('test_inventory.source_aircraft.0.id', $observerSource->id)
+            ->assertJsonMissing(['id' => $otherAircraftId]);
     }
 
     public function test_live_operator_creation_contract_still_uses_owned_aircraft_id_and_reports_persisted_live_scope(): void
     {
         $provider = $this->provider();
-        $payload = $this->requestPayload();
+        $payload = $this->requestPayload(1);
         $aircraft = \App\Modelos\Aeronave::factory()->create([
             'provider_id' => $provider->id, 'status' => 'active', 'approved_at' => now(),
             'capacity' => 8, 'range_km' => 5000,
             'base_airport_id' => $payload['origin_airport_id'],
         ]);
-        unset($payload['aircraft_reference']);
+        unset($payload['aircraft_reference_id']);
         $payload['aircraft_id'] = $aircraft->id;
 
         $created = $this->withToken(TokenApi::issue($provider->user))

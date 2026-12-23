@@ -145,7 +145,7 @@ class EmptyLegControlador extends ControladorBase
     {
         $providerId = $this->resolvedProviderIdOrAbort($request, 403);
         $data = $request->validated();
-        if (filled($data['aircraft_reference'] ?? null)) {
+        if (filled($data['aircraft_reference_id'] ?? null)) {
             abort_unless(app(EmptyLegTestAuthorization::class)->providerAuthorized($providerId),
                 403, 'EMPTY_LEG_TEST_PROVIDER_NOT_AUTHORIZED');
             abort_unless((bool) config('empty_legs.test_auto_inventory_enabled'),
@@ -163,7 +163,7 @@ class EmptyLegControlador extends ControladorBase
                     $result = $this->syntheticInventory->createDraft(
                         $request->user(),
                         $providerId,
-                        (string) $data['aircraft_reference'],
+                        (int) $data['aircraft_reference_id'],
                         $data,
                         $request->ip(),
                         $request->userAgent(),
@@ -175,7 +175,7 @@ class EmptyLegControlador extends ControladorBase
                         'empty_leg' => $this->represent($leg),
                         'financial_scope' => 'test',
                         'test_inventory' => [
-                            'template_code' => $result['template_code'],
+                            'source_aircraft_id' => $result['source_aircraft_id'],
                             'aircraft_id' => (int) $result['aircraft']->id,
                             'aircraft_created' => $result['aircraft_created'],
                             'synthetic' => true,
