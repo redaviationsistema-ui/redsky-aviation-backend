@@ -146,6 +146,7 @@ Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin
 
 Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/signatory-candidates', [EmptyLegContractTemplateAdminControlador::class, 'signatoryCandidates']);
+    Route::post('/signatory-candidates/{user}/verification-notification', [EmptyLegContractTemplateAdminControlador::class, 'sendRepresentativeVerification'])->whereNumber('user')->middleware('throttle:6,1');
     Route::get('/', [EmptyLegContractAdminControlador::class, 'templates']);
     Route::get('/{template}/preview', [EmptyLegContractAdminControlador::class, 'draftPreview'])->whereNumber('template');
     Route::get('/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');

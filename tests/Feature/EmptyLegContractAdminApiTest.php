@@ -16,8 +16,9 @@ use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\TestCase;
 
@@ -148,6 +149,67 @@ class EmptyLegContractAdminApiTest extends TestCase
         $this->assertFalse($candidates[$ineligible->id]['email_verified']);
         $this->assertSame('blocked', $candidates[$ineligible->id]['account_status']);
         $this->assertSame($templateCount, EmptyLegContractTemplate::query()->count());
+    }
+
+    public function test_admin_can_send_audited_verification_link_to_active_unverified_representative_candidate(): void
+    {
+        Notification::fake();
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $candidate = Usuario::factory()->unverified()->create(['role' => 'admin', 'status' => 'active']);
+
+        $this->withToken(TokenApi::issue($admin))
+            ->postJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates/'.$candidate->id.'/verification-notification')
+            ->assertOk()
+            ->assertJsonPath('message', 'Enviamos un enlace de verificación al correo registrado de la cuenta.');
+
+        Notification::assertSentTo($candidate, \App\Notifications\Auth\VerifyEmailNotification::class);
+        $this->assertNull($candidate->fresh()->email_verified_at);
+        $this->assertDatabaseHas('audit_logs', [
+            'user_id' => $admin->id,
+            'action' => 'admin_email_verification_link_sent',
+            'module' => 'auth',
+            'entity_id' => $candidate->id,
+        ]);
+    }
+
+    public function test_admin_cannot_send_representative_verification_to_inactive_or_non_admin_accounts(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $inactiveAdmin = Usuario::factory()->unverified()->create(['role' => 'admin', 'status' => 'blocked']);
+        $client = Usuario::factory()->unverified()->create(['role' => 'client', 'status' => 'active']);
+        $token = TokenApi::issue($admin);
+
+        $this->withToken($token)
+            ->postJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates/'.$inactiveAdmin->id.'/verification-notification')
+            ->assertStatus(409);
+        $this->withToken($token)
+            ->postJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates/'.$client->id.'/verification-notification')
+            ->assertNotFound();
+    }
+
+    public function test_candidate_directory_reflects_signed_email_verification_after_refresh(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $candidate = Usuario::factory()->unverified()->create(['role' => 'admin', 'status' => 'active']);
+        $token = TokenApi::issue($admin);
+
+        $before = $this->withToken($token)
+            ->getJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates')
+            ->assertOk();
+        $beforeCandidate = collect($before->json('representative_candidates'))->firstWhere('id', $candidate->id);
+        $this->assertFalse($beforeCandidate['email_verified']);
+
+        $url = \Illuminate\Support\Facades\URL::temporarySignedRoute('verification.verify', now()->addMinutes(60), [
+            'id' => $candidate->id,
+            'hash' => sha1($candidate->email),
+        ]);
+        $this->getJson($url)->assertOk()->assertJsonPath('verified', true);
+
+        $response = $this->withToken($token)
+            ->getJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates')
+            ->assertOk();
+        $refreshed = collect($response->json('representative_candidates'))->firstWhere('id', $candidate->id);
+        $this->assertTrue($refreshed['email_verified']);
     }
 
     public function test_sky_group_draft_requires_a_selected_representative_and_explicit_authority_review(): void

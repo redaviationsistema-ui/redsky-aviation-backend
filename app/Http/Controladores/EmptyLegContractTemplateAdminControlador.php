@@ -32,6 +32,23 @@ class EmptyLegContractTemplateAdminControlador extends ControladorBase
         return $this->ok(['representative_candidates' => $candidates]);
     }
 
+    public function sendRepresentativeVerification(Request $request, Usuario $user): JsonResponse
+    {
+        abort_unless($user->role === Usuario::ROLE_ADMIN, 404, 'No se encontró una cuenta administrativa candidata.');
+        abort_unless($user->status === 'active', 409, 'Solo se puede enviar la verificación a una cuenta activa.');
+        abort_if($user->hasVerifiedEmail(), 409, 'El correo de esta cuenta ya está verificado.');
+
+        $user->sendEmailVerificationNotification();
+        $this->writeAudit($request, 'admin_email_verification_link_sent', 'auth',
+            'Un administrador solicitó un enlace de verificación para una cuenta administrativa candidata.', [
+                'entity' => 'users',
+                'entity_id' => $user->id,
+                'new_values' => ['target_user_id' => (int) $user->id, 'email_verified' => false],
+            ]);
+
+        return $this->ok(['message' => 'Enviamos un enlace de verificación al correo registrado de la cuenta.']);
+    }
+
     public function store(Request $request)
     {
         $template = $this->templates->createDraft($request->all(), (int) $request->user()->id);
