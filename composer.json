@@ -15,6 +15,7 @@
         "laravel/tinker": "^2.10.1",
         "league/flysystem-aws-s3-v3": "3.0",
         "pusher/pusher-php-server": "*",
+        "resend/resend-php": "^1.23",
         "shuchkin/simplexls": "^1.0",
         "shuchkin/simplexlsx": "^1.1",
         "shuchkin/simplexlsxgen": "^1.5",
