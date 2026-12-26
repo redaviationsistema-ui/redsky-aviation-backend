@@ -4,24 +4,22 @@ use App\Servicios\EmptyLegs\EmptyLegContractService;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\TestDatabaseIsolationGuard;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
-A1PreparedSchemaGuard::installConsoleKernel($app);
 $app->make(Kernel::class)->bootstrap();
-if (A1PreparedSchemaGuard::enabled()) {
-    try {
-        TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
-        A1PreparedSchemaGuard::assertLaravelApplication($app);
-    } catch (\Throwable) {
-        exit(2);
-    }
+try {
+    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
+        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
+} catch (\Throwable) {
+    exit(2);
 }
-$identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, inet_server_port() port, current_setting(\'data_directory\') data_dir');
-if (! $app->environment('testing') || $identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
-    || (int) $identity->port !== 55433 || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir)) {
+$identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir');
+if (! $app->environment('testing') || getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') !== '1'
+    || $identity->db !== 'empty_legs_8a_concurrency' || $identity->usr !== 'empty_legs_concurrency_test'
+    || $identity->host !== '127.0.0.1' || (int) $identity->port !== 55439
+    || ! str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.')) {
     exit(2);
 }
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);

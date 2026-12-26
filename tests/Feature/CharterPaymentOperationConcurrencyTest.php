@@ -28,7 +28,6 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use Mockery;
 use Tests\Support\TestDatabaseIsolationGuard;
-use Tests\Support\A1PreparedSchemaGuard;
 use Tests\TestCase;
 
 class CharterPaymentOperationConcurrencyTest extends TestCase
@@ -530,11 +529,10 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     putenv('CHARTER_PAYMENT_WRITES_ENABLED=true');
                     DB::disconnect('pgsql'); DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
-                    A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
                     config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
-                    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
-                    if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
+                    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
+                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
                     app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
                     {
                         public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
@@ -542,9 +540,10 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                         { return ['mode' => (string) $operation->stripe_mode, 'livemode' => (bool) $operation->livemode, 'authorization_id' => null]; }
                     });
                     $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
-                    if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
+                    if ($identity->db !== 'empty_legs_8a_concurrency' || $identity->usr !== 'empty_legs_concurrency_test'
                         || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55433 || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir)) {
+                        || (int) $identity->port !== 55439
+                        || ! str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.')) {
                         throw new \RuntimeException('Webhook worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -700,11 +699,10 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     DB::disconnect('pgsql');
                     DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
-                    A1PreparedSchemaGuard::installConsoleKernel($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
                     config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
-                    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
-                    if (A1PreparedSchemaGuard::enabled()) A1PreparedSchemaGuard::assertLaravelApplication($application);
+                    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
+                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
                     app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
                     {
                         public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
@@ -714,11 +712,11 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $identity = DB::connection('pgsql')->selectOne(
                         'SELECT current_database() AS db, current_user AS usr, host(inet_server_addr()) AS host, inet_server_port() AS port, current_setting(\'data_directory\') AS data_dir'
                     );
-                    if ($identity->db !== 'skygroup_a1_charter_test_fresh'
-                        || $identity->usr !== 'skygroup_a1_test'
+                    if ($identity->db !== 'empty_legs_8a_concurrency'
+                        || $identity->usr !== 'empty_legs_concurrency_test'
                         || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55433
-                        || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir)) {
+                        || (int) $identity->port !== 55439
+                        || ! str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.')) {
                         throw new \RuntimeException('Worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');

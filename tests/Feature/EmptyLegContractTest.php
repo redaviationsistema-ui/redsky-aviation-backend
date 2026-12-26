@@ -227,6 +227,7 @@ class EmptyLegContractTest extends TestCase
         [$contract, $document] = $this->createSyntheticSignatureDocument($booking, $manifest);
         $docuSign = $this->createMock(DocuSignServicio::class);
         $docuSign->method('estaConfiguradoParaLive')->willReturn(true);
+        $docuSign->method('obtenerEstadoEnvelope')->willReturnOnConsecutiveCalls('completed', 'completed', 'sent');
         $docuSign->method('verificarEnvelopeEmptyLegsCompletado')->willReturn(false);
         $docuSign->method('estadosDestinatariosEmptyLegs')->willReturn([
             ['recipient_id' => '1', 'status' => 'completed'], ['recipient_id' => '2', 'status' => 'sent'],
@@ -236,9 +237,10 @@ class EmptyLegContractTest extends TestCase
         $profiles->method('isReadyForBooking')->willReturn(true);
         $handler = new EmptyLegDocuSignService($profiles, app(EmptyLegContractService::class), app(ContratoPdfServicio::class));
 
-        $first = $handler->handle('synthetic-envelope-'.$document->id, 'completed', ['event' => 'recipient-completed'], 'live');
+        $payload = ['event' => 'recipient-completed', 'data' => ['recipientId' => '1']];
+        $first = $handler->handle('synthetic-envelope-'.$document->id, 'recipient_completed', $payload, 'live');
         $eventCount = DB::table('empty_leg_contract_events')->where('contract_id', $contract->id)->count();
-        $repeat = $handler->handle('synthetic-envelope-'.$document->id, 'completed', ['event' => 'recipient-completed'], 'live');
+        $repeat = $handler->handle('synthetic-envelope-'.$document->id, 'recipient_completed', $payload, 'live');
         $stale = $handler->handle('synthetic-envelope-'.$document->id, 'sent', ['event' => 'envelope-sent'], 'live');
 
         $this->assertTrue($first['partial']);
@@ -247,6 +249,62 @@ class EmptyLegContractTest extends TestCase
         $this->assertSame('sent_for_signature', $contract->fresh()->status);
         $this->assertSame('signing', $document->fresh()->signature_status);
         $this->assertSame($eventCount, DB::table('empty_leg_contract_events')->where('contract_id', $contract->id)->count());
+        $progress = data_get(EmptyLegContractEvent::query()->where('contract_id', $contract->id)->latest('created_at')->value('metadata'), 'signer_progress');
+        $this->assertSame('client_signed', $progress['client']);
+        $this->assertSame('representative_pending_signature', $progress['representative']);
+        $this->assertFalse(app(EmptyLegContractSignatureVerifier::class)->isVerified($booking->fresh()));
+    }
+
+    public function test_verified_docusign_decline_and_void_events_are_terminal_without_settling(): void
+    {
+        foreach ([['declined', 'declined'], ['voided', 'voided']] as [$remoteStatus, $expected]) {
+            [$booking] = $this->heldBooking();
+            $manifest = $this->syntheticSkySignerManifest($booking->client_id);
+            [$contract, $document] = $this->createSyntheticSignatureDocument($booking, $manifest);
+            $docuSign = $this->createMock(DocuSignServicio::class);
+            $docuSign->method('obtenerEstadoEnvelope')->willReturn($remoteStatus);
+            $docuSign->method('estadosDestinatariosEmptyLegs')->willReturn([
+                ['recipient_id' => '1', 'status' => 'completed'], ['recipient_id' => '2', 'status' => $remoteStatus],
+            ]);
+            $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);
+            $profiles->method('forBooking')->willReturn($docuSign);
+            $profiles->method('unavailableReason')->willReturn(null);
+            $handler = new EmptyLegDocuSignService($profiles, app(EmptyLegContractService::class), app(ContratoPdfServicio::class));
+
+            $result = $handler->handle('synthetic-envelope-'.$document->id, $expected,
+                ['event' => 'envelope-'.$expected, 'configurationId' => 'synthetic-config'], 'live');
+
+            $this->assertFalse($result['signature_verified']);
+            $this->assertSame($expected, $document->fresh()->signature_status);
+            $this->assertSame($expected, $contract->fresh()->status);
+            $this->assertFalse(app(EmptyLegContractSignatureVerifier::class)->isVerified($booking->fresh()));
+        }
+    }
+
+    public function test_invalid_signed_pdf_is_rejected_even_when_docuSign_reports_all_signers_complete(): void
+    {
+        [$booking] = $this->heldBooking();
+        [$contract, $document] = $this->createSyntheticSignatureDocument($booking,
+            [['role' => 'client', 'recipient_id' => '1', 'routing_order' => '1', 'user_id' => $booking->client_id,
+                'name' => 'Client', 'email' => $booking->client->email, 'embedded' => true]]);
+        $docuSign = $this->createMock(DocuSignServicio::class);
+        $docuSign->method('obtenerEstadoEnvelope')->willReturn('completed');
+        $docuSign->method('verificarEnvelopeCompletado')->willReturn(true);
+        $docuSign->method('descargarPdfCombinado')->willReturn('not-a-pdf');
+        $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);
+        $profiles->method('forBooking')->willReturn($docuSign);
+        $profiles->method('unavailableReason')->willReturn(null);
+        $handler = new EmptyLegDocuSignService($profiles, app(EmptyLegContractService::class), app(ContratoPdfServicio::class));
+
+        try {
+            $handler->handle('synthetic-envelope-'.$document->id, 'completed', ['event' => 'envelope-completed'], 'live');
+            $this->fail('An invalid PDF must not complete the contract.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $this->assertSame(502, $exception->getStatusCode());
+        }
+
+        $this->assertSame('sent_for_signature', $contract->fresh()->status);
+        $this->assertNull($document->fresh()->signed_pdf_private_path);
         $this->assertFalse(app(EmptyLegContractSignatureVerifier::class)->isVerified($booking->fresh()));
     }
 
@@ -259,6 +317,7 @@ class EmptyLegContractTest extends TestCase
         $pdf = "%PDF-1.7\nsynthetic signed document\n%%EOF";
         $docuSign = $this->createMock(DocuSignServicio::class);
         $docuSign->method('estaConfiguradoParaLive')->willReturn(true);
+        $docuSign->method('obtenerEstadoEnvelope')->willReturn('completed');
         $docuSign->method('verificarEnvelopeEmptyLegsCompletado')->willReturn(true);
         $docuSign->expects($this->once())->method('descargarPdfCombinado')->willReturn($pdf);
         $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);

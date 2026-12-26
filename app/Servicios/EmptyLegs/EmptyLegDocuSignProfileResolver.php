@@ -46,20 +46,21 @@ class EmptyLegDocuSignProfileResolver
         $service = $this->forScope($scope);
         $details = $service->configurationDiagnostics();
         $compatible = $scope === 'test' ? $service->estaConfiguradoParaTest() : $service->estaConfiguradoParaLive();
+        $webhookConfigured = $this->webhookSecrets($scope) !== [];
         $missing = $details['missing'];
         if (! $details['enabled']) $missing[] = 'disabled';
         if (! $details['environment_compatible']) $missing[] = 'environment_mismatch';
-        if (! $details['webhook_configured']) $missing[] = 'webhook_secret';
+        if (! $webhookConfigured) $missing[] = 'webhook_secret';
 
         return [
             'scope' => $scope,
             'enabled' => (bool) $details['enabled'],
             'credentials_complete' => (bool) $details['ok'],
             'environment_compatible' => (bool) $details['environment_compatible'],
-            'webhook_configured' => (bool) $details['webhook_configured'],
+            'webhook_configured' => $webhookConfigured,
             // No network request is made by diagnostics; never claim a connection was tested.
             'connectivity' => 'not_checked',
-            'available' => $compatible && (bool) $details['webhook_configured'],
+            'available' => $compatible && $webhookConfigured,
             'missing' => array_values(array_unique($missing)),
             'base_path' => (string) $details['base_path'],
             'oauth_base_path' => (string) $details['oauth_base_path'],
@@ -68,9 +69,28 @@ class EmptyLegDocuSignProfileResolver
 
     public function webhookSecret(string $scope): string
     {
-        if (! in_array($scope, ['test', 'live'], true)) return '';
+        return $this->webhookSecrets($scope)[0] ?? '';
+    }
 
-        return trim((string) config('services.empty_leg_docusign.'.$scope.'.webhook_secret'));
+    /** @return array<int, string> Ordered exactly like DocuSign's Signature-N headers. */
+    public function webhookSecrets(string $scope): array
+    {
+        if (! in_array($scope, ['test', 'live'], true)) return [];
+
+        $profile = 'services.empty_leg_docusign.'.$scope;
+        $configured = config($profile.'.webhook_secrets', []);
+        if (is_string($configured)) {
+            $configured = preg_split('/\\s*,\\s*/', trim($configured), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        }
+        if (! is_array($configured)) $configured = [];
+
+        $secrets = array_map('trim', $configured);
+        if ($secrets === []) {
+            $legacySecret = trim((string) config($profile.'.webhook_secret'));
+            if ($legacySecret !== '') $secrets[] = $legacySecret;
+        }
+
+        return array_values(array_filter($secrets, static fn ($secret): bool => is_string($secret) && $secret !== ''));
     }
 
     public function accountMatchesWebhook(string $scope, array $payload): bool

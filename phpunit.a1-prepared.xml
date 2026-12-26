@@ -16,11 +16,9 @@
             <file>tests/Feature/StripeWebhookClientAuditTest.php</file>
             <file>tests/Feature/EmptyLegOutboxNotificationsTest.php</file>
             <file>tests/Feature/EmptyLegA1FixtureCommandTest.php</file>
-            <file>tests/Feature/CharterPaymentOperationConcurrencyTest.php</file>
             <file>tests/Feature/DocuSignEnvelopeLifecycleTest.php</file>
             <file>tests/Feature/EmptyLegContractAdminApiTest.php</file>
             <file>tests/Feature/EmptyLegContractTest.php</file>
-            <file>tests/Feature/EmptyLegContractConcurrencyTest.php</file>
             <file>tests/Feature/EmptyLegPaymentTest.php</file>
             <file>tests/Feature/EmptyLegBookingTest.php</file>
             <file>tests/Feature/EmptyLegFinancialPhase6DTest.php</file>

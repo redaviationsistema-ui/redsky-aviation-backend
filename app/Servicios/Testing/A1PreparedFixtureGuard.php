@@ -9,9 +9,9 @@ use Tests\Support\A1PreparedSchemaGuard;
 
 final class A1PreparedFixtureGuard
 {
-    public const LEDGER = 'b7a6a22b5d426ade4ab7ddde2450bfdd';
-    public const SCHEMA = '655724860495405591f5b30385abd60d';
-    public const BASELINE_ROWS = 'f0ca7160fc348620d9b7c26479edc0009a705503e7a3655287ad5fda6fe97d17';
+    public const LEDGER = 'f918166cc7feb76aec58ac5cae0204a9';
+    public const SCHEMA = '325bbf57853001c244d4264f1c210095';
+    public const BASELINE_ROWS = 'faaef5ccd37da7036352835842d39551756a7b3471d632b1650d66910ee9011a';
 
     public function verify(bool $requireBaseline = true): array
     {

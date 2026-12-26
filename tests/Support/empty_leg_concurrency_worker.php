@@ -16,37 +16,24 @@ use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
-use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\TestDatabaseIsolationGuard;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
-A1PreparedSchemaGuard::installConsoleKernel($app);
 $app->make(ConsoleKernel::class)->bootstrap();
 
-$target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, inet_server_addr() is null as socket');
-$expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
-if (A1PreparedSchemaGuard::enabled()) {
-    try {
-        TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null);
-        A1PreparedSchemaGuard::assertLaravelApplication($app);
-    } catch (\Throwable) {
-        exit(2);
-    }
-}
-$tcpA1 = getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1';
-if (! $app->environment('testing') || $target->name !== $expectedDatabase
-    || ($tcpA1 && ($target->name !== 'skygroup_a1_charter_test_fresh' || $target->user_name !== 'skygroup_a1_test'
-        || $target->host !== '127.0.0.1' || (int) $target->port !== 55433
-        || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($target->data_directory) || $target->socket))
-    || (! $tcpA1 && ! $target->socket)) {
+$target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, case when inet_server_addr() is null then 1 else 0 end as socket');
+try {
+    TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
+        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
+} catch (\Throwable) {
     exit(2);
 }
-if ($expectedDatabase === 'phase_g_empty_legs_concurrency'
-    && ($target->user_name !== 'phase_g_test'
-        || (int) $target->port !== 55434
-        || $target->data_directory !== '/tmp/phase_g_uber_20261217_pgdata')) {
+if (! $app->environment('testing') || getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') !== '1'
+    || $target->name !== 'empty_legs_8a_concurrency' || $target->user_name !== 'empty_legs_concurrency_test'
+    || $target->host !== '127.0.0.1' || (int) $target->port !== 55439 || (int) $target->socket !== 0
+    || ! str_starts_with($target->data_directory, '/tmp/skygroup-empty-leg-concurrency.')) {
     exit(2);
 }
 
@@ -63,6 +50,7 @@ if (getenv('EMPTY_LEG_PAYMENT_RACE_FAKE') === 'true') {
         'services.stripe.secret' => 'sk_live_concurrencyfake',
         'services.stripe.publishable' => 'pk_live_concurrencyfake',
         'services.stripe.webhook_secret' => 'whsec_live_concurrency_fake',
+        'services.stripe.webhook_secret_mode' => 'live',
     ]);
     app()->instance(EmptyLegPaymentGateway::class, new ConcurrentFakeEmptyLegPaymentGateway);
     if (isset($input['financial_admin_user_id'])) {

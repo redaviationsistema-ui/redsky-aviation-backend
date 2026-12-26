@@ -103,7 +103,7 @@ class EmptyLegContractService
             $contractStatus = $contract->status;
         }
         $signaturePending = $documentAvailable && ! $signedDocumentAvailable
-            && ! in_array($document?->signature_status, ['completed', 'declined'], true);
+            && ! in_array($document?->signature_status, ['completed', 'declined', 'voided', 'expired'], true);
         $signingUnavailableReason = $this->docuSignProfiles->unavailableReason($booking);
         $signingReady = $signingUnavailableReason === null;
         $signingReasons = $signaturePending ? [$signingUnavailableReason] : [];
@@ -140,7 +140,7 @@ class EmptyLegContractService
                 'view_document' => $documentAvailable,
                 'download_signed_document' => $signedDocumentAvailable,
                 'sign' => $documentAvailable && ! $signedDocumentAvailable && ! (bool) $booking->is_test
-                    && ! in_array($document?->signature_status, ['completed', 'declined'], true)
+                    && ! in_array($document?->signature_status, ['completed', 'declined', 'voided', 'expired'], true)
                     && $signingReady,
             ],
             'reasons' => $reasons,

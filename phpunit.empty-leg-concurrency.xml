@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/bootstrap-empty-leg-concurrency.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="Isolated PostgreSQL Charter and Empty Legs regression">
+            <file>tests/Unit/TestDatabaseIsolationGuardTest.php</file>
+            <file>tests/Feature/CharterTestPaymentAdminApiTest.php</file>
+            <file>tests/Feature/CharterManualPaymentSecurityTest.php</file>
+            <file>tests/Feature/CharterPrivateStorageTest.php</file>
+            <file>tests/Feature/DocuSignWebhookSecurityTest.php</file>
+            <file>tests/Feature/DocuSignEnvelopeLifecycleTest.php</file>
+            <file>tests/Feature/EmptyLegContractTest.php</file>
+            <file>tests/Feature/EmptyLegTestLiveIsolationApiTest.php</file>
+            <file>tests/Feature/EmptyLegPaymentTest.php</file>
+            <file>tests/Feature/EmptyLegCancellationControlTest.php</file>
+            <file>tests/Feature/EmptyLegBookingTest.php</file>
+            <file>tests/Feature/CharterPaymentOperationConcurrencyTest.php</file>
+            <file>tests/Feature/EmptyLegContractConcurrencyTest.php</file>
+            <file>tests/Feature/EmptyLegConcurrencyTest.php</file>
+        </testsuite>
+    </testsuites>
+</phpunit>

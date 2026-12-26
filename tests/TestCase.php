@@ -20,6 +20,7 @@ abstract class TestCase extends BaseTestCase
             config('database'),
             getenv('A1_PGSQL_ISOLATED') ?: null,
             getenv('PHASE_G_PGSQL_ISOLATED') ?: null,
+            getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null,
         );
 
         if ($target === 'sqlite') {
@@ -49,6 +50,24 @@ abstract class TestCase extends BaseTestCase
                 || $identity->data_directory !== '/tmp/phase_g2_uber_20261218_pgdata'
                 || ! $identity->socket) {
                 throw new \RuntimeException('Tests blocked: PostgreSQL server identity does not match the new disposable Phase G cluster.');
+            }
+        } elseif ($target === 'empty-leg-concurrency-pgsql') {
+            $identity = $app->make('db')->connection('pgsql')->selectOne(
+                'SELECT current_database() AS database_name, current_user AS user_name, current_setting(\'port\')::integer AS port, current_setting(\'data_directory\') AS data_directory, host(inet_server_addr()) AS host, CASE WHEN inet_server_addr() IS NULL THEN 1 ELSE 0 END AS socket'
+            );
+            if ($identity->database_name !== 'empty_legs_8a_concurrency'
+                || $identity->user_name !== 'empty_legs_concurrency_test'
+                || (int) $identity->port !== 55439
+                || $identity->host !== '127.0.0.1'
+                || (int) $identity->socket !== 0
+                || ! str_starts_with($identity->data_directory, '/tmp/skygroup-empty-leg-concurrency.')) {
+                throw new \RuntimeException('Tests blocked: PostgreSQL identity does not match the disposable Empty Legs concurrency cluster: '
+                    .$identity->database_name.'|'.$identity->user_name.'|'.$identity->host.'|'.$identity->port.'|'.$identity->data_directory
+                    .'|socket='.(int) $identity->socket.'|prefix='.(int) str_starts_with($identity->data_directory, '/tmp/skygroup-empty-leg-concurrency.')
+                    .'|db='.(int) ($identity->database_name === 'empty_legs_8a_concurrency')
+                    .'|user='.(int) ($identity->user_name === 'empty_legs_concurrency_test')
+                    .'|port='.(int) ((int) $identity->port === 55439)
+                    .'|host='.(int) ($identity->host === '127.0.0.1').'.');
             }
         } elseif ($target === 'pgsql') {
             $identity = $app->make('db')->connection('pgsql')->selectOne(

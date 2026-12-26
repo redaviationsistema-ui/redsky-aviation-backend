@@ -231,17 +231,16 @@ class DocuSignWebhookControlador extends ControladorBase
     {
         abort_unless(in_array($scope, ['test', 'live'], true), 404);
         $profiles = app(EmptyLegDocuSignProfileResolver::class);
-        $secret = $profiles->webhookSecret($scope);
-        $signature = trim((string) $request->header('X-DocuSign-Signature-1'));
-        $expected = $secret !== '' ? base64_encode(hash_hmac('sha256', $request->getContent(), $secret, true)) : '';
-        if ($secret === '' || $signature === '' || ! hash_equals($expected, $signature)) {
+        if (! $this->hasValidEmptyLegHmac($request, $profiles->webhookSecrets($scope))) {
             return response()->json(['success' => false, 'code' => 'INVALID_EMPTY_LEG_DOCUSIGN_WEBHOOK_SIGNATURE'], 401);
         }
 
         $payload = $request->all();
+        $event = Str::lower(trim((string) data_get($payload, 'event', '')));
         $envelopeId = $this->extractEnvelopeId($payload);
-        $status = $this->extractStatus($payload);
-        if ($envelopeId === '' || $status === '') {
+        $status = $this->extractEmptyLegStatus($payload);
+        $recipientId = trim((string) data_get($payload, 'data.recipientId', ''));
+        if ($envelopeId === '' || $status === '' || (str_starts_with($event, 'recipient-') && $recipientId === '')) {
             return response()->json(['success' => false, 'code' => 'INVALID_DOCUSIGN_EVENT'], 422);
         }
 
@@ -306,6 +305,54 @@ class DocuSignWebhookControlador extends ControladorBase
 
         return Str::lower(trim((string) (data_get($payload, 'event') ?? ''))) === 'envelope-completed'
             ? 'completed' : '';
+    }
+
+    private function extractEmptyLegStatus(array $payload): string
+    {
+        $eventStatus = match (Str::lower(trim((string) data_get($payload, 'event', '')))) {
+            'envelope-completed' => 'completed',
+            'envelope-declined' => 'declined',
+            'envelope-voided' => 'voided',
+            'recipient-completed' => 'recipient_completed',
+            'recipient-declined' => 'recipient_declined',
+            default => '',
+        };
+        if ($eventStatus !== '') return $eventStatus;
+
+        $rawStatus = Str::lower(trim((string) (
+            data_get($payload, 'data.status')
+            ?? data_get($payload, 'status')
+            ?? data_get($payload, 'data.envelopeSummary.status')
+            ?? ''
+        )));
+
+        if ($rawStatus === 'completed') {
+            return 'completed';
+        }
+
+        if ($rawStatus !== '') {
+            return in_array($rawStatus, ['created', 'sent', 'delivered', 'signed', 'declined', 'voided', 'expired', 'error', 'signing', 'draft'], true)
+                ? $rawStatus : '';
+        }
+
+        return '';
+    }
+
+    /** Validate matching Signature-N header/key pairs using only the selected Empty Legs profile. */
+    private function hasValidEmptyLegHmac(Request $request, array $secrets): bool
+    {
+        if ($secrets === []) return false;
+
+        $body = $request->getContent();
+        foreach (array_values($secrets) as $offset => $secret) {
+            $signature = trim((string) $request->header('X-DocuSign-Signature-'.($offset + 1), ''));
+            if ($signature === '' || trim((string) $secret) === '') continue;
+
+            $expected = base64_encode(hash_hmac('sha256', $body, (string) $secret, true));
+            if (hash_equals($expected, $signature)) return true;
+        }
+
+        return false;
     }
 
     private function isStatusRegression(string $currentStatus, string $incomingStatus): bool

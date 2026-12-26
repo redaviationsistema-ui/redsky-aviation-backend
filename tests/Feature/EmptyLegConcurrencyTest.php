@@ -7,6 +7,8 @@ use App\Modelos\Aeronave;
 use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegBooking;
+use App\Modelos\EmptyLegContract;
+use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegPaymentAttempt;
 use App\Modelos\Proveedor;
 use App\Modelos\EmptyLegRefund;
@@ -18,12 +20,14 @@ use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
-use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\A1PreparedSchemaGuard;
+use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\EmptyLegBookingFixtures;
+use Tests\Support\FinancialPermissionTestSupport;
 use Tests\TestCase;
 
 class EmptyLegConcurrencyTest extends TestCase
@@ -33,6 +37,7 @@ class EmptyLegConcurrencyTest extends TestCase
         leg as private createLegFixture;
         client as private createClientFixture;
     }
+    use FinancialPermissionTestSupport;
 
     private array $fixtureLegIds = [];
     private array $fixtureAircraftIds = [];
@@ -52,26 +57,15 @@ class EmptyLegConcurrencyTest extends TestCase
         }
         config(['empty_legs.bookings_enabled' => true]);
 
-        $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, inet_server_addr() is null as socket');
-        $expectedDatabase = getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency';
-        $this->assertSame($expectedDatabase, $target->name);
-        if (getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1') {
-            $this->assertTrue(A1PreparedSchemaGuard::enabled());
-            A1PreparedSchemaGuard::assertLaravelApplication($this->app);
-            $this->assertSame('skygroup_a1_charter_test_fresh', $target->name);
-            $this->assertSame('skygroup_a1_test', $target->user_name);
-            $this->assertSame('127.0.0.1', $target->host);
-            $this->assertSame(55433, (int) $target->port);
-            $this->assertTrue(A1PreparedSchemaGuard::isAuthorizedDataDirectory($target->data_directory));
-            $this->assertFalse($target->socket);
-        } else {
-            $this->assertTrue($target->socket);
-        }
-        if ($expectedDatabase === 'phase_g_empty_legs_concurrency') {
-            $this->assertSame('phase_g_test', $target->user_name);
-            $this->assertSame(55434, (int) $target->port);
-            $this->assertSame('/tmp/phase_g_uber_20261217_pgdata', $target->data_directory);
-        }
+        $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, case when inet_server_addr() is null then 1 else 0 end as socket');
+        $this->assertSame('empty_legs_8a_concurrency', $target->name);
+        $this->assertSame('empty_legs_concurrency_test', $target->user_name);
+        $this->assertSame('127.0.0.1', $target->host);
+        $this->assertSame(55439, (int) $target->port);
+        $this->assertSame(0, (int) $target->socket);
+        $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $target->data_directory);
+        $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
+        $this->assertFalse(A1PreparedSchemaGuard::enabled());
         $this->assertTrue(app()->environment('testing'));
     }
 
@@ -228,11 +222,12 @@ class EmptyLegConcurrencyTest extends TestCase
         $booking = EmptyLegBooking::query()->with('publication.emptyLeg.protection')->findOrFail($bookingId);
         $this->assertSame('confirmed', $booking->status->value);
         $this->assertSame('booked', $booking->publication->emptyLeg->protection->status);
+        $this->persistVerifiedContractSignature($booking, (int) $booking->client_id);
 
         [$left, $right] = $this->race($leg,
             $this->paymentPayload($bookingId, $token, 'balance-race-key-a', 'balance'),
             $this->paymentPayload($bookingId, $token, 'balance-race-key-b', 'balance'));
-        $this->assertEqualsCanonicalizing([201, 409], [$left['status'], $right['status']]);
+        $this->assertEqualsCanonicalizing([201, 409], [$left['status'], $right['status']], json_encode([$left, $right], JSON_THROW_ON_ERROR));
         $this->assertSame('PAYMENT_ATTEMPT_IN_PROGRESS', ($left['status'] === 409 ? $left : $right)['code']);
         $this->assertSame(1, $booking->paymentAttempts()->whereIn('status', ['creating', 'pending', 'requires_action', 'processing'])->count());
         $this->assertSame('confirmed', $booking->fresh()->status->value);
@@ -373,6 +368,7 @@ class EmptyLegConcurrencyTest extends TestCase
 
         $admin = Usuario::factory()->create(['role' => 'admin']);
         $this->fixtureUserIds[] = (int) $admin->id;
+        $this->grantAllEmptyLegPermissions($admin);
         $adminToken = TokenApi::issue($admin);
         $payload = fn (string $key) => ['refund_payment_uuid' => $attempt->uuid, 'booking_id' => $bookingId,
             'amount_minor' => 300000, 'financial_admin_user_id' => $admin->id, 'token' => $adminToken, 'key' => $key];
@@ -479,6 +475,18 @@ class EmptyLegConcurrencyTest extends TestCase
             ]);
         }
         if ($bookingIds !== []) {
+            // This evidence FK is RESTRICT, so it must be removed before its
+            // synthetic booking. Restrict the deletion to tracked test IDs.
+            DB::table('empty_leg_terms_acceptances')->whereIn('booking_id', $bookingIds)->delete();
+            $contractIds = DB::table('empty_leg_contracts')->whereIn('empty_leg_booking_id', $bookingIds)->pluck('id')->all();
+            if ($contractIds !== []) {
+                $documentPaths = DB::table('empty_leg_contract_documents')->whereIn('contract_id', $contractIds)
+                    ->whereNotNull('signed_pdf_private_path')->pluck('signed_pdf_private_path')->all();
+                DB::table('empty_leg_contract_events')->whereIn('contract_id', $contractIds)->delete();
+                DB::table('empty_leg_contract_documents')->whereIn('contract_id', $contractIds)->delete();
+                DB::table('empty_leg_contracts')->whereIn('id', $contractIds)->delete();
+                Storage::disk('charter_private')->delete($documentPaths);
+            }
             DB::table('empty_leg_financial_audits')->whereIn('booking_id', $bookingIds)->delete();
             DB::table('empty_leg_refunds')->whereIn('booking_id', $bookingIds)->delete();
             if ($attemptIds !== []) {
@@ -494,6 +502,13 @@ class EmptyLegConcurrencyTest extends TestCase
         if ($bookingIds !== []) {
             DB::table('empty_leg_bookings')->whereIn('id', $bookingIds)->delete();
         }
+        DB::table('empty_leg_terms_versions')
+            ->where('version', 'a1-synthetic-terms-v1')
+            ->where('approval_reference', 'A1-FIXTURE-ONLY')
+            ->where('content_sha256', hash('sha256', 'SYNTHETIC A1 FIXTURE TERMS. Not approved and never shown as real customer terms.'))
+            ->whereNotExists(fn ($query) => $query->selectRaw('1')->from('empty_leg_terms_acceptances')
+                ->whereColumn('empty_leg_terms_acceptances.terms_version_id', 'empty_leg_terms_versions.id'))
+            ->delete();
         if ($legIds !== []) {
             DB::table('empty_leg_operational_completions')->whereIn('empty_leg_id', $legIds)->delete();
             DB::table('audit_logs')->where('action', 'empty_leg.permanently_deleted')
@@ -517,6 +532,9 @@ class EmptyLegConcurrencyTest extends TestCase
         if ($providerIds !== []) DB::table('providers')->whereIn('id', $providerIds)->delete();
         if ($airportIds !== []) DB::table('airports')->whereIn('id', $airportIds)->delete();
         if ($userIds !== []) {
+            DB::table('user_financial_permissions')->where(function ($query) use ($userIds): void {
+                $query->whereIn('user_id', $userIds)->orWhereIn('granted_by_user_id', $userIds);
+            })->delete();
             DB::table('api_tokens')->whereIn('user_id', $userIds)->delete();
             DB::table('idempotency_keys')->whereIn('user_id', $userIds)->delete();
             DB::table('user_roles')->whereIn('user_id', $userIds)->delete();
@@ -581,15 +599,13 @@ class EmptyLegConcurrencyTest extends TestCase
                     'DB_CONNECTION' => 'pgsql',
                     'DB_HOST' => explode(';', (string) config('database.connections.pgsql.host'))[0],
                     'DB_PORT' => (string) config('database.connections.pgsql.port'),
-                    'DB_DATABASE' => getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency',
-                    'DB_USERNAME' => (string) config('database.connections.pgsql.username'),
+                    'DB_DATABASE' => 'empty_legs_8a_concurrency',
+                    'DB_USERNAME' => 'empty_legs_concurrency_test',
                     'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
                     'DB_URL' => '',
                     'DATABASE_URL' => '',
-                    'EMPTY_LEG_CONCURRENCY_DATABASE' => getenv('EMPTY_LEG_CONCURRENCY_DATABASE') ?: 'empty_legs_8a_concurrency',
-                    'EMPTY_LEG_CONCURRENCY_TCP_A1' => getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') ?: '',
-                    'A1_PGSQL_ISOLATED' => getenv('A1_PGSQL_ISOLATED') ?: '',
-                    'A1_PGSQL_PREPARED_SCHEMA' => getenv('A1_PGSQL_PREPARED_SCHEMA') ?: '',
+                    'EMPTY_LEG_CONCURRENCY_DATABASE' => 'empty_legs_8a_concurrency',
+                    'EMPTY_LEG_CONCURRENCY_ISOLATED' => '1',
                     'EMPTY_LEG_BOOKINGS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENTS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENT_RACE_FAKE' => 'true',
@@ -644,6 +660,35 @@ class EmptyLegConcurrencyTest extends TestCase
         $this->acceptSyntheticTerms($booking);
 
         return [$bookingId, $token];
+    }
+
+    private function persistVerifiedContractSignature(EmptyLegBooking $booking, int $clientId): void
+    {
+        $contract = EmptyLegContract::query()->create([
+            'empty_leg_booking_id' => $booking->id,
+            'contract_uuid' => (string) Str::uuid(),
+            'status' => 'signed',
+            'template_version' => 'concurrency-fixture-v1',
+            'current_document_version' => 1,
+            'signed_at' => now('UTC'),
+        ]);
+        $snapshot = ['fixture' => 'isolated concurrency test'];
+        $pdf = "%PDF-1.7\nSynthetic signed contract for isolated concurrency test\n%%EOF";
+        $path = 'testing/empty-leg-concurrency/'.$contract->contract_uuid.'/signed.pdf';
+        Storage::disk('charter_private')->put($path, $pdf);
+        EmptyLegContractDocument::query()->create([
+            'contract_id' => $contract->id,
+            'version' => 1,
+            'template_version' => 'concurrency-fixture-v1',
+            'snapshot' => $snapshot,
+            'snapshot_sha256' => hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
+            'signature_status' => 'signed',
+            'docusign_envelope_id' => 'synthetic-concurrency-envelope-'.$contract->id,
+            'signer_user_id' => $clientId,
+            'signed_at' => now('UTC'),
+            'signed_pdf_private_path' => $path,
+            'signed_pdf_sha256' => hash('sha256', $pdf),
+        ]);
     }
 
     private function paymentPayload(int $bookingId, string $token, string $key, string $purpose): array

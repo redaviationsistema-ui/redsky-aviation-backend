@@ -23,8 +23,8 @@ final class TestDatabaseIsolationGuard
         return rtrim($raw, '/');
     }
 
-    /** @return 'sqlite'|'pgsql'|'phase-g-pgsql' */
-    public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null): string
+    /** @return 'sqlite'|'pgsql'|'phase-g-pgsql'|'phase-g2-pgsql'|'empty-leg-concurrency-pgsql' */
+    public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null, ?string $concurrencyFlag = null): string
     {
         if ($environment !== 'testing') {
             throw new RuntimeException('Tests blocked: APP_ENV must be testing.');
@@ -80,6 +80,18 @@ final class TestDatabaseIsolationGuard
 
         if ($allowedPhaseG2Postgres) {
             return 'phase-g2-pgsql';
+        }
+
+        $allowedEmptyLegConcurrencyPostgres = $concurrencyFlag === '1'
+            && $driver === 'pgsql'
+            && blank(data_get($configuration, 'connections.pgsql.url'))
+            && $host === '127.0.0.1'
+            && (string) data_get($configuration, 'connections.pgsql.port') === '55439'
+            && data_get($configuration, 'connections.pgsql.database') === 'empty_legs_8a_concurrency'
+            && data_get($configuration, 'connections.pgsql.username') === 'empty_legs_concurrency_test';
+
+        if ($allowedEmptyLegConcurrencyPostgres) {
+            return 'empty-leg-concurrency-pgsql';
         }
 
         throw new RuntimeException('Tests blocked: effective database target is not an explicitly authorized isolated target.');

@@ -141,6 +141,34 @@ final class EmptyLegDocuSignService
         $docuSign = $this->profiles->forBooking($booking);
         $unavailableReason = $this->profiles->unavailableReason($booking);
         abort_unless($unavailableReason === null, 503, $this->unavailableCode($unavailableReason));
+
+        // SIM messages are notifications, not contractual evidence. Resolve effective state
+        // from the persisted profile's DocuSign account before changing local state.
+        $event = strtolower(trim((string) data_get($payload, 'event', '')));
+        $isRecipientEvent = in_array($event, ['recipient-completed', 'recipient-declined'], true);
+        $remoteStatus = strtolower(trim($docuSign->obtenerEstadoEnvelope($envelopeId)));
+        abort_unless(in_array($remoteStatus, ['created', 'sent', 'delivered', 'completed', 'declined', 'voided', 'expired'], true),
+            409, 'DOCUSIGN_ENVELOPE_STATUS_UNAVAILABLE');
+
+        $manifest = (array) data_get($document->snapshot, 'signature.signers', []);
+        $actualStatuses = [];
+        if ($isRecipientEvent || count($manifest) > 1) {
+            $actualStatuses = $docuSign->estadosDestinatariosEmptyLegs($envelopeId);
+        }
+        if ($isRecipientEvent) {
+            $recipientId = trim((string) data_get($payload, 'data.recipientId', ''));
+            $expectedRecipient = collect($manifest)->firstWhere('recipient_id', $recipientId);
+            abort_unless($recipientId !== '' && $expectedRecipient !== null, 409, 'DOCUSIGN_RECIPIENT_IDENTITY_MISMATCH');
+            $actualRecipient = collect($actualStatuses)->firstWhere('recipient_id', $recipientId);
+            abort_unless($actualRecipient !== null, 409, 'DOCUSIGN_RECIPIENT_STATUS_UNAVAILABLE');
+
+            // A recipient event is accepted as signing progress only after the API confirms
+            // that recipient's actual state. The body itself never marks anyone signed.
+            if ($event === 'recipient-declined' && strtolower((string) ($actualRecipient['status'] ?? '')) === 'declined') {
+                $remoteStatus = 'declined';
+            }
+        }
+        $status = $remoteStatus;
         $isCurrent = (int) $contract->current_document_version === (int) $document->version;
 
         if ($this->isStatusRegression((string) $document->signature_status, $status)) {
@@ -159,7 +187,6 @@ final class EmptyLegDocuSignService
                 : ((string) ($booking->client?->email ?? '') !== '' && (int) $document->signer_user_id === (int) $booking->client_id
                     && $docuSign->verificarEnvelopeCompletado($envelopeId, (string) $booking->client->email, (string) $booking->client_id));
             if (! $verified && $hasRepresentative) {
-                $actualStatuses = $docuSign->estadosDestinatariosEmptyLegs($envelopeId);
                 $partialStates = array_map(function (array $expected) use ($actualStatuses): array {
                     $actual = collect($actualStatuses)->firstWhere('recipient_id', (string) ($expected['recipient_id'] ?? ''));
 
@@ -168,9 +195,10 @@ final class EmptyLegDocuSignService
                 }, $manifest);
                 if (count($partialStates) === count($manifest)
                     && collect($partialStates)->contains(fn (array $signer): bool => $signer['status'] !== 'completed')) {
-                    $this->recordSignerStatuses($document, $contract, $booking, $partialStates, 'signing', (string) (data_get($payload, 'event') ?: 'recipient_completed'));
+                    $this->recordSignerStatuses($document, $contract, $booking, $partialStates, 'signing', null, $payload);
 
-                    return ['matched' => true, 'signature_verified' => false, 'partial' => true];
+                    return ['matched' => true, 'signature_verified' => false, 'partial' => true,
+                        'review_required' => true, 'signature_progress' => $this->signerProgress($partialStates, 'review_required')];
                 }
             }
             abort_unless($verified, 409, 'DOCUSIGN_SIGNER_VERIFICATION_FAILED');
@@ -193,6 +221,7 @@ final class EmptyLegDocuSignService
                     'metadata' => ['document_version' => $locked->version, 'envelope_id_hash' => hash('sha256', (string) $locked->docusign_envelope_id), 'webhook_event' => data_get($payload, 'event'),
                         'required_roles' => (array) data_get($locked->snapshot, 'signature.required_roles', ['client']),
                         'all_required_signers_completed' => true,
+                        'correlation' => $this->correlationEvidence($payload),
                         'signers' => array_map(fn (array $signer): array => [
                             'role' => $signer['role'], 'recipient_id' => (string) $signer['recipient_id'], 'status' => 'completed',
                         ], (array) data_get($locked->snapshot, 'signature.signers', []))],
@@ -206,22 +235,22 @@ final class EmptyLegDocuSignService
             ? $this->declineReason($payload)
             : null;
         $signerStatuses = [];
-        $manifest = (array) data_get($document->snapshot, 'signature.signers', []);
-        if (collect($manifest)->contains(fn ($signer) => ($signer['role'] ?? null) === 'representative')) {
-            $actualStatuses = $docuSign->estadosDestinatariosEmptyLegs($envelopeId);
+        if ($manifest !== []) {
+            if ($actualStatuses === []) $actualStatuses = $docuSign->estadosDestinatariosEmptyLegs($envelopeId);
             foreach ($manifest as $expected) {
                 $actual = collect($actualStatuses)->firstWhere('recipient_id', (string) $expected['recipient_id']);
                 $signerStatuses[] = ['role' => $expected['role'], 'recipient_id' => (string) $expected['recipient_id'], 'status' => (string) ($actual['status'] ?? 'unknown')];
             }
         }
-        $this->recordSignerStatuses($document, $contract, $booking, $signerStatuses, $status, $declineReason);
+        $this->recordSignerStatuses($document, $contract, $booking, $signerStatuses, $status, $declineReason, $payload);
 
-        return ['matched' => true, 'signature_verified' => false];
+        return ['matched' => true, 'signature_verified' => false,
+            'signature_progress' => $this->signerProgress($signerStatuses, $status)];
     }
 
-    private function recordSignerStatuses(EmptyLegContractDocument $document, $contract, EmptyLegBooking $booking, array $signerStatuses, string $status, ?string $declineReason = null): void
+    private function recordSignerStatuses(EmptyLegContractDocument $document, $contract, EmptyLegBooking $booking, array $signerStatuses, string $status, ?string $declineReason = null, array $payload = []): void
     {
-        DB::transaction(function () use ($document, $contract, $booking, $signerStatuses, $status, $declineReason): void {
+        DB::transaction(function () use ($document, $contract, $booking, $signerStatuses, $status, $declineReason, $payload): void {
             $locked = EmptyLegContractDocument::query()->whereKey($document->id)->lockForUpdate()->firstOrFail();
             if ($locked->signature_status === 'completed') return;
             $idempotencyHash = hash('sha256', implode('|', [
@@ -233,6 +262,7 @@ final class EmptyLegDocuSignService
             $locked->forceFill(['signature_status' => $status])->save();
             $isCurrent = (int) $contract->current_document_version === (int) $locked->version;
             if ($isCurrent && $status === 'declined') $contract->forceFill(['status' => 'declined'])->save();
+            if ($isCurrent && $status === 'voided') $contract->forceFill(['status' => 'voided', 'cancelled_at' => now()])->save();
             EmptyLegContractEvent::query()->create([
                 'contract_id' => $contract->id, 'empty_leg_booking_id' => $booking->id,
                 'event' => $status === 'declined' ? 'signature_declined' : 'signature_status_updated',
@@ -240,9 +270,50 @@ final class EmptyLegDocuSignService
                 'from_status' => 'sent_for_signature', 'to_status' => $status,
                 'reason_code' => $declineReason ? mb_substr($declineReason, 0, 80) : ($status === 'declined' ? 'docusign_declined' : null),
                 'metadata' => ['document_version' => (int) $locked->version, 'decline_reason' => $declineReason,
-                    'signers' => $signerStatuses ?: null],
+                    'signers' => $signerStatuses ?: null,
+                    'signer_progress' => $this->signerProgress($signerStatuses, $status),
+                    'envelope_id_hash' => hash('sha256', (string) $locked->docusign_envelope_id),
+                    'correlation' => $this->correlationEvidence($payload)],
             ]);
         }, 3);
+    }
+
+    /** @return array<string, string> Human-readable progress by required signer role. */
+    private function signerProgress(array $signerStatuses, string $envelopeStatus): array
+    {
+        $progress = [];
+        foreach ($signerStatuses as $signer) {
+            $role = (string) ($signer['role'] ?? '');
+            if (! in_array($role, ['client', 'representative'], true)) continue;
+            $actual = strtolower((string) ($signer['status'] ?? 'unknown'));
+            $progress[$role] = match ($actual) {
+                'completed', 'signed' => $role.'_signed',
+                'declined' => 'contract_declined',
+                default => $role.'_pending_signature',
+            };
+        }
+        $progress['contract'] = match ($envelopeStatus) {
+            'completed' => 'both_signers_completed',
+            'declined' => 'contract_declined',
+            'voided', 'expired' => 'contract_voided',
+            'review_required' => 'review_required',
+            default => 'signature_in_progress',
+        };
+
+        return $progress;
+    }
+
+    private function correlationEvidence(array $payload): array
+    {
+        return array_filter([
+            'event' => data_get($payload, 'event'),
+            'event_id' => data_get($payload, 'eventId') ?? data_get($payload, 'data.eventId'),
+            'configuration_id' => data_get($payload, 'configurationId'),
+            'recipient_id' => data_get($payload, 'data.recipientId'),
+            'retry_count' => data_get($payload, 'retryCount'),
+            'generated_at' => data_get($payload, 'generatedDateTime'),
+            'api_version' => data_get($payload, 'apiVersion'),
+        ], static fn ($value): bool => $value !== null && $value !== '');
     }
 
     private function storePrivate(string $path, string $content): void
@@ -276,7 +347,8 @@ final class EmptyLegDocuSignService
         if ($current === $incoming) return false;
         if (in_array($current, ['completed', 'declined', 'voided', 'expired'], true)) return true;
 
-        $rank = ['not_started' => 0, 'created' => 1, 'sent' => 2, 'delivered' => 3, 'signing' => 4, 'signed' => 4, 'completed' => 5];
+        $rank = ['not_started' => 0, 'created' => 1, 'sent' => 2, 'delivered' => 3, 'signing' => 4, 'signed' => 4, 'completed' => 5,
+            'declined' => 5, 'voided' => 5, 'expired' => 5];
 
         return isset($rank[$current], $rank[$incoming]) && $rank[$incoming] < $rank[$current];
     }

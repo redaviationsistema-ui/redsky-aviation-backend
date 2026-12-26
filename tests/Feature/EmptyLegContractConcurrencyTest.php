@@ -16,7 +16,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
 use Symfony\Component\Process\Process;
-use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\TestCase;
 
@@ -82,11 +81,13 @@ class EmptyLegContractConcurrencyTest extends TestCase
         if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
             $this->markTestSkipped('Requires PostgreSQL and process support.');
         }
-        $identity = DB::selectOne('SELECT current_database() db, current_user usr, inet_server_port() port, current_setting(\'data_directory\') data_dir');
-        $this->assertSame('skygroup_a1_charter_test_fresh', $identity->db);
-        $this->assertSame('skygroup_a1_test', $identity->usr);
-        $this->assertSame(55433, (int) $identity->port);
-        $this->assertTrue(A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir));
+        $identity = DB::selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir');
+        $this->assertSame('empty_legs_8a_concurrency', $identity->db);
+        $this->assertSame('empty_legs_concurrency_test', $identity->usr);
+        $this->assertSame('127.0.0.1', $identity->host);
+        $this->assertSame(55439, (int) $identity->port);
+        $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $identity->data_dir);
+        $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
 
         $client = $this->client();
         $leg = $this->leg();
@@ -128,9 +129,9 @@ class EmptyLegContractConcurrencyTest extends TestCase
             foreach ([1, 2] as $worker) {
                 $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_contract_generation_worker.php')], base_path());
                 $process->setEnv([
-                    'APP_ENV' => 'testing', 'A1_PGSQL_ISOLATED' => '1', 'DB_CONNECTION' => 'pgsql',
-                    'DB_HOST' => '127.0.0.1', 'DB_PORT' => '55433', 'DB_DATABASE' => 'skygroup_a1_charter_test_fresh',
-                    'DB_USERNAME' => 'skygroup_a1_test', 'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
+                    'APP_ENV' => 'testing', 'EMPTY_LEG_CONCURRENCY_ISOLATED' => '1', 'DB_CONNECTION' => 'pgsql',
+                    'DB_HOST' => '127.0.0.1', 'DB_PORT' => '55439', 'DB_DATABASE' => 'empty_legs_8a_concurrency',
+                    'DB_USERNAME' => 'empty_legs_concurrency_test', 'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
                     'DB_URL' => '', 'DATABASE_URL' => '', 'CHARTER_PRIVATE_STORAGE_DRIVER' => 'local',
                 ]);
                 $process->setInput(json_encode([

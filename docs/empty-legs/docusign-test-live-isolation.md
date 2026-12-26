@@ -16,6 +16,8 @@ EMPTY_LEG_DOCUSIGN_TEST_OAUTH_BASE_PATH=account-d.docusign.com
 EMPTY_LEG_DOCUSIGN_TEST_PRIVATE_KEY=
 EMPTY_LEG_DOCUSIGN_TEST_PRIVATE_KEY_PATH=storage/app/docusign/empty-legs/test-private.key
 EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRET=
+# Optional complete, comma-separated list in Signature-1, Signature-2, ... order.
+EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRETS=
 EMPTY_LEG_DOCUSIGN_TEST_FRONTEND_URL=
 EMPTY_LEG_DOCUSIGN_TEST_BACKEND_URL=
 EMPTY_LEG_DOCUSIGN_TEST_RETURN_PATH=/cliente/empty-legs/contratos
@@ -33,6 +35,8 @@ EMPTY_LEG_DOCUSIGN_LIVE_OAUTH_BASE_PATH=account.docusign.com
 EMPTY_LEG_DOCUSIGN_LIVE_PRIVATE_KEY=
 EMPTY_LEG_DOCUSIGN_LIVE_PRIVATE_KEY_PATH=storage/app/docusign/empty-legs/live-private.key
 EMPTY_LEG_DOCUSIGN_LIVE_WEBHOOK_SECRET=
+# Optional complete, comma-separated list in Signature-1, Signature-2, ... order.
+EMPTY_LEG_DOCUSIGN_LIVE_WEBHOOK_SECRETS=
 EMPTY_LEG_DOCUSIGN_LIVE_FRONTEND_URL=
 EMPTY_LEG_DOCUSIGN_LIVE_BACKEND_URL=
 EMPTY_LEG_DOCUSIGN_LIVE_RETURN_PATH=/cliente/empty-legs/contratos
@@ -49,6 +53,18 @@ El secreto Connect TEST debe ser independiente de `DOCUSIGN_WEBHOOK_SECRET`. El 
 ```text
 https://uber-aviones.onrender.com/api/v1/empty-legs/docusign/live/webhook
 ```
+
+## JSON SIM REST v2.1
+
+La configuración Connect debe usar `Delivery Mode: Send Individual Messages (SIM)`, `eventData.version: restv2.1`, HMAC y logging. Suscribirse a `envelope-completed`, `envelope-declined`, `envelope-voided`, `recipient-completed` y `recipient-declined`. Mantener la configuración pausada hasta que se despliegue y habilite TEST por separado.
+
+Los mensajes SIM incluyen `event`, `data.accountId`, `data.envelopeId` y, para eventos de destinatario, `data.recipientId`. Laravel usa esos campos para localizar y correlacionar el evento, pero no los toma como prueba de firma: consulta estado y destinatarios mediante el perfil Empty Legs seleccionado por el ámbito persistido de la reservación. Un solo destinatario completado deja el contrato en progreso; para completar contrato exige todos los roles, la versión y envelope actuales, identidad coincidente y PDF combinado íntegro.
+
+`Include Data` no es necesario para los IDs estándar usados por este webhook. Se puede incluir `recipients` para adjuntar el resumen de destinatarios al envelope summary; Laravel aun así vuelve a consultar DocuSign. Activar por separado `Include Envelope Void Reason` si se necesita recibir el motivo de anulación.
+
+Para una sola clave Connect, usar `EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRET`. Para varias claves, `EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRETS` es la lista completa separada por comas, en el mismo orden que las claves DocuSign y sus cabeceras `X-DocuSign-Signature-N`; cuando la lista existe reemplaza la variable singular. Mantener claves TEST y LIVE separadas. La rama Charter conserva su verificación y secreto propios.
+
+Los eventos repetidos son idempotentes y estados anteriores no regresan un documento terminal. Los mensajes cuya firma, cuenta, envelope, destinatario o ámbito no coincide se rechazan. Las banderas TEST/LIVE siguen `false` por defecto; crear o guardar una configuración pausada no habilita el perfil.
 
 Después de configurar variables en el proveedor de infraestructura, refrescar el cache de configuración en un despliegue autorizado. Este cambio local no configuró Render, no activó perfiles ni creó envelopes. La conectividad de API se reporta como `not_checked`; la disponibilidad administrativa refleja validación local, no autenticación remota.
 

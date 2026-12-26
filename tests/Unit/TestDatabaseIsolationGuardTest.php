@@ -44,6 +44,29 @@ class TestDatabaseIsolationGuardTest extends TestCase
         }
     }
 
+    public function test_empty_leg_concurrency_target_requires_its_own_explicit_identity_gate(): void
+    {
+        $config = $this->configuration('pgsql');
+        $config['connections']['pgsql'] = [
+            ...$config['connections']['pgsql'], 'port' => '55439',
+            'database' => 'empty_legs_8a_concurrency', 'username' => 'empty_legs_concurrency_test',
+        ];
+        $this->assertSame('empty-leg-concurrency-pgsql', TestDatabaseIsolationGuard::assertAllowed('testing', $config, null, null, '1'));
+
+        foreach ([null, 'skygroup_a1_charter_test_fresh'] as $gateAndDatabase) {
+            $gate = $gateAndDatabase === null ? null : '1';
+            if ($gateAndDatabase !== null) {
+                $config['connections']['pgsql']['database'] = $gateAndDatabase;
+            }
+            try {
+                TestDatabaseIsolationGuard::assertAllowed('testing', $config, null, null, $gate);
+                self::fail('A1 or an ungated concurrency database was allowed.');
+            } catch (RuntimeException $exception) {
+                self::assertStringContainsString('not an explicitly authorized', $exception->getMessage());
+            }
+        }
+    }
+
     public function test_phase_g_postgres_target_rejects_any_identity_drift(): void
     {
         foreach ([

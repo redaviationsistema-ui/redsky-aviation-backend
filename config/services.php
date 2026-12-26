@@ -103,6 +103,8 @@ return [
             'backend_url' => env('EMPTY_LEG_DOCUSIGN_TEST_BACKEND_URL', env('APP_BACKEND_URL', env('APP_URL', 'http://localhost:8000'))),
             'return_path' => env('EMPTY_LEG_DOCUSIGN_TEST_RETURN_PATH', '/cliente/empty-legs/contratos'),
             'webhook_secret' => env('EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRET'),
+            // Keep values in DocuSign Connect key order: Signature-1 maps to item 1, etc.
+            'webhook_secrets' => env('EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRETS'),
         ],
         'live' => [
             'enabled' => (bool) env('EMPTY_LEG_DOCUSIGN_LIVE_ENABLED', false),
@@ -119,6 +121,8 @@ return [
             'backend_url' => env('EMPTY_LEG_DOCUSIGN_LIVE_BACKEND_URL', env('APP_BACKEND_URL', env('APP_URL', 'http://localhost:8000'))),
             'return_path' => env('EMPTY_LEG_DOCUSIGN_LIVE_RETURN_PATH', '/cliente/empty-legs/contratos'),
             'webhook_secret' => env('EMPTY_LEG_DOCUSIGN_LIVE_WEBHOOK_SECRET'),
+            // Keep values in DocuSign Connect key order: Signature-1 maps to item 1, etc.
+            'webhook_secrets' => env('EMPTY_LEG_DOCUSIGN_LIVE_WEBHOOK_SECRETS'),
         ],
     ],
 

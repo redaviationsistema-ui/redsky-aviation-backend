@@ -19,6 +19,7 @@ use App\Servicios\EmptyLegs\EmptyLegPaymentGateway;
 use App\Servicios\EmptyLegs\EmptyLegPaymentWebhookService;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
@@ -583,6 +584,41 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         ], $json)->assertStatus(409)->assertJsonPath('code', 'EMPTY_LEG_DOCUSIGN_WRONG_WEBHOOK');
         $this->assertSame('sent_for_signature', $contract->fresh()->status);
         $this->assertTrue((bool) $booking->fresh()->is_test);
+    }
+
+    public function test_empty_leg_json_sim_event_names_and_signature_n_headers_are_supported(): void
+    {
+        $controller = (new \ReflectionClass(\App\Http\Controladores\DocuSignWebhookControlador::class))->newInstanceWithoutConstructor();
+        $extract = new \ReflectionMethod($controller, 'extractEmptyLegStatus');
+        $extract->setAccessible(true);
+        foreach ([
+            'envelope-completed' => 'completed', 'envelope-declined' => 'declined',
+            'envelope-voided' => 'voided', 'recipient-completed' => 'recipient_completed',
+            'recipient-declined' => 'recipient_declined',
+        ] as $event => $expected) {
+            self::assertSame($expected, $extract->invoke($controller, ['event' => $event]));
+        }
+
+        $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);
+        $profiles->method('webhookSecrets')->with('test')->willReturn(['first-synthetic-hmac-key', 'second-synthetic-hmac-key']);
+        $profiles->method('accountMatchesWebhook')->with('test', self::callback(fn (array $payload): bool => data_get($payload, 'data.accountId') === 'test-account'))->willReturn(true);
+        $this->app->instance(EmptyLegDocuSignProfileResolver::class, $profiles);
+        $json = json_encode(['event' => 'envelope-completed', 'data' => [
+            'accountId' => 'test-account', 'envelopeId' => 'unknown-synthetic-envelope',
+        ]], JSON_THROW_ON_ERROR);
+        $secondSignature = base64_encode(hash_hmac('sha256', $json, 'second-synthetic-hmac-key', true));
+        $this->call('POST', '/api/v1/empty-legs/docusign/test/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_2' => $secondSignature,
+        ], $json)->assertNotFound()->assertJsonPath('code', 'EMPTY_LEG_DOCUSIGN_ENVELOPE_UNKNOWN');
+
+        $this->call('POST', '/api/v1/empty-legs/docusign/test/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_2' => 'invalid-signature',
+        ], $json)->assertUnauthorized()->assertJsonPath('code', 'INVALID_EMPTY_LEG_DOCUSIGN_WEBHOOK_SIGNATURE');
+
+        $tampered = str_replace('unknown-synthetic-envelope', 'other-synthetic-envelope', $json);
+        $this->call('POST', '/api/v1/empty-legs/docusign/test/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_2' => $secondSignature,
+        ], $tampered)->assertUnauthorized();
     }
 
     public function test_test_webhook_cannot_settle_a_live_attempt(): void

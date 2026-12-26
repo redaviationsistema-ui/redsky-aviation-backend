@@ -30,9 +30,9 @@ export PGPASSWORD="$DB_PASSWORD"
 export DB_PERSISTENT=false
 export DB_URL=
 export DATABASE_URL=
-export EMPTY_LEG_CONCURRENCY_DATABASE=skygroup_a1_charter_test_fresh
-export EMPTY_LEG_CONCURRENCY_TCP_A1=1
-export EMPTY_LEG_CONCURRENCY_TEST=1
+# Concurrency workers use independent PostgreSQL connections and cannot run
+# inside the protected A1 schema. The dedicated isolated runner enables them.
+unset EMPTY_LEG_CONCURRENCY_DATABASE EMPTY_LEG_CONCURRENCY_TCP_A1 EMPTY_LEG_CONCURRENCY_TEST EMPTY_LEG_CONCURRENCY_ISOLATED
 
 read_identity() {
     psql -X -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
