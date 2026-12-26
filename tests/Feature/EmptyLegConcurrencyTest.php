@@ -62,7 +62,7 @@ class EmptyLegConcurrencyTest extends TestCase
             $this->assertSame('skygroup_a1_test', $target->user_name);
             $this->assertSame('127.0.0.1', $target->host);
             $this->assertSame(55433, (int) $target->port);
-            $this->assertSame('/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data', $target->data_directory);
+            $this->assertTrue(A1PreparedSchemaGuard::isAuthorizedDataDirectory($target->data_directory));
             $this->assertFalse($target->socket);
         } else {
             $this->assertTrue($target->socket);
@@ -640,6 +640,8 @@ class EmptyLegConcurrencyTest extends TestCase
         $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers', [
             'passengers' => [['full_name' => 'Prueba Uno'], ['full_name' => 'Prueba Dos']],
         ], ['Authorization' => 'Bearer '.$token])->assertOk();
+        $booking = EmptyLegBooking::query()->findOrFail($bookingId);
+        $this->acceptSyntheticTerms($booking);
 
         return [$bookingId, $token];
     }

@@ -6,6 +6,7 @@ use App\Modelos\ContratoReserva;
 use App\Servicios\Contratos\ContratoPdfServicio;
 use App\Servicios\Contratos\ContratoReservaServicio;
 use App\Servicios\Contratos\DocuSignServicio;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -45,6 +46,23 @@ class DocuSignWebhookControlador extends ControladorBase
         $docusignStatus = $this->extractStatus($payload);
         if ($envelopeId === '' || $docusignStatus === '') {
             return response()->json(['success' => false, 'code' => 'INVALID_DOCUSIGN_EVENT'], 422);
+        }
+
+        // Envelope ownership is resolved from Laravel's persisted document association,
+        // never from webhook metadata. Charter handling below remains unchanged.
+        if (\App\Modelos\EmptyLegContractDocument::query()->where('docusign_envelope_id', $envelopeId)->exists()) {
+            try {
+                $result = app(EmptyLegDocuSignService::class)->handle($envelopeId, $docusignStatus, $payload);
+
+                return response()->json(['success' => true, 'received' => true, ...$result]);
+            } catch (Throwable $exception) {
+                Log::warning('No fue posible procesar el webhook DocuSign de Empty Legs.', [
+                    'envelope_id_hash' => hash('sha256', $envelopeId),
+                    'exception_class' => $exception::class,
+                ]);
+
+                return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_WEBHOOK_FAILED'], 409);
+            }
         }
 
         $contract = ContratoReserva::query()

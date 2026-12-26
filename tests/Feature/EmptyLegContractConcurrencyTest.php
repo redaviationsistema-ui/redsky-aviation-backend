@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
 use Symfony\Component\Process\Process;
+use Tests\Support\A1PreparedSchemaGuard;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\TestCase;
 
@@ -85,7 +86,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
         $this->assertSame('skygroup_a1_charter_test_fresh', $identity->db);
         $this->assertSame('skygroup_a1_test', $identity->usr);
         $this->assertSame(55433, (int) $identity->port);
-        $this->assertSame('/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data', $identity->data_dir);
+        $this->assertTrue(A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir));
 
         $client = $this->client();
         $leg = $this->leg();

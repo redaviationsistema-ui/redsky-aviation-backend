@@ -6,6 +6,8 @@ use App\Enumeraciones\EmptyLegPublicationStatus;
 use App\Modelos\EmptyLegTestAccount;
 use App\Modelos\EmptyLegTestProvider;
 use App\Modelos\EmptyLegPaymentAttempt;
+use App\Modelos\EmptyLegContract;
+use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegOutboxEvent;
 use App\Modelos\EmptyLegNotificationDelivery;
 use App\Modelos\Notificacion;
@@ -274,7 +276,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'status' => 'cancelled']);
     }
 
-    public function test_test_deposit_and_balance_settle_only_the_synthetic_booking(): void
+    public function test_test_deposit_is_confirmed_but_balance_is_blocked_until_contract_signature(): void
     {
         $test = $this->publishedTest();
         $client = $this->client();
@@ -300,24 +302,114 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'status' => 'confirmed',
             'financial_status' => 'partially_paid']);
 
-        $balance = $this->postJson($path.'/payment-intents', ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-'.Str::uuid()])
-            ->assertCreated()->json('payment');
-        $this->assertSame('test', $balance['payment_mode']);
-        $balanceAttempt = EmptyLegPaymentAttempt::query()->where('uuid', $balance['id'])->firstOrFail();
-        $balanceIntent = $this->gateway->retrievePaymentIntent((string) $balanceAttempt->stripe_payment_intent_id, 'test');
-        $balanceIntent->status = 'succeeded';
-        $balanceIntent->amount_received = $balanceIntent->amount;
-        app(EmptyLegPaymentWebhookService::class)->applyIntent($balanceIntent, 'payment_intent.succeeded', 'evt_test_balance_'.Str::uuid(),
-            now('UTC')->timestamp, 'test_webhook', null, false);
-
-        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'financial_status' => 'paid']);
+        $balanceResponse = $this->postJson($path.'/payment-intents', ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-'.Str::uuid()]);
+        $balanceResponse->assertConflict()
+            ->assertJsonPath('code', 'PAYMENT_NOT_AVAILABLE')
+            ->assertJsonPath('message', 'contract_signature_required');
+        $this->assertSame(1, EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)->count());
+        $this->assertSame(1, count($this->gateway->createdParameters));
+        $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'financial_status' => 'partially_paid']);
         $this->assertDatabaseCount('payments', 0);
         $this->assertDatabaseCount('reservations', 0);
-        $admin = Usuario::factory()->create(['role' => 'admin']);
-        $this->grantAllEmptyLegPermissions($admin);
-        config(['empty_legs.financial_admin_user_ids' => [$admin->id]]);
-        $this->withToken(TokenApi::issue($admin))->getJson('/api/v1/admin/empty-legs/financial-summary')->assertOk()
-            ->assertJsonPath('currencies.MXN.booking_count', 0)->assertJsonPath('currencies.MXN.received_minor', 0);
+    }
+
+    public function test_current_verified_contract_signature_authorizes_test_balance(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $bookingId = $this->createConfirmedDepositBooking($test, $client);
+        $this->recordVerifiedContractSignature($bookingId, (int) $client->id);
+
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $availability = $this->getJson($path.'/payment-availability')->assertOk()->json('availability');
+        $this->assertArrayHasKey('balance', $availability['actions']);
+        $this->assertNotContains('contract_signature_required', $availability['unavailable_reasons']);
+        $balance = $this->postJson($path.'/payment-intents', ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-signed-'.Str::uuid()])
+            ->assertCreated()->json('payment');
+        $this->assertSame('test', $balance['payment_mode']);
+        $this->assertSame(2, EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)->count());
+        $this->assertSame(2, count($this->gateway->createdParameters));
+        $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('reservations', 0);
+    }
+
+    public function test_signature_for_another_booking_does_not_authorize_balance(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $firstBookingId = $this->createConfirmedDepositBooking($test, $client);
+        $secondBookingId = $this->createConfirmedDepositBooking($test, $client);
+        $this->recordVerifiedContractSignature($firstBookingId, (int) $client->id);
+
+        $response = $this->postJson('/api/v1/client/empty-leg-bookings/'.$secondBookingId.'/payment-intents',
+            ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-other-booking-'.Str::uuid()]);
+        $response->assertConflict()->assertJsonPath('code', 'PAYMENT_NOT_AVAILABLE')
+            ->assertJsonPath('message', 'contract_signature_required');
+        $this->assertSame(1, EmptyLegPaymentAttempt::query()->where('booking_id', $secondBookingId)->count());
+    }
+
+    public function test_signature_for_an_older_document_version_does_not_authorize_balance(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $bookingId = $this->createConfirmedDepositBooking($test, $client);
+        $this->recordVerifiedContractSignature($bookingId, (int) $client->id, currentVersion: 2, signedVersion: 1);
+
+        $response = $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-intents',
+            ['purpose' => 'balance'], ['Idempotency-Key' => 'test-balance-old-version-'.Str::uuid()]);
+        $response->assertConflict()->assertJsonPath('code', 'PAYMENT_NOT_AVAILABLE')
+            ->assertJsonPath('message', 'contract_signature_required');
+        $this->assertSame(1, EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)->count());
+    }
+
+    private function createConfirmedDepositBooking(\App\Modelos\EmptyLeg $test, Usuario $client): int
+    {
+        if (! EmptyLegTestAccount::query()->where('user_id', $client->id)->exists()) {
+            $this->authorizeClient($client);
+        }
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'a1-contract-deposit-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
+        $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Synthetic Passenger']]])->assertOk();
+        $created = $this->postJson($path.'/payment-intents', ['purpose' => 'deposit'],
+            ['Idempotency-Key' => 'a1-contract-deposit-intent-'.Str::uuid()])->assertCreated();
+        $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created->json('payment.id'))->firstOrFail();
+        $intent = $this->gateway->retrievePaymentIntent((string) $attempt->stripe_payment_intent_id, 'test');
+        $intent->status = 'succeeded';
+        $intent->amount_received = $intent->amount;
+        app(EmptyLegPaymentWebhookService::class)->applyIntent($intent, 'payment_intent.succeeded', 'evt_a1_contract_deposit_'.Str::uuid(),
+            now('UTC')->timestamp, 'test_webhook', null, false);
+
+        return $bookingId;
+    }
+
+    private function recordVerifiedContractSignature(int $bookingId, int $clientId, int $currentVersion = 1, int $signedVersion = 1): void
+    {
+        $signedAt = now('UTC');
+        $contract = EmptyLegContract::query()->create([
+            'empty_leg_booking_id' => $bookingId,
+            'contract_uuid' => (string) Str::uuid(),
+            'status' => 'signed',
+            'template_version' => 'a1-approved-fixture-v1',
+            'current_document_version' => $currentVersion,
+            'snapshot' => ['fixture' => true],
+            'generated_at' => $signedAt,
+            'signed_at' => $signedAt,
+        ]);
+        EmptyLegContractDocument::query()->create([
+            'contract_id' => $contract->id,
+            'version' => $signedVersion,
+            'template_version' => 'a1-approved-fixture-v1',
+            'snapshot' => ['fixture' => true],
+            'snapshot_sha256' => hash('sha256', 'a1-contract-fixture-'.$bookingId.'-'.$signedVersion),
+            'docusign_envelope_id' => 'a1-test-envelope-'.Str::lower(Str::random(24)),
+            'signature_status' => 'completed',
+            'signer_user_id' => $clientId,
+            'generated_at' => $signedAt,
+            'sent_for_signature_at' => $signedAt,
+            'signed_at' => $signedAt,
+        ]);
     }
 
     public function test_test_payments_run_in_production_app_environment_while_live_payment_gate_stays_closed(): void
@@ -440,6 +532,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             ['Idempotency-Key' => 'a1-live-cross-webhook-'.Str::uuid()])->assertCreated()->json('booking.id');
         $path = '/api/v1/client/empty-leg-bookings/'.$bookingId;
         $this->putJson($path.'/passengers', ['passengers' => [['full_name' => 'Live Passenger']]])->assertOk();
+        $this->acceptSyntheticTerms(\App\Modelos\EmptyLegBooking::query()->findOrFail($bookingId));
         $created = $this->postJson($path.'/payment-intents', ['purpose' => 'full'], ['Idempotency-Key' => 'live-cross-webhook-'.Str::uuid()])
             ->assertCreated()->json('payment');
         $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $created['id'])->firstOrFail();

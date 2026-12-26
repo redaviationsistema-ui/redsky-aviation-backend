@@ -31,6 +31,17 @@ class DocuSignServicio
         return $this->configurationDiagnostics()['ok'];
     }
 
+    /** Empty Legs may use only the DocuSign developer account. */
+    public function estaConfiguradoParaTest(): bool
+    {
+        $apiHost = strtolower((string) parse_url((string) config('services.docusign.base_path'), PHP_URL_HOST));
+        $oauthHost = strtolower(trim((string) config('services.docusign.oauth_base_path')));
+
+        return $this->estaConfigurado()
+            && $apiHost === 'demo.docusign.net'
+            && $oauthHost === 'account-d.docusign.com';
+    }
+
     public function configurationDiagnostics(): array
     {
         $privateKeySource = $this->privateKeySource();
@@ -163,6 +174,9 @@ class DocuSignServicio
         string $signerEmail,
         string $clientUserId,
         ?string $transactionId = null,
+        string $documentName = 'Contrato de Servicio Aereo',
+        string $signatureAnchor = '/sig_cliente/',
+        string $emailSubject = 'Firma de contrato de servicio aereo',
     ): string {
         Log::info('DOCUSIGN 5 - Preparando envelope', [
             'pdf_path' => $pdfAbsolutePath,
@@ -177,7 +191,7 @@ class DocuSignServicio
 
         $document = new Document([
             'document_base64' => base64_encode((string) file_get_contents($pdfAbsolutePath)),
-            'name' => 'Contrato de Servicio Aereo',
+            'name' => $documentName,
             'file_extension' => 'pdf',
             'document_id' => '1',
         ]);
@@ -185,7 +199,7 @@ class DocuSignServicio
         $signHere = new SignHere([
             'document_id' => '1',
             'recipient_id' => '1',
-            'anchor_string' => '/sig_cliente/',
+            'anchor_string' => $signatureAnchor,
             'anchor_units' => 'pixels',
             'anchor_x_offset' => '0',
             'anchor_y_offset' => '0',
@@ -203,7 +217,7 @@ class DocuSignServicio
         ]);
 
         $envelope = new EnvelopeDefinition([
-            'email_subject' => 'Firma de contrato de servicio aereo',
+            'email_subject' => $emailSubject,
             'documents' => [$document],
             'recipients' => new Recipients([
                 'signers' => [$signer],

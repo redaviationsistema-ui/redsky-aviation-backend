@@ -70,6 +70,11 @@ class EmptyLegBooking extends Model
         return $this->hasOne(EmptyLegContract::class, 'empty_leg_booking_id');
     }
 
+    public function termsAcceptances(): HasMany
+    {
+        return $this->hasMany(EmptyLegTermsAcceptance::class, 'booking_id');
+    }
+
     public function effectiveStatus(DateTimeInterface $now): Status
     {
         return $this->status === Status::Held && $this->expires_at <= $now ? Status::Expired : $this->status;

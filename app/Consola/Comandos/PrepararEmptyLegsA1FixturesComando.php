@@ -469,7 +469,7 @@ class PrepararEmptyLegsA1FixturesComando extends Command
         $batch = $batchId ?? (string) $this->option('batch');
         $this->loadManifest($batch);
         if (! in_array($this->manifest['state'] ?? '', ['ready', 'partial', 'creating', 'cleanup_pending', 'integrity_failed', 'cleaned'], true)) throw new RuntimeException('Manifest state is not cleanable.');
-        if (! hash_equals((string) ($this->manifest['database_identity'] ?? ''), A1PreparedFixtureGuard::IDENTITY)) throw new RuntimeException('Manifest target does not match A1.');
+        if (! hash_equals((string) ($this->manifest['database_identity'] ?? ''), A1PreparedFixtureGuard::identity())) throw new RuntimeException('Manifest target does not match A1.');
         try {
             $this->assertBatchOwnership();
             $this->registerBatchOutboxEvents();
@@ -652,7 +652,7 @@ class PrepararEmptyLegsA1FixturesComando extends Command
     {
         $batch = (string) ($this->manifest['batch'] ?? '');
         $token = str_replace('-', '', $batch);
-        if (! Str::isUuid($batch) || ($this->manifest['database_identity'] ?? null) !== A1PreparedFixtureGuard::IDENTITY) {
+        if (! Str::isUuid($batch) || ($this->manifest['database_identity'] ?? null) !== A1PreparedFixtureGuard::identity()) {
             throw new RuntimeException('Manifest batch or A1 identity is invalid.');
         }
         $users = $this->ids($this->manifest['accounts'] ?? [], 'user_id');

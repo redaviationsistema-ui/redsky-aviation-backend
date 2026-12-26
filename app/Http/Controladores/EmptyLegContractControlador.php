@@ -5,6 +5,7 @@ namespace App\Http\Controladores;
 use App\Modelos\EmptyLegBooking;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegTestAuthorization;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignService;
 use App\Servicios\Reservas\IdempotencyService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -63,6 +64,14 @@ class EmptyLegContractControlador extends ControladorBase
                 ], $status);
             },
         );
+    }
+
+    public function startSignature(Request $request, int $booking, EmptyLegDocuSignService $signatures)
+    {
+        $record = $this->ownedBooking($request, $booking);
+        // The service uses a stable DocuSign transaction id per persisted document
+        // version; avoid holding a database transaction during remote API calls.
+        return response()->json(['success' => true, 'signature' => $signatures->start($record, (int) $request->user()->id)]);
     }
 
     public function pdf(Request $request, int $booking)

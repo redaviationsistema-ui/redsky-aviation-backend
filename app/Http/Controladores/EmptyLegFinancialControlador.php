@@ -231,6 +231,10 @@ class EmptyLegFinancialControlador extends ControladorBase
             $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $payment)->firstOrFail();
             $booking = EmptyLegBooking::query()->lockForUpdate()->findOrFail($attempt->booking_id);
             $attempt = EmptyLegPaymentAttempt::query()->whereKey($attempt->id)->lockForUpdate()->firstOrFail();
+            if ($attempt->purpose->value === 'deposit'
+                && $booking->contract()->where('status', 'declined')->exists()) {
+                abort(409, 'contract_rejection_requires_cancellation_authorization');
+            }
             $mode = $this->validatedAttemptMode($attempt, $booking);
             abort_unless($mode !== 'test' || (bool) config('empty_legs.test_payments_enabled'), 409, 'test_refunds_disabled');
             $existing = EmptyLegRefund::query()->where('request_idempotency_hash', $hash)->first();

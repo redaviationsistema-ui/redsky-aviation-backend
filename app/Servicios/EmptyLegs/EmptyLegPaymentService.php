@@ -27,6 +27,8 @@ class EmptyLegPaymentService
         private readonly EmptyLegPaymentWebhookService $webhooks,
         private readonly EmptyLegAircraftProtection $protection,
         private readonly EmptyLegService $legs,
+        private readonly EmptyLegContractSignatureVerifier $contractSignatureVerifier,
+        private readonly EmptyLegTermsService $terms,
     ) {}
 
     public function availability(int $clientId, int $bookingId): array
@@ -38,12 +40,19 @@ class EmptyLegPaymentService
         $passengers = $booking->passengers;
         $completePassengers = $passengers->filter(fn ($passenger) => trim((string) $passenger->full_name) !== '')->count();
         $passengersComplete = $completePassengers === (int) $booking->quantity;
+        // Synthetic TEST bookings have no legal or commercial standing and may
+        // never record customer acceptance as real evidence.
+        $termsRequired = ! (bool) $booking->is_test;
+        $activeTerms = $termsRequired ? $this->terms->active() : null;
+        $termsAccepted = ! $termsRequired || ($activeTerms !== null && $this->terms->acceptanceFor($booking) !== null);
         $actions = [];
         $active = null;
 
         if ($reasons === []) {
             if ($booking->status === BookingStatus::Held && $booking->expires_at->isAfter($now)) {
-                if (! $passengersComplete) {
+                if ($termsRequired && ! $activeTerms) {
+                    $reasons[] = 'approved_terms_unavailable';
+                } elseif (! $passengersComplete) {
                     $reasons[] = 'passengers_incomplete';
                 } elseif ($booking->publication->status->value !== 'published' || ! $this->legs->isVisible($booking->publication->emptyLeg)) {
                     $reasons[] = 'publication_unavailable';
@@ -53,6 +62,9 @@ class EmptyLegPaymentService
                         $actions['deposit'] = $deposit;
                     } elseif ($deposit > 0) {
                         $reasons[] = 'amount_below_or_above_stripe_limit';
+                    }
+                    if (! $termsAccepted && $actions !== []) {
+                        $reasons[] = 'terms_acceptance_required';
                     }
                     if ($booking->financial_status !== FinancialStatus::ReviewRequired && (int) $booking->paid_minor === 0
                         && $this->amountAllowed((int) $booking->total_minor, $booking->currency)) {
@@ -70,9 +82,13 @@ class EmptyLegPaymentService
             } elseif ($booking->status === BookingStatus::Confirmed && in_array($booking->financial_status, [FinancialStatus::PartiallyPaid, FinancialStatus::Processing], true)) {
                 $deadline = $booking->balance_due_at;
                 if ($deadline && $deadline->isAfter($now) && $booking->publication->emptyLeg->departure_at->isAfter($now)) {
-                    $outstanding = max(0, (int) $booking->total_minor - (int) $booking->paid_minor);
-                    if ($outstanding > 0 && $this->amountAllowed($outstanding, $booking->currency)) {
-                        $actions['balance'] = $outstanding;
+                    if (! $this->contractSignatureVerifier->isVerified($booking)) {
+                        $reasons[] = 'contract_signature_required';
+                    } else {
+                        $outstanding = max(0, (int) $booking->total_minor - (int) $booking->paid_minor);
+                        if ($outstanding > 0 && $this->amountAllowed($outstanding, $booking->currency)) {
+                            $actions['balance'] = $outstanding;
+                        }
                     }
                 } else {
                     $reasons[] = 'balance_deadline_passed';
@@ -125,6 +141,12 @@ class EmptyLegPaymentService
             'actions' => array_map(static fn (int $amount) => ['allowed' => true, 'amount_minor' => $amount], $actions),
             'unavailable_reasons' => array_values(array_unique($reasons)),
             'active_attempt' => $active ? $this->publicAttempt($active) : null,
+            'terms' => [
+                'required_before_deposit' => $termsRequired,
+                'available' => $activeTerms !== null,
+                'accepted' => $termsAccepted,
+                'version' => $activeTerms?->version,
+            ],
         ];
     }
 
@@ -185,6 +207,16 @@ class EmptyLegPaymentService
                 ])->lockForUpdate()->first();
                 if ($activeAttempt) {
                     $this->fail(409, 'PAYMENT_ATTEMPT_IN_PROGRESS', 'Existe otro intento de pago que debe completarse o conciliarse.');
+                }
+
+                if (! (bool) $booking->is_test && in_array($purpose->value, ['deposit', 'full'], true)) {
+                    $activeTerms = $this->terms->active();
+                    if (! $activeTerms) {
+                        $this->fail(409, 'PAYMENT_NOT_AVAILABLE', 'approved_terms_unavailable');
+                    }
+                    if (! $this->terms->acceptanceFor($booking)) {
+                        $this->fail(409, 'PAYMENT_NOT_AVAILABLE', 'terms_acceptance_required');
+                    }
                 }
 
                 $availability = $this->availabilityForLockedBooking($booking, $leg);
@@ -604,11 +636,15 @@ class EmptyLegPaymentService
         } elseif ($booking->status === BookingStatus::Confirmed
             && in_array($booking->financial_status, [FinancialStatus::PartiallyPaid, FinancialStatus::Processing], true)
             && $booking->balance_due_at?->isAfter($now) && $leg->departure_at->isAfter($now)) {
-            $amount = max(0, (int) $booking->total_minor - (int) $booking->paid_minor);
-            if ($amount > 0 && $this->amountAllowed($amount, $booking->currency)) {
-                $actions['balance'] = ['amount_minor' => $amount];
-            } elseif ($amount > 0) {
-                $reasons[] = 'amount_below_or_above_stripe_limit';
+            if (! $this->contractSignatureVerifier->isVerified($booking)) {
+                $reasons[] = 'contract_signature_required';
+            } else {
+                $amount = max(0, (int) $booking->total_minor - (int) $booking->paid_minor);
+                if ($amount > 0 && $this->amountAllowed($amount, $booking->currency)) {
+                    $actions['balance'] = ['amount_minor' => $amount];
+                } elseif ($amount > 0) {
+                    $reasons[] = 'amount_below_or_above_stripe_limit';
+                }
             }
         } else {
             $reasons[] = $booking->status === BookingStatus::Held ? 'hold_expired' : 'booking_state_not_payable';

@@ -19,6 +19,7 @@ return [
         'refund_requested' => ['title' => 'Reembolso solicitado', 'message' => 'Se está procesando una solicitud de reembolso.'],
         'refund_completed' => ['title' => 'Reembolso completado', 'message' => 'Se verificó el reembolso de tu reservación.'],
         'refund_review_required' => ['title' => 'Reembolso pendiente de revisión', 'message' => 'Un reembolso requiere revisión antes de continuar.'],
+        'cancellation_requested' => ['title' => 'Cancelación solicitada', 'message' => 'Se registró la solicitud de cancelación vinculada al rechazo del contrato. La devolución requiere autorización y confirmación de Stripe.'],
         'financial_exception' => ['title' => 'Incidencia financiera', 'message' => 'Este movimiento requiere una revisión financiera.'],
         'reschedule_proposed' => ['title' => 'Cambio de horario propuesto', 'message' => 'Se propuso un cambio de horario para una reservación Empty Leg. Revisa la propuesta en la aplicación.'],
         'reschedule_accepted' => ['title' => 'Cambio de horario aceptado', 'message' => 'Se aceptó la propuesta. El cambio requiere la autorización operativa correspondiente.'],

@@ -17,7 +17,6 @@ final class A1PreparedSchemaGuard
     private const USER = 'skygroup_a1_test';
     private const HOST = '127.0.0.1';
     private const PORT = 55433;
-    private const DATA_DIRECTORY = '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data';
 
     private const REQUIRED_COLUMNS = [
         'users' => ['id', 'email', 'role'],
@@ -127,9 +126,23 @@ final class A1PreparedSchemaGuard
             || ($identity['user'] ?? null) !== self::USER
             || ($identity['host'] ?? null) !== self::HOST
             || (int) ($identity['port'] ?? 0) !== self::PORT
-            || ($identity['data_directory'] ?? null) !== self::DATA_DIRECTORY) {
+            || ! self::isAuthorizedDataDirectory($identity['data_directory'] ?? null)) {
             throw new RuntimeException('A1 prepared-schema mode rejected the PostgreSQL server identity.');
         }
+    }
+
+    public static function isAuthorizedDataDirectory(mixed $directory): bool
+    {
+        $home = rtrim((string) (getenv('HOME') ?: ($_SERVER['HOME'] ?? '')), DIRECTORY_SEPARATOR);
+        $directory = str_replace('\\', '/', (string) $directory);
+        $home = str_replace('\\', '/', $home);
+
+        return $home !== ''
+            && str_starts_with($directory, $home.'/')
+            && str_ends_with($directory, '/data')
+            && str_contains($directory, '/UBERAVIONES/')
+            && str_contains(strtolower($directory), 'a1')
+            && str_contains($directory, (string) self::PORT);
     }
 
     /** @return array{database:string,user:string,host:string,port:int,data_directory:string} */

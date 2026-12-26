@@ -1,9 +1,12 @@
 <?php
 
 use App\Http\Controladores\EmptyLegBookingControlador;
+use App\Http\Controladores\EmptyLegCancellationControlador;
 use App\Http\Controladores\EmptyLegContractControlador;
 use App\Http\Controladores\EmptyLegContractAdminControlador;
 use App\Http\Controladores\EmptyLegContractTemplateAdminControlador;
+use App\Http\Controladores\EmptyLegTermsAdminControlador;
+use App\Http\Controladores\EmptyLegTermsControlador;
 use App\Http\Controladores\EmptyLegControlador;
 use App\Http\Controladores\EmptyLegFinancialControlador;
 use App\Http\Controladores\EmptyLegPaymentControlador;
@@ -96,6 +99,9 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'clientShow'])->whereNumber('booking');
     Route::put('/{booking}/passengers', [EmptyLegBookingControlador::class, 'passengers'])->whereNumber('booking');
     Route::post('/{booking}/cancel', [EmptyLegBookingControlador::class, 'cancel'])->whereNumber('booking');
+    Route::get('/{booking}/cancellation', [EmptyLegCancellationControlador::class, 'clientShow'])->whereNumber('booking');
+    Route::post('/{booking}/cancellation-requests', [EmptyLegCancellationControlador::class, 'clientRequest'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
     Route::get('/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'clientProposals'])->whereNumber('booking');
     Route::post('/{booking}/reschedule-proposals/{proposal}/accept', [EmptyLegOperationalControlador::class, 'decideRescheduleProposal'])
         ->defaults('decision', 'accept')->whereNumber('booking');
@@ -107,6 +113,11 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
     Route::get('/{booking}/payments', [EmptyLegPaymentControlador::class, 'index'])->whereNumber('booking');
     Route::get('/{booking}/contract', [EmptyLegContractControlador::class, 'show'])->whereNumber('booking');
     Route::post('/{booking}/contract/generate', [EmptyLegContractControlador::class, 'generate'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
+    Route::post('/{booking}/contract/signature', [EmptyLegContractControlador::class, 'startSignature'])
+        ->whereNumber('booking')->middleware('throttle:6,1');
+    Route::get('/{booking}/terms', [EmptyLegTermsControlador::class, 'show'])->whereNumber('booking');
+    Route::post('/{booking}/terms/accept', [EmptyLegTermsControlador::class, 'accept'])
         ->whereNumber('booking')->middleware('throttle:6,1');
     Route::get('/{booking}/contract/pdf', [EmptyLegContractControlador::class, 'pdf'])->whereNumber('booking');
     Route::get('/{booking}/contract/signed-pdf', [EmptyLegContractControlador::class, 'signedPdf'])->whereNumber('booking');
@@ -120,6 +131,8 @@ Route::prefix('client/empty-leg-bookings')->middleware($clientEmptyLegMiddleware
 Route::get('/operator/empty-leg-bookings/{booking}', [EmptyLegBookingControlador::class, 'providerShow'])
     ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 Route::get('/operator/empty-leg-bookings/{booking}/contract', [EmptyLegContractControlador::class, 'providerShow'])
+    ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
+Route::get('/operator/empty-leg-bookings/{booking}/cancellation', [EmptyLegCancellationControlador::class, 'providerShow'])
     ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
 Route::post('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [EmptyLegOperationalControlador::class, 'createRescheduleProposal'])
     ->middleware(['auth.token', 'role:provider', 'operator.empty-leg-provider'])->whereNumber('booking');
@@ -140,6 +153,32 @@ Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', '
     Route::post('/{template}/approve', [EmptyLegContractTemplateAdminControlador::class, 'approve'])->whereNumber('template');
     Route::post('/{template}/activate', [EmptyLegContractTemplateAdminControlador::class, 'activate'])->whereNumber('template');
     Route::post('/{template}/retire', [EmptyLegContractTemplateAdminControlador::class, 'retire'])->whereNumber('template');
+});
+
+Route::prefix('admin/empty-leg-terms')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/', [EmptyLegTermsAdminControlador::class, 'index']);
+    Route::post('/', [EmptyLegTermsAdminControlador::class, 'store']);
+    Route::post('/{terms}/submit', [EmptyLegTermsAdminControlador::class, 'submit'])->whereNumber('terms');
+    Route::post('/{terms}/approve', [EmptyLegTermsAdminControlador::class, 'approve'])->whereNumber('terms');
+    Route::post('/{terms}/activate', [EmptyLegTermsAdminControlador::class, 'activate'])->whereNumber('terms');
+    Route::post('/{terms}/retire', [EmptyLegTermsAdminControlador::class, 'retire'])->whereNumber('terms');
+});
+
+Route::prefix('admin/empty-leg-refund-policies')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/', [EmptyLegCancellationControlador::class, 'policies'])->middleware('empty-leg.financial-admin:empty_legs.refunds.read');
+    Route::post('/', [EmptyLegCancellationControlador::class, 'createPolicy'])->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{policy}/submit', [EmptyLegCancellationControlador::class, 'submitPolicy'])->whereNumber('policy')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{policy}/approve', [EmptyLegCancellationControlador::class, 'approvePolicy'])->whereNumber('policy')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{policy}/activate', [EmptyLegCancellationControlador::class, 'activatePolicy'])->whereNumber('policy')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{policy}/retire', [EmptyLegCancellationControlador::class, 'retirePolicy'])->whereNumber('policy')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+});
+
+Route::prefix('admin/empty-leg-cancellations')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/', [EmptyLegCancellationControlador::class, 'adminIndex'])->middleware('empty-leg.financial-admin:empty_legs.refunds.read');
+    Route::get('/{case}', [EmptyLegCancellationControlador::class, 'adminShow'])->whereNumber('case')->middleware('empty-leg.financial-admin:empty_legs.refunds.read');
+    Route::post('/{case}/apply-active-policy', [EmptyLegCancellationControlador::class, 'applyPolicy'])->whereNumber('case')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{case}/authorize', [EmptyLegCancellationControlador::class, 'authorize'])->whereNumber('case')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
+    Route::post('/{case}/decline', [EmptyLegCancellationControlador::class, 'decline'])->whereNumber('case')->middleware('empty-leg.financial-admin:empty_legs.refunds.create');
 });
 
 Route::prefix('admin/empty-leg-contracts')->middleware(['auth.token', 'role:admin'])->group(function () {

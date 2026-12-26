@@ -109,7 +109,7 @@ class EmptyLegA1FixtureCommandTest extends TestCase
             'format' => 1,
             'batch' => $batch,
             'state' => 'ready',
-            'database_identity' => \App\Servicios\Testing\A1PreparedFixtureGuard::IDENTITY,
+            'database_identity' => \App\Servicios\Testing\A1PreparedFixtureGuard::identity(),
             'accounts' => ['client' => ['user_id' => $user->id]],
             'provider_ids' => [], 'airport_ids' => [], 'aircraft_ids' => [],
             'empty_leg_ids' => [], 'publication_ids' => [], 'booking_ids' => [],

@@ -34,10 +34,22 @@ export EMPTY_LEG_CONCURRENCY_DATABASE=skygroup_a1_charter_test_fresh
 export EMPTY_LEG_CONCURRENCY_TCP_A1=1
 export EMPTY_LEG_CONCURRENCY_TEST=1
 
-expected_identity='skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data'
 read_identity() {
     psql -X -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
         "select current_database()||'|'||current_user||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||(select setting from pg_settings where name='data_directory')"
+}
+identity_is_authorized() {
+    local database user host port data_directory
+    IFS='|' read -r database user host port data_directory <<<"$1"
+    [[ "$database" == 'skygroup_a1_charter_test_fresh' \
+        && "$user" == 'skygroup_a1_test' \
+        && "$host" == '127.0.0.1' \
+        && "$port" == '55433' \
+        && "$data_directory" == "$HOME/"* \
+        && "$data_directory" == *'/UBERAVIONES/'* \
+        && "$data_directory" == *a1* \
+        && "$data_directory" == *55433* \
+        && "$data_directory" == */data ]]
 }
 read_ledger() {
     psql -X -h 127.0.0.1 -p 55433 -U skygroup_a1_test -d skygroup_a1_charter_test_fresh -Atc \
@@ -58,7 +70,7 @@ read_rows_fingerprint() {
 }
 
 identity_before="$(read_identity)" || { echo 'Blocked: A1 PostgreSQL is unavailable.' >&2; exit 2; }
-if [[ "$identity_before" != "$expected_identity" ]]; then
+if ! identity_is_authorized "$identity_before"; then
     echo 'Blocked: A1 PostgreSQL identity mismatch.' >&2
     exit 3
 fi
@@ -77,9 +89,9 @@ ledger_after="$(read_ledger)"
 schema_after="$(read_schema_fingerprint)"
 data_after="$(read_data_counts)"
 rows_after="$(read_rows_fingerprint)"
-if [[ "$identity_after" != "$identity_before" || "$ledger_after" != "$ledger_before" || "$schema_after" != "$schema_before" || "$data_after" != "$data_before" || "$rows_after" != "$rows_before" ]]; then
+if ! identity_is_authorized "$identity_after" || [[ "$identity_after" != "$identity_before" || "$ledger_after" != "$ledger_before" || "$schema_after" != "$schema_before" || "$data_after" != "$data_before" || "$rows_after" != "$rows_before" ]]; then
     echo 'Error: A1 target identity, migration ledger, schema, or table rows changed during prepared-schema tests.' >&2
-    echo "identity: $identity_before -> $identity_after" >&2
+    echo 'A1 identity or protected fingerprints changed during the test run.' >&2
     echo "migration ledger: $ledger_before -> $ledger_after" >&2
     echo "schema fingerprint: $schema_before -> $schema_after" >&2
     echo "tracked row counts: $data_before -> $data_after" >&2

@@ -23,6 +23,7 @@ class EmptyLegPaymentWebhookService
         private readonly EmptyLegAircraftProtection $protection,
         private readonly EmptyLegService $legs,
         private readonly EmptyLegEventOutbox $events,
+        private readonly EmptyLegContractSignatureVerifier $contractSignatureVerifier,
     ) {}
 
     public function applyIntent(
@@ -138,6 +139,16 @@ class EmptyLegPaymentWebhookService
                         $refundId = $this->scheduleRefund($booking, $attempt, $received, $receivedCurrency ?: (string) $booking->currency, 'invalid_payment');
                     }
                     $this->reconciliation($attempt, $eventId, $eventType, $intentId, $source, 'review_required', $code, $payloadHash);
+
+                    return;
+                }
+
+                if ($attempt->purpose === Purpose::Balance && ! $this->contractSignatureVerifier->isVerified($booking)) {
+                    $booking->paid_minor = (int) $booking->paid_minor + $received;
+                    $booking->financial_status = FinancialStatus::ReviewRequired;
+                    $booking->save();
+                    $this->exception($booking, $attempt, 'invalid_payment', 'contract_signature_required', $intent, $intentId);
+                    $this->reconciliation($attempt, $eventId, $eventType, $intentId, $source, 'review_required', 'contract_signature_required', $payloadHash);
 
                     return;
                 }
@@ -387,6 +398,8 @@ class EmptyLegPaymentWebhookService
                 $booking->financial_status = FinancialStatus::RefundPending;
                 $booking->save();
             }
+
+            app(EmptyLegCancellationService::class)->finalizeRefund($refundRow, $booking, $leg);
 
             $this->reconciliation($refundRow->attempt, $eventId, $eventType, $refundId ?: null, $source,
                 $refundRow->status->value === 'succeeded' ? 'processed' : 'review_required', 'refund_'.$refundRow->status->value, $payloadHash);

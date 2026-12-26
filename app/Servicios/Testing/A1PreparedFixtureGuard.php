@@ -5,13 +5,13 @@ namespace App\Servicios\Testing;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\Process\Process;
 use RuntimeException;
+use Tests\Support\A1PreparedSchemaGuard;
 
 final class A1PreparedFixtureGuard
 {
-    public const IDENTITY = 'skygroup_a1_charter_test_fresh|skygroup_a1_test|127.0.0.1|55433|/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data';
-    public const LEDGER = 'd283c9ab03d3b0dc600fca996ef6b25a';
-    public const SCHEMA = '808dbae26d52a7ee27268d462b3f582d';
-    public const BASELINE_ROWS = 'a0b16b3ab963b1e72d08355a2580838a703306c04a9bc250664f0387646552e4';
+    public const LEDGER = 'b7a6a22b5d426ade4ab7ddde2450bfdd';
+    public const SCHEMA = '655724860495405591f5b30385abd60d';
+    public const BASELINE_ROWS = 'f0ca7160fc348620d9b7c26479edc0009a705503e7a3655287ad5fda6fe97d17';
 
     public function verify(bool $requireBaseline = true): array
     {
@@ -28,7 +28,13 @@ final class A1PreparedFixtureGuard
         }
 
         $actualIdentity = DB::selectOne("select current_database()||'|'||current_user||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||current_setting('data_directory') as identity")->identity;
-        if (! hash_equals(self::IDENTITY, (string) $actualIdentity)) {
+        $identityParts = explode('|', (string) $actualIdentity);
+        if (count($identityParts) !== 5
+            || $identityParts[0] !== 'skygroup_a1_charter_test_fresh'
+            || $identityParts[1] !== 'skygroup_a1_test'
+            || $identityParts[2] !== '127.0.0.1'
+            || $identityParts[3] !== '55433'
+            || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($identityParts[4] ?? null)) {
             throw new RuntimeException('A1 fixture guard rejected the connected PostgreSQL identity.');
         }
         $ledger = (string) DB::selectOne("select md5(coalesce(string_agg(migration||':'||batch::text,',' order by migration),'')) as fingerprint from migrations")->fingerprint;
@@ -45,6 +51,13 @@ final class A1PreparedFixtureGuard
         }
 
         return ['identity' => (string) $actualIdentity, 'ledger' => $ledger, 'schema' => $schema, 'rows' => $rows];
+    }
+
+    public static function identity(): string
+    {
+        $identity = DB::selectOne("select current_database()||'|'||current_user||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||current_setting('data_directory') as identity")->identity;
+
+        return (string) $identity;
     }
 
     public function rowsFingerprint(): string

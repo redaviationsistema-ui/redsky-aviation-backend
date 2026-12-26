@@ -31,6 +31,7 @@
             <file>tests/Feature/EmptyLegSyntheticInventoryCreationTest.php</file>
             <file>tests/Unit/EmptyLegTestSideEffectIsolationTest.php</file>
             <file>tests/Feature/EmptyLegOperationalE2ETest.php</file>
+            <file>tests/Feature/EmptyLegCancellationControlTest.php</file>
         </testsuite>
     </testsuites>
     <php>

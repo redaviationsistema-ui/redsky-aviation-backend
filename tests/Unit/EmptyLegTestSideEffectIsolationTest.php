@@ -8,6 +8,7 @@ use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegNotificationDispatcher;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use App\Servicios\Contratos\ContratoPdfServicio;
+use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
 use App\Servicios\EmptyLegs\EmptyLegNotificationPresenter;
 use Tests\TestCase;
@@ -16,7 +17,11 @@ class EmptyLegTestSideEffectIsolationTest extends TestCase
 {
     public function test_test_booking_is_not_eligible_for_real_contract_pipeline(): void
     {
-        $service = new EmptyLegContractService($this->createMock(EmptyLegContractTemplateRegistry::class), $this->createMock(ContratoPdfServicio::class));
+        $service = new EmptyLegContractService(
+            $this->createMock(EmptyLegContractTemplateRegistry::class),
+            $this->createMock(ContratoPdfServicio::class),
+            $this->createMock(DocuSignServicio::class),
+        );
         $booking = new EmptyLegBooking; $booking->is_test = true;
         self::assertFalse($service->allowsRealContract($booking));
         $booking->is_test = false;

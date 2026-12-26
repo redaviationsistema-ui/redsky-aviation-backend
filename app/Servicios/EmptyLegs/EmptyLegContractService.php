@@ -8,6 +8,7 @@ use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Servicios\Contratos\ContratoPdfServicio;
+use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -20,6 +21,7 @@ class EmptyLegContractService
     public function __construct(
         private readonly EmptyLegContractTemplateRegistry $templates,
         private readonly ContratoPdfServicio $pdf,
+        private readonly DocuSignServicio $docuSign,
     ) {}
 
     public function approvedTemplateVersion(): ?string
@@ -64,8 +66,11 @@ class EmptyLegContractService
 
             return $status === 'succeeded';
         })->sum('amount_minor');
-        if ($financial !== 'paid' || $total <= 0 || (int) $booking->balance_minor !== 0 || $paid < $total || $succeeded < $total) {
-            $reasons[] = 'settlement_not_confirmed';
+        $depositRequired = (int) $booking->deposit_minor > 0
+            ? min((int) $booking->deposit_minor, $total)
+            : $total;
+        if ($total <= 0 || $depositRequired <= 0 || $paid < $depositRequired || $succeeded < $depositRequired) {
+            $reasons[] = 'deposit_not_confirmed';
         }
         if ((int) $booking->refunded_minor > 0 || $successfulRefunds > 0 || in_array($financial, ['refund_pending', 'partially_refunded', 'refunded', 'review_required'], true)) {
             $reasons[] = 'refund_or_financial_review';
@@ -87,8 +92,8 @@ class EmptyLegContractService
         if (! $contractStatus) {
             $contractStatus = in_array($status, ['cancelled', 'expired'], true) || $financial === 'refunded'
                 ? 'cancelled'
-                : (in_array('settlement_not_confirmed', $reasons, true) || in_array('booking_not_confirmed', $reasons, true)
-                    ? 'pending_settlement'
+                : (in_array('deposit_not_confirmed', $reasons, true) || in_array('booking_not_confirmed', $reasons, true)
+                    ? 'pending_deposit'
                     : ($reasons === [] ? 'available_to_generate' : (count(array_diff($reasons, ['approved_template_unavailable'])) > 0 ? 'pending_requirements' : 'template_pending')));
         }
         if ($contract && $reasons === []) {
@@ -109,7 +114,9 @@ class EmptyLegContractService
                 'generate' => $reasons === [] && ($contract === null || $contractStatus === 'generation_failed'),
                 'view_document' => $documentAvailable,
                 'download_signed_document' => $signedDocumentAvailable,
-                'sign' => false,
+                'sign' => $documentAvailable && ! $signedDocumentAvailable && ! (bool) $booking->is_test
+                    && ! in_array($document?->signature_status, ['completed', 'declined'], true)
+                    && $this->docuSign->estaConfiguradoParaTest(),
             ],
             'reasons' => $reasons,
             'synthetic' => (bool) $booking->is_test,

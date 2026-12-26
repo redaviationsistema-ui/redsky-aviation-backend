@@ -123,6 +123,7 @@ class EmptyLegNotificationDispatcher
 
         if (in_array($type, [
             'empty_legs.refund.review_required',
+            'empty_legs.cancellation.requested',
             'empty_legs.financial.exception',
             'empty_legs.publication.cancelled',
             'empty_legs.flight.completed',

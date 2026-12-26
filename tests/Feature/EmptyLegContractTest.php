@@ -10,6 +10,7 @@ use App\Modelos\TokenApi;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use App\Servicios\EmptyLegs\EmptyLegService;
+use App\Servicios\Contratos\DocuSignServicio;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -35,10 +36,10 @@ class EmptyLegContractTest extends TestCase
         [$booking, $client] = $this->heldBooking();
         $this->withToken(TokenApi::issue($client));
         $this->getJson($this->url($booking))->assertOk()
-            ->assertJsonPath('contract_state.status', 'pending_settlement')
+            ->assertJsonPath('contract_state.status', 'pending_deposit')
             ->assertJsonPath('contract_state.eligible', false)
             ->assertJsonPath('contract_state.actions.generate', false)
-            ->assertJsonFragment(['settlement_not_confirmed'])
+            ->assertJsonFragment(['deposit_not_confirmed'])
             ->assertJsonFragment(['approved_template_unavailable']);
         $this->assertSame(0, DB::table('empty_leg_contracts')->where('empty_leg_booking_id', $booking->id)->count());
         $this->assertSame(0, DB::table('empty_leg_contract_events')->where('empty_leg_booking_id', $booking->id)->count());
@@ -108,10 +109,10 @@ class EmptyLegContractTest extends TestCase
         $this->assertFalse($state['actions']['generate']);
     }
 
-    public function test_approved_template_generates_a_private_versioned_pdf_with_snapshot_hash_and_idempotent_replay(): void
+    public function test_approved_template_generates_after_deposit_and_is_idempotent(): void
     {
         [$booking, $client] = $this->heldBooking();
-        $this->settleSynthetic($booking);
+        $this->payDepositSynthetic($booking);
         Storage::fake('charter_private');
         $registry = app(EmptyLegContractTemplateRegistry::class);
         $template = $registry->createDraft($this->templateData('contract-test-'.Str::lower(Str::random(8))), $client->id);
@@ -142,14 +143,42 @@ class EmptyLegContractTest extends TestCase
         $this->assertSame(2, DB::table('empty_leg_contract_events')->where('empty_leg_booking_id', $booking->id)->count());
     }
 
-    private function settleSynthetic(EmptyLegBooking $booking): void
+    public function test_signature_start_requires_owned_booking_and_verified_test_configuration(): void
+    {
+        [$booking, $client] = $this->heldBooking();
+        $this->payDepositSynthetic($booking);
+        Storage::fake('charter_private');
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $template = $registry->createDraft($this->templateData('sign-test-'.Str::lower(Str::random(8))), $client->id);
+        $template = $registry->submit($template, $client->id);
+        $template = $registry->approve($template, $this->client()->id, 'legal-sign-fixture-001');
+        $registry->activate($template);
+        $this->withToken(TokenApi::issue($client));
+        $this->postJson($this->url($booking).'/generate', [], ['Idempotency-Key' => 'signature-contract-'.Str::random(12)])->assertCreated();
+
+        $docuSign = $this->createMock(DocuSignServicio::class);
+        $docuSign->method('estaConfiguradoParaTest')->willReturn(false);
+        $this->app->instance(DocuSignServicio::class, $docuSign);
+
+        $this->getJson($this->url($booking))->assertOk()->assertJsonPath('contract_state.actions.sign', false);
+        $this->postJson($this->url($booking).'/signature')->assertStatus(503);
+        $other = $this->client();
+        $this->withToken(TokenApi::issue($other));
+        $this->postJson($this->url($booking).'/signature')->assertNotFound();
+    }
+
+    private function payDepositSynthetic(EmptyLegBooking $booking): void
     {
         $booking->passengers()->create(['position' => 1, 'full_name' => 'Pasajero Sintético']);
-        $booking->forceFill(['status' => 'confirmed', 'financial_status' => 'paid', 'paid_minor' => $booking->total_minor, 'deposit_percent' => 100, 'deposit_minor' => $booking->total_minor, 'balance_minor' => 0])->save();
+        $deposit = (int) $booking->deposit_minor;
+        $booking->forceFill([
+            'status' => 'confirmed', 'financial_status' => 'partially_paid',
+            'paid_minor' => $deposit, 'balance_minor' => (int) $booking->total_minor - $deposit,
+        ])->save();
         $booking->paymentAttempts()->create([
-            'uuid' => (string) Str::uuid(), 'purpose' => 'full', 'status' => 'succeeded',
-            'currency' => $booking->currency, 'amount_requested_minor' => $booking->total_minor,
-            'amount_received_minor' => $booking->total_minor, 'amount_received_currency' => $booking->currency,
+            'uuid' => (string) Str::uuid(), 'purpose' => 'deposit', 'status' => 'succeeded',
+            'currency' => $booking->currency, 'amount_requested_minor' => $deposit,
+            'amount_received_minor' => $deposit, 'amount_received_currency' => $booking->currency,
             'idempotency_key_hash' => hash('sha256', 'contract-synthetic-'.$booking->id),
             'request_fingerprint' => hash('sha256', 'contract-synthetic-request-'.$booking->id),
             'stripe_idempotency_key' => 'empty-leg-contract-test-'.Str::random(20),

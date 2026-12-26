@@ -81,6 +81,10 @@ class EmptyLegRefundService
             return $refund->fresh(['attempt', 'booking']);
         }, 3);
         if (! $refund) {
+            $failed = EmptyLegRefund::query()->find($refundId);
+            if ($failed?->status->value === 'failed') {
+                app(EmptyLegCancellationService::class)->markRefundFailure((int) $failed->id, $failed->failure_code);
+            }
             return;
         }
 
@@ -117,6 +121,9 @@ class EmptyLegRefundService
                     ? Str::limit((string) ($exception->getStripeCode() ?: 'stripe_refund_failed'), 80, '')
                     : 'stripe_refund_failed';
                 $row->save();
+                if (! $uncertain) {
+                    app(EmptyLegCancellationService::class)->markRefundFailure((int) $row->id, $row->failure_code);
+                }
             }
         }
     }

@@ -19,6 +19,7 @@ return [
         'refund_requested' => ['title' => 'Refund requested', 'message' => 'A refund request for an Empty Leg booking is being processed.'],
         'refund_completed' => ['title' => 'Refund completed', 'message' => 'A refund for your Empty Leg booking has been verified.'],
         'refund_review_required' => ['title' => 'Refund needs review', 'message' => 'A refund for an Empty Leg booking needs financial review.'],
+        'cancellation_requested' => ['title' => 'Cancellation requested', 'message' => 'The cancellation request linked to the rejected contract was recorded. The refund requires authorization and Stripe confirmation.'],
         'financial_exception' => ['title' => 'Financial review required', 'message' => 'An Empty Leg financial operation needs administrative review.'],
         'reschedule_proposed' => ['title' => 'Schedule change proposed', 'message' => 'A schedule change was proposed for an Empty Leg booking. Review the proposal in the app.'],
         'reschedule_accepted' => ['title' => 'Schedule proposal accepted', 'message' => 'A schedule proposal was accepted. The operation remains subject to final authorization.'],

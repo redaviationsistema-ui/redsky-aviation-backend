@@ -51,7 +51,7 @@ class CharterTestFixtureConcurrencyA1Test extends TestCase
                         $identity = DB::connection('pgsql')->selectOne('select current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir');
                         if ($identity->db !== 'skygroup_a1_charter_test_fresh' || $identity->usr !== 'skygroup_a1_test'
                             || $identity->host !== '127.0.0.1' || (int) $identity->port !== 55433
-                            || $identity->data_dir !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data') {
+                            || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($identity->data_dir)) {
                             throw new \RuntimeException('Fixture worker connected outside PostgreSQL A1.');
                         }
                         file_put_contents($directory.'/ready-'.$index, '1');

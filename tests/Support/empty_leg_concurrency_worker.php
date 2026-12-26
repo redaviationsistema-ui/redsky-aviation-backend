@@ -16,8 +16,8 @@ use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
-use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\A1PreparedSchemaGuard;
+use Tests\Support\ConcurrentFakeEmptyLegPaymentGateway;
 use Tests\Support\TestDatabaseIsolationGuard;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
@@ -39,7 +39,7 @@ $tcpA1 = getenv('EMPTY_LEG_CONCURRENCY_TCP_A1') === '1';
 if (! $app->environment('testing') || $target->name !== $expectedDatabase
     || ($tcpA1 && ($target->name !== 'skygroup_a1_charter_test_fresh' || $target->user_name !== 'skygroup_a1_test'
         || $target->host !== '127.0.0.1' || (int) $target->port !== 55433
-        || $target->data_directory !== '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data' || $target->socket))
+        || ! A1PreparedSchemaGuard::isAuthorizedDataDirectory($target->data_directory) || $target->socket))
     || (! $tcpA1 && ! $target->socket)) {
     exit(2);
 }

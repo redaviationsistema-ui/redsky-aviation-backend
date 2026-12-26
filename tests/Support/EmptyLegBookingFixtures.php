@@ -5,6 +5,9 @@ namespace Tests\Support;
 use App\Modelos\Aeronave;
 use App\Modelos\Aeropuerto;
 use App\Modelos\EmptyLeg;
+use App\Modelos\EmptyLegBooking;
+use App\Modelos\EmptyLegTermsAcceptance;
+use App\Modelos\EmptyLegTermsVersion;
 use App\Modelos\Proveedor;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegService;
@@ -58,5 +61,31 @@ trait EmptyLegBookingFixtures
     protected function client(): Usuario
     {
         return Usuario::factory()->create(['role' => 'client']);
+    }
+
+    protected function acceptSyntheticTerms(EmptyLegBooking $booking): void
+    {
+        $version = EmptyLegTermsVersion::query()->firstOrCreate(
+            ['version' => 'a1-synthetic-terms-v1'],
+            [
+                'content' => 'SYNTHETIC A1 FIXTURE TERMS. Not approved and never shown as real customer terms.',
+                'content_sha256' => hash('sha256', 'SYNTHETIC A1 FIXTURE TERMS. Not approved and never shown as real customer terms.'),
+                'status' => 'active', 'approval_reference' => 'A1-FIXTURE-ONLY',
+                'approved_at' => now(), 'activated_at' => now(),
+            ],
+        );
+        EmptyLegTermsAcceptance::query()->firstOrCreate(
+            ['booking_id' => $booking->id, 'terms_version_id' => $version->id],
+            [
+                'uuid' => (string) \Illuminate\Support\Str::uuid(),
+                'user_id' => $booking->client_id,
+                'terms_sha256' => $version->content_sha256,
+                'accepted_at' => now('UTC'),
+                'acceptance_method' => 'a1_synthetic_fixture',
+                'idempotency_key_hash' => hash('sha256', 'a1-synthetic-terms-'.$booking->id),
+                'evidence' => ['synthetic_fixture' => true],
+                'created_at' => now('UTC'),
+            ],
+        );
     }
 }

@@ -46,7 +46,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'testing', [
                 'database' => 'production', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data',
+                'port' => 55433, 'data_directory' => $this->a1DataDirectory(),
             ]);
         });
     }
@@ -62,7 +62,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'testing', [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data',
+                'port' => 55433, 'data_directory' => $this->a1DataDirectory(),
             ]);
             $this->assertTrue(true);
         });
@@ -80,7 +80,7 @@ class A1PreparedSchemaGuardTest extends TestCase
                 ]],
             ], 'production', [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data',
+                'port' => 55433, 'data_directory' => $this->a1DataDirectory(),
             ]);
         });
     }
@@ -110,7 +110,7 @@ class A1PreparedSchemaGuardTest extends TestCase
             ];
             $identity = [
                 'database' => 'skygroup_a1_charter_test_fresh', 'user' => 'skygroup_a1_test', 'host' => '127.0.0.1',
-                'port' => 55433, 'data_directory' => '/Users/redaviation/Library/Application Support/UBERAVIONES/postgresql-a1-55433-red/data',
+                'port' => 55433, 'data_directory' => $this->a1DataDirectory(),
             ];
             if ($target === 'config') $config['connections']['pgsql'][$field] = $value;
             else $identity[$field] = $value;
@@ -151,5 +151,10 @@ class A1PreparedSchemaGuardTest extends TestCase
             putenv($previousPrepared === false ? 'A1_PGSQL_PREPARED_SCHEMA' : 'A1_PGSQL_PREPARED_SCHEMA='.$previousPrepared);
             putenv($previousIsolated === false ? 'A1_PGSQL_ISOLATED' : 'A1_PGSQL_ISOLATED='.$previousIsolated);
         }
+    }
+
+    private function a1DataDirectory(): string
+    {
+        return rtrim((string) getenv('HOME'), '/').'/Library/Application Support/UBERAVIONES/postgresql-a1-55433-test/data';
     }
 }

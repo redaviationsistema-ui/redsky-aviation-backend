@@ -237,6 +237,7 @@ class EmptyLegFinancialPhase6DTest extends TestCase
         $booking = EmptyLegBooking::query()->with('publication.emptyLeg.provider.user')->findOrFail($bookingId);
         $this->withToken($token)->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers',
             ['passengers' => [['full_name' => 'Test Passenger']]])->assertOk();
+        $this->acceptSyntheticTerms($booking);
         $this->withToken($token)->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-intents', ['purpose' => 'deposit'],
             ['Idempotency-Key' => 'phase6d-payment-'.Str::uuid()])->assertCreated();
         $attempt = EmptyLegPaymentAttempt::query()->where('booking_id', $bookingId)->firstOrFail();

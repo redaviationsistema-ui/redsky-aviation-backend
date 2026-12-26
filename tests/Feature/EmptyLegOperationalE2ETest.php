@@ -169,6 +169,7 @@ class EmptyLegOperationalE2ETest extends TestCase
             ->assertCreated()->json('booking.id');
         $booking = EmptyLegBooking::query()->findOrFail($bookingId);
         $this->putJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/passengers', ['passengers' => [['full_name' => 'Synthetic E2E Passenger']]])->assertOk();
+        $this->acceptSyntheticTerms($booking);
         $paymentId = $this->postJson('/api/v1/client/empty-leg-bookings/'.$bookingId.'/payment-intents', ['purpose' => 'deposit'], ['Idempotency-Key' => $key.'-deposit'])
             ->assertCreated()->json('payment.id');
         $attempt = EmptyLegPaymentAttempt::query()->where('uuid', $paymentId)->firstOrFail();
