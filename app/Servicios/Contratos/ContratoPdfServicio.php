@@ -28,20 +28,24 @@ class ContratoPdfServicio
     }
 
     /** Render an Empty Legs document into private storage without touching Charter contract paths. */
-    public function guardarEmptyLegContract(string $contractUuid, int $version, array $snapshot, bool $demo = false): array
+    public function guardarEmptyLegContract(string $contractUuid, int $version, array $snapshot, bool $demo = false, string $viewName = 'pdf.empty_leg_contract', string $scope = 'live'): array
     {
         $safeUuid = preg_replace('/[^A-Za-z0-9_-]/', '', $contractUuid) ?: throw new \InvalidArgumentException('Invalid Empty Legs contract identifier.');
         if ($version < 1) {
             throw new \InvalidArgumentException('Invalid Empty Legs contract document version.');
         }
+        if (! in_array($scope, ['test', 'live'], true)) {
+            throw new \InvalidArgumentException('Invalid Empty Legs financial scope.');
+        }
+        abort_unless(in_array($viewName, ['pdf.empty_leg_contract', 'pdf.empty_leg_contract_sky_group_draft'], true), 409, 'empty_leg_contract_view_not_allowed');
         $pdf = Pdf::setOption([
             'isRemoteEnabled' => false,
             'isHtml5ParserEnabled' => true,
             'defaultFont' => 'DejaVu Sans',
             'dpi' => 96,
-        ])->loadView('pdf.empty_leg_contract', ['snapshot' => $snapshot, 'documentVersion' => $version, 'demo' => $demo])->setPaper('a4');
+        ])->loadView($viewName, ['snapshot' => $snapshot, 'documentVersion' => $version, 'demo' => $demo])->setPaper('a4');
         $contents = $pdf->output();
-        $relativePath = sprintf('contracts/empty-legs/%s/v%d_%s.pdf', $safeUuid, $version, Str::uuid());
+        $relativePath = sprintf('contracts/empty-legs/%s/%s/v%d_%s.pdf', $scope, $safeUuid, $version, Str::uuid());
         $disk = Storage::disk('charter_private');
         if ($disk->exists($relativePath) || $disk->put($relativePath, $contents) !== true) {
             throw new \RuntimeException('No fue posible guardar el PDF Empty Legs en almacenamiento privado.');

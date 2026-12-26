@@ -19,6 +19,7 @@ use App\Servicios\EmptyLegs\EmptyLegRefundService;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\Support\FakeEmptyLegPaymentGateway;
@@ -559,6 +560,7 @@ class EmptyLegPaymentTest extends TestCase
 
     private function persistVerifiedContractSignature(EmptyLegBooking $booking, int $clientId): EmptyLegContract
     {
+        Storage::fake('charter_private');
         $contract = EmptyLegContract::query()->create([
             'empty_leg_booking_id' => $booking->id,
             'contract_uuid' => (string) Str::uuid(),
@@ -567,15 +569,22 @@ class EmptyLegPaymentTest extends TestCase
             'current_document_version' => 1,
             'signed_at' => now('UTC'),
         ]);
+        $snapshot = ['fixture' => true];
+        $signedPdf = "%PDF-1.7\nSynthetic signed contract\n%%EOF";
+        $signedPath = 'contracts/empty-legs/'.$contract->contract_uuid.'/v1/signed.pdf';
+        Storage::disk('charter_private')->put($signedPath, $signedPdf);
         EmptyLegContractDocument::query()->create([
             'contract_id' => $contract->id,
             'version' => 1,
             'template_version' => 'fixture-v1',
-            'snapshot' => ['fixture' => true],
+            'snapshot' => $snapshot,
+            'snapshot_sha256' => hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
             'signature_status' => 'signed',
             'docusign_envelope_id' => 'test-envelope-'.$contract->id,
             'signer_user_id' => $clientId,
             'signed_at' => now('UTC'),
+            'signed_pdf_private_path' => $signedPath,
+            'signed_pdf_sha256' => hash('sha256', $signedPdf),
         ]);
 
         return $contract;

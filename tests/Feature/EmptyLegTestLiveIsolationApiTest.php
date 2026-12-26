@@ -23,6 +23,7 @@ use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\Support\FakeEmptyLegPaymentGateway;
@@ -386,6 +387,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
 
     private function recordVerifiedContractSignature(int $bookingId, int $clientId, int $currentVersion = 1, int $signedVersion = 1): void
     {
+        Storage::fake('charter_private');
         $signedAt = now('UTC');
         $contract = EmptyLegContract::query()->create([
             'empty_leg_booking_id' => $bookingId,
@@ -397,18 +399,24 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
             'generated_at' => $signedAt,
             'signed_at' => $signedAt,
         ]);
+        $snapshot = ['fixture' => true];
+        $signedPdf = "%PDF-1.7\nA1 synthetic signed fixture\n%%EOF";
+        $signedPath = 'contracts/empty-legs/'.$contract->contract_uuid.'/v'.$signedVersion.'/signed.pdf';
+        Storage::disk('charter_private')->put($signedPath, $signedPdf);
         EmptyLegContractDocument::query()->create([
             'contract_id' => $contract->id,
             'version' => $signedVersion,
             'template_version' => 'a1-approved-fixture-v1',
-            'snapshot' => ['fixture' => true],
-            'snapshot_sha256' => hash('sha256', 'a1-contract-fixture-'.$bookingId.'-'.$signedVersion),
+            'snapshot' => $snapshot,
+            'snapshot_sha256' => hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
             'docusign_envelope_id' => 'a1-test-envelope-'.Str::lower(Str::random(24)),
             'signature_status' => 'completed',
             'signer_user_id' => $clientId,
             'generated_at' => $signedAt,
             'sent_for_signature_at' => $signedAt,
             'signed_at' => $signedAt,
+            'signed_pdf_private_path' => $signedPath,
+            'signed_pdf_sha256' => hash('sha256', $signedPdf),
         ]);
     }
 
@@ -521,6 +529,60 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
         $this->assertDatabaseHas('empty_leg_payment_attempts', ['id' => $attempt->id,
             'stripe_mode' => 'test', 'financial_scope' => 'test', 'amount_received_minor' => 0]);
         $this->assertDatabaseHas('empty_leg_bookings', ['id' => $bookingId, 'is_test' => true, 'paid_minor' => 0]);
+    }
+
+    public function test_empty_leg_docusign_webhooks_reject_cross_scope_and_charter_route_rejects_empty_leg_envelopes(): void
+    {
+        $test = $this->publishedTest();
+        $client = $this->client();
+        $this->authorizeClient($client);
+        $this->withToken(TokenApi::issue($client));
+        $bookingId = (int) $this->postJson('/api/v1/client/empty-legs/'.$test->id.'/bookings', ['quantity' => 1],
+            ['Idempotency-Key' => 'docusign-isolation-booking-'.Str::uuid()])->assertCreated()->json('booking.id');
+        $booking = \App\Modelos\EmptyLegBooking::query()->findOrFail($bookingId);
+        $snapshot = ['signature' => ['required_roles' => ['client'], 'signers' => [
+            ['role' => 'client', 'recipient_id' => '1', 'routing_order' => '1'],
+        ]]];
+        $contract = EmptyLegContract::query()->create([
+            'empty_leg_booking_id' => $bookingId, 'contract_uuid' => (string) Str::uuid(), 'status' => 'sent_for_signature',
+            'template_version' => 'a1-docusign-isolation-v1', 'current_document_version' => 1, 'snapshot' => $snapshot,
+            'sent_for_signature_at' => now(),
+        ]);
+        $document = EmptyLegContractDocument::query()->create([
+            'contract_id' => $contract->id, 'version' => 1, 'template_version' => $contract->template_version,
+            'snapshot' => $snapshot, 'snapshot_sha256' => hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
+            'docusign_envelope_id' => 'a1-empty-leg-envelope-'.Str::lower(Str::random(20)), 'signer_user_id' => $client->id,
+            'signature_status' => 'sent',
+        ]);
+        $payload = ['data' => ['envelopeId' => $document->docusign_envelope_id, 'status' => 'sent', 'accountId' => 'test-account']];
+        config()->set('services.empty_leg_docusign.test.webhook_secret', 'test-hmac-secret');
+        config()->set('services.empty_leg_docusign.test.account_id', 'test-account');
+        config()->set('services.empty_leg_docusign.live.webhook_secret', 'live-hmac-secret');
+        config()->set('services.empty_leg_docusign.live.account_id', 'live-account');
+
+        $json = json_encode($payload, JSON_THROW_ON_ERROR);
+        $liveSignature = base64_encode(hash_hmac('sha256', $json, 'live-hmac-secret', true));
+        $this->call('POST', '/api/v1/empty-legs/docusign/live/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_1' => $liveSignature,
+        ], $json)->assertStatus(409)->assertJsonPath('code', 'EMPTY_LEG_DOCUSIGN_SCOPE_MISMATCH');
+        $this->assertSame('sent_for_signature', $contract->fresh()->status);
+        $this->assertSame('sent', $document->fresh()->signature_status);
+
+        $wrongAccountPayload = ['data' => [...$payload['data'], 'accountId' => 'different-test-account']];
+        $wrongAccountJson = json_encode($wrongAccountPayload, JSON_THROW_ON_ERROR);
+        $testSignature = base64_encode(hash_hmac('sha256', $wrongAccountJson, 'test-hmac-secret', true));
+        $this->call('POST', '/api/v1/empty-legs/docusign/test/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_1' => $testSignature,
+        ], $wrongAccountJson)->assertStatus(409)->assertJsonPath('code', 'EMPTY_LEG_DOCUSIGN_ACCOUNT_MISMATCH');
+        $this->assertSame('sent', $document->fresh()->signature_status);
+
+        config()->set('services.docusign.webhook_secret', 'charter-hmac-secret');
+        $charterSignature = base64_encode(hash_hmac('sha256', $json, 'charter-hmac-secret', true));
+        $this->call('POST', '/api/v1/public/docusign/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_DOCUSIGN_SIGNATURE_1' => $charterSignature,
+        ], $json)->assertStatus(409)->assertJsonPath('code', 'EMPTY_LEG_DOCUSIGN_WRONG_WEBHOOK');
+        $this->assertSame('sent_for_signature', $contract->fresh()->status);
+        $this->assertTrue((bool) $booking->fresh()->is_test);
     }
 
     public function test_test_webhook_cannot_settle_a_live_attempt(): void

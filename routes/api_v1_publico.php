@@ -37,6 +37,12 @@ Route::prefix('public')->group(function () {
     Route::post('/docusign/webhook', [DocuSignWebhookControlador::class, 'handle']);
 });
 
+// Empty Legs DocuSign Connect endpoints use independent HMAC secrets and persisted booking scope.
+Route::post('/empty-legs/docusign/test/webhook', [DocuSignWebhookControlador::class, 'emptyLegWebhook'])
+    ->defaults('scope', 'test');
+Route::post('/empty-legs/docusign/live/webhook', [DocuSignWebhookControlador::class, 'emptyLegWebhook'])
+    ->defaults('scope', 'live');
+
 Route::get('/airports/search', AeropuertoBusquedaControlador::class);
 Route::post('/crew/register', [AutenticacionControlador::class, 'registerCrew']);
 Route::post('/provider/register', [AutenticacionControlador::class, 'register']);

@@ -11,6 +11,8 @@ use App\Modelos\EmptyLegPaymentAttempt;
 use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractDocument;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use App\Servicios\EmptyLegs\EmptyLegContractSignatoryResolver;
+use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
@@ -50,6 +52,10 @@ class EmptyLegContractAdminApiTest extends TestCase
             ->assertJsonPath('templates.data.0.contractual_available', false)
             ->assertJsonPath('templates.data.0.mode_compatibility.test.template_available', false)
             ->assertJsonPath('templates.data.0.mode_compatibility.live.docusign_signing_available', false)
+            ->assertJsonPath('templates.data.0.docusign_profiles.test.enabled', false)
+            ->assertJsonPath('templates.data.0.docusign_profiles.test.connectivity', 'not_checked')
+            ->assertJsonPath('templates.data.0.docusign_profiles.live.enabled', false)
+            ->assertJsonMissingPath('templates.data.0.docusign_profiles.test.account_id')
             ->assertJsonPath('templates.data.0.actions.submit', true)
             ->assertJsonPath('templates.data.0.actions.edit', false);
         $this->withToken($token)->getJson('/api/v1/admin/empty-legs/contract-templates/'.$templateId)
@@ -61,6 +67,137 @@ class EmptyLegContractAdminApiTest extends TestCase
             ->assertJsonStructure(['summary' => ['eligible_reservations_without_contract', 'reservations_pending_settlement', 'contracts_total']]);
         $this->withToken($token)->getJson('/api/v1/admin/empty-leg-contracts/summary')->assertOk()
             ->assertJsonStructure(['summary' => ['contracts_total']]);
+    }
+
+    public function test_sky_group_draft_preview_renders_pdf_without_creating_a_customer_contract(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $representative = Usuario::factory()->create(['role' => 'admin', 'status' => 'active', 'email_verified_at' => now()]);
+        $token = TokenApi::issue($admin);
+        $contractsBefore = DB::table('empty_leg_contracts')->count();
+        $documentsBefore = DB::table('empty_leg_contract_documents')->count();
+        $created = $this->withToken($token)->postJson('/api/v1/admin/empty-leg-contract-templates', [
+            'version' => 'sky-preview-'.Str::lower(Str::random(10)),
+            'design' => 'sky_group_llc_executive',
+            'company_snapshot' => [
+                'legal_name' => 'SKY GROUP LLC', 'identification' => 'TEST ONLY', 'contact' => 'preview@example.test',
+                'authorized_representative_user_id' => $representative->id,
+                'signature_order' => 'representative_first',
+                'authorized_representative_authority_confirmed' => true,
+                'authorized_representative_authority_reference' => 'PODER-TEST-2026',
+            ],
+            'legal_sections' => [['title' => 'Fixture clause', 'body' => 'Synthetic fixture content only for the draft preview test.']],
+        ])->assertCreated()->assertJsonPath('template.status', 'draft');
+
+        $templateId = (int) $created->json('template.id');
+        $preview = $this->withToken($token)->get('/api/v1/admin/empty-leg-contract-templates/'.$templateId.'/preview');
+        $preview->assertOk()->assertHeader('content-type', 'application/pdf');
+        $this->assertStringStartsWith('%PDF-', $preview->getContent());
+        $this->assertSame('draft', EmptyLegContractTemplate::query()->findOrFail($templateId)->status);
+        $this->assertSame($contractsBefore, DB::table('empty_leg_contracts')->count());
+        $this->assertSame($documentsBefore, DB::table('empty_leg_contract_documents')->count());
+    }
+
+    public function test_sky_group_signers_resolve_from_the_template_and_booking_without_fixed_email_values(): void
+    {
+        $client = Usuario::factory()->create(['role' => 'client', 'email' => 'dynamic-client@example.test']);
+        $representative = Usuario::factory()->create([
+            'role' => 'admin', 'status' => 'active', 'email' => 'dynamic-representative@example.test', 'email_verified_at' => now(),
+        ]);
+        $booking = new EmptyLegBooking();
+        $booking->setRelation('client', $client);
+        $template = new EmptyLegContractTemplate([
+            'view_name' => 'pdf.empty_leg_contract_sky_group_draft',
+            'company_snapshot' => [
+                'authorized_representative_user_id' => $representative->id,
+                'signature_order' => 'representative_first',
+                'authorized_representative_authority_confirmed' => true,
+                'authorized_representative_authority_reference' => 'AUTHORITY-TEST-2026',
+                'authorized_representative_authority_confirmed_by_user_id' => $representative->id,
+                'authorized_representative_authority_confirmed_at' => now()->toIso8601String(),
+            ],
+        ]);
+
+        $signatures = app(EmptyLegContractSignatoryResolver::class)->forBooking($booking, $template);
+
+        $this->assertSame(['representative', 'client'], $signatures['order']);
+        $this->assertSame($representative->email, $signatures['signers'][0]['email']);
+        $this->assertSame((int) $representative->id, $signatures['signers'][0]['user_id']);
+        $this->assertSame($client->email, $signatures['signers'][1]['email']);
+        $this->assertSame('/sig_empty_leg_representative/', $signatures['signers'][0]['anchor']);
+        $this->assertSame('/date_empty_leg_representative/', $signatures['signers'][0]['date_anchor']);
+    }
+
+    public function test_admin_can_review_representative_candidates_without_automatically_assigning_one(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $eligible = Usuario::factory()->create([
+            'name' => 'Representative Candidate TEST', 'role' => 'admin', 'status' => 'active', 'email_verified_at' => now(),
+        ]);
+        $ineligible = Usuario::factory()->create([
+            'name' => 'Inactive Candidate TEST', 'role' => 'admin', 'status' => 'blocked', 'email_verified_at' => null,
+        ]);
+        $templateCount = EmptyLegContractTemplate::query()->count();
+
+        $response = $this->withToken(TokenApi::issue($admin))
+            ->getJson('/api/v1/admin/empty-leg-contract-templates/signatory-candidates')
+            ->assertOk();
+        $candidates = collect($response->json('representative_candidates'))->keyBy('id');
+        $this->assertTrue($candidates[$eligible->id]['email_verified']);
+        $this->assertSame('active', $candidates[$eligible->id]['account_status']);
+        $this->assertFalse($candidates[$ineligible->id]['email_verified']);
+        $this->assertSame('blocked', $candidates[$ineligible->id]['account_status']);
+        $this->assertSame($templateCount, EmptyLegContractTemplate::query()->count());
+    }
+
+    public function test_sky_group_draft_requires_a_selected_representative_and_explicit_authority_review(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $version = 'sky-authority-required-'.Str::lower(Str::random(8));
+
+        $this->withToken(TokenApi::issue($admin))->postJson('/api/v1/admin/empty-leg-contract-templates', [
+            'version' => $version,
+            'design' => 'sky_group_llc_executive',
+            'company_snapshot' => ['legal_name' => 'SKY GROUP LLC', 'identification' => 'TEST ONLY', 'contact' => 'preview@example.test'],
+            'legal_sections' => [['title' => 'Fixture clause', 'body' => 'Synthetic fixture content only for authority validation.']],
+        ])->assertUnprocessable();
+
+        $this->assertFalse(EmptyLegContractTemplate::query()->where('version', $version)->exists());
+    }
+
+    public function test_sky_group_signer_resolution_fails_closed_when_representative_is_not_approved_in_template(): void
+    {
+        $template = new EmptyLegContractTemplate([
+            'view_name' => 'pdf.empty_leg_contract_sky_group_draft', 'company_snapshot' => [],
+        ]);
+
+        try {
+            app(EmptyLegContractSignatoryResolver::class)->representativeForTemplate($template);
+            $this->fail('A SKY GROUP template without a configured representative must not activate.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+    }
+
+    public function test_empty_leg_docusign_manifest_requires_two_distinct_roles_and_correct_anchor_pairs(): void
+    {
+        $manifest = [
+            ['role' => 'representative', 'recipient_id' => '2', 'routing_order' => '2', 'user_id' => 91, 'name' => 'Rep TEST',
+                'email' => 'rep@example.test', 'embedded' => false, 'anchor' => '/sig_empty_leg_representative/', 'date_anchor' => '/date_empty_leg_representative/'],
+            ['role' => 'client', 'recipient_id' => '1', 'routing_order' => '1', 'user_id' => 92, 'name' => 'Client TEST',
+                'email' => 'client@example.test', 'embedded' => true, 'anchor' => '/sig_empty_leg_client/', 'date_anchor' => '/date_empty_leg_client/'],
+        ];
+        $service = app(DocuSignServicio::class);
+
+        $this->assertSame($manifest, $service->validarManifestFirmantesEmptyLegs($manifest));
+        $invalid = $manifest;
+        $invalid[0]['date_anchor'] = '/date_empty_leg_client/';
+        try {
+            $service->validarManifestFirmantesEmptyLegs($invalid);
+            $this->fail('A signer may not receive another role\'s signature date tab.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
     }
 
     public function test_contract_admin_routes_reject_non_admin_tokens_and_do_not_mutate_templates_on_read(): void

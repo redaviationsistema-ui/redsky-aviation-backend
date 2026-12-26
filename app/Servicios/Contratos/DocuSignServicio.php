@@ -7,6 +7,7 @@ use DocuSign\eSign\Client\ApiClient;
 use DocuSign\eSign\Client\ApiException;
 use DocuSign\eSign\Configuration;
 use DocuSign\eSign\Model\Document;
+use DocuSign\eSign\Model\DateSigned;
 use DocuSign\eSign\Model\EnvelopeDefinition;
 use DocuSign\eSign\Model\RecipientViewRequest;
 use DocuSign\eSign\Model\Recipients;
@@ -22,24 +23,45 @@ class DocuSignServicio
 {
     private ?ApiClient $apiClient = null;
 
+    public function __construct(private readonly string $configurationPath = 'services.docusign') {}
+
     public function estaConfigurado(): bool
     {
-        if (config('financial_environment.environment') === 'demo') {
+        if ($this->configurationPath === 'services.docusign' && config('financial_environment.environment') === 'demo') {
             return false;
         }
 
-        return $this->configurationDiagnostics()['ok'];
+        $diagnostics = $this->configurationDiagnostics();
+
+        return $diagnostics['ok'] && (! $this->isScopedProfile() || (bool) $this->setting('enabled', false));
     }
 
     /** Empty Legs may use only the DocuSign developer account. */
     public function estaConfiguradoParaTest(): bool
     {
-        $apiHost = strtolower((string) parse_url((string) config('services.docusign.base_path'), PHP_URL_HOST));
-        $oauthHost = strtolower(trim((string) config('services.docusign.oauth_base_path')));
+        $apiHost = strtolower((string) parse_url((string) $this->setting('base_path'), PHP_URL_HOST));
+        $oauthHost = strtolower(trim((string) $this->setting('oauth_base_path')));
 
         return $this->estaConfigurado()
             && $apiHost === 'demo.docusign.net'
             && $oauthHost === 'account-d.docusign.com';
+    }
+
+    public function estaConfiguradoParaLive(): bool
+    {
+        $apiHost = strtolower((string) parse_url((string) $this->setting('base_path'), PHP_URL_HOST));
+        $oauthHost = strtolower(trim((string) $this->setting('oauth_base_path')));
+
+        return $this->isScopedProfile()
+            && $this->estaConfigurado()
+            && $apiHost !== ''
+            && ! str_contains($apiHost, 'demo')
+            && $oauthHost === 'account.docusign.com';
+    }
+
+    public function withConfigurationPath(string $configurationPath): self
+    {
+        return new self($configurationPath);
     }
 
     public function configurationDiagnostics(): array
@@ -51,11 +73,11 @@ class DocuSignServicio
             : $this->validatePrivateKey($privateKey);
 
         $checks = [
-            'integration_key' => filled(config('services.docusign.integration_key')),
-            'user_id' => filled(config('services.docusign.user_id')),
-            'account_id' => filled(config('services.docusign.account_id')),
-            'base_path' => filled(config('services.docusign.base_path')),
-            'oauth_base_path' => filled(config('services.docusign.oauth_base_path')),
+            'integration_key' => filled($this->setting('integration_key')),
+            'user_id' => filled($this->setting('user_id')),
+            'account_id' => filled($this->setting('account_id')),
+            'base_path' => filled($this->setting('base_path')),
+            'oauth_base_path' => filled($this->setting('oauth_base_path')),
             'private_key' => $privateKey !== null && $privateKeyValidationError === null,
         ];
 
@@ -65,7 +87,7 @@ class DocuSignServicio
             ->values()
             ->all();
 
-        return [
+        $result = [
             'ok' => empty($missing),
             'checks' => $checks,
             'missing' => $missing,
@@ -74,34 +96,44 @@ class DocuSignServicio
             'private_key_path_exists' => ($path = $this->resolvePrivateKeyPath()) !== '' && is_file($path),
             'private_key_valid' => $privateKey !== null && $privateKeyValidationError === null,
             'private_key_error' => $privateKeyValidationError,
-            'base_path' => (string) config('services.docusign.base_path'),
-            'oauth_base_path' => (string) config('services.docusign.oauth_base_path'),
-            'frontend_url' => (string) config('services.docusign.frontend_url'),
-            'return_path' => (string) config('services.docusign.return_path'),
+            'base_path' => (string) $this->setting('base_path'),
+            'oauth_base_path' => (string) $this->setting('oauth_base_path'),
+            'frontend_url' => (string) $this->setting('frontend_url'),
+            'return_path' => (string) $this->setting('return_path'),
         ];
+        if ($this->isScopedProfile()) {
+            $result['enabled'] = (bool) $this->setting('enabled', false);
+            $result['webhook_configured'] = filled($this->setting('webhook_secret'));
+            $result['environment_compatible'] = $this->profileEnvironmentCompatible();
+        }
+
+        return $result;
     }
 
     public function buildConfigurationErrorMessage(): string
     {
         $diagnostics = $this->configurationDiagnostics();
 
-        if ($diagnostics['ok']) {
+        if ($diagnostics['ok'] && ($diagnostics['enabled'] ?? true) && ($diagnostics['environment_compatible'] ?? true)) {
             return 'DocuSign esta configurado correctamente.';
         }
 
+        $prefix = $this->configurationPath === 'services.docusign' ? 'DOCUSIGN' : strtoupper(str_replace('.', '_', str_replace('services.', '', $this->configurationPath)));
         $labels = [
-            'integration_key' => 'DOCUSIGN_INTEGRATION_KEY',
-            'user_id' => 'DOCUSIGN_USER_ID',
-            'account_id' => 'DOCUSIGN_ACCOUNT_ID',
-            'base_path' => 'DOCUSIGN_BASE_PATH',
-            'oauth_base_path' => 'DOCUSIGN_OAUTH_BASE_PATH',
-            'private_key' => 'DOCUSIGN_PRIVATE_KEY o DOCUSIGN_PRIVATE_KEY_PATH',
+            'integration_key' => $prefix.'_INTEGRATION_KEY',
+            'user_id' => $prefix.'_USER_ID',
+            'account_id' => $prefix.'_ACCOUNT_ID',
+            'base_path' => $prefix.'_BASE_PATH',
+            'oauth_base_path' => $prefix.'_OAUTH_BASE_PATH',
+            'private_key' => $prefix.'_PRIVATE_KEY o '.$prefix.'_PRIVATE_KEY_PATH',
         ];
 
         $missing = array_map(
             fn (string $key) => $labels[$key] ?? $key,
             $diagnostics['missing']
         );
+        if (! ($diagnostics['enabled'] ?? true)) $missing[] = $prefix.'_ENABLED=false';
+        if (! ($diagnostics['environment_compatible'] ?? true)) $missing[] = $prefix.'_HOST_ENVIRONMENT_MISMATCH';
 
         $message = 'DocuSign no esta configurado correctamente. Faltan o son invalidos: '.implode(', ', $missing).'.';
 
@@ -235,12 +267,83 @@ class DocuSignServicio
         return (string) $result->getEnvelopeId();
     }
 
+    /** Empty Legs only: recipient identities and order come from a locked contract snapshot. */
+    public function crearEnvelopeEmptyLegs(string $pdfAbsolutePath, array $signers, ?string $transactionId, string $documentName): string
+    {
+        abort_unless(is_file($pdfAbsolutePath) && str_starts_with((string) file_get_contents($pdfAbsolutePath), '%PDF-'), 409, 'empty_leg_pdf_invalid');
+        $signers = $this->validarManifestFirmantesEmptyLegs($signers);
+
+        $document = new Document([
+            'document_base64' => base64_encode((string) file_get_contents($pdfAbsolutePath)),
+            'name' => $documentName,
+            'file_extension' => 'pdf',
+            'document_id' => '1',
+        ]);
+        $recipients = [];
+        foreach ($signers as $signerData) {
+            $recipientId = (string) ($signerData['recipient_id'] ?? '');
+            $role = (string) ($signerData['role'] ?? '');
+            $signHere = new SignHere([
+                'document_id' => '1', 'recipient_id' => $recipientId,
+                'anchor_string' => (string) ($signerData['anchor'] ?? ''), 'anchor_units' => 'pixels',
+                'anchor_x_offset' => '0', 'anchor_y_offset' => '0',
+            ]);
+            $dateSigned = new DateSigned([
+                'document_id' => '1', 'recipient_id' => $recipientId,
+                'anchor_string' => (string) ($signerData['date_anchor'] ?? ''), 'anchor_units' => 'pixels',
+                'anchor_x_offset' => '0', 'anchor_y_offset' => '0',
+            ]);
+            $signer = new Signer([
+                'email' => (string) $signerData['email'], 'name' => (string) $signerData['name'],
+                'recipient_id' => $recipientId, 'routing_order' => (string) ($signerData['routing_order'] ?? $recipientId),
+                'client_user_id' => ($signerData['embedded'] ?? false) ? (string) $signerData['user_id'] : null,
+                'tabs' => new Tabs(['sign_here_tabs' => [$signHere], 'date_signed_tabs' => [$dateSigned]]),
+            ]);
+            $recipients[] = $signer;
+        }
+
+        $envelope = new EnvelopeDefinition([
+            'email_subject' => 'Firma de contrato Empty Legs · SKY GROUP LLC',
+            'documents' => [$document],
+            'recipients' => new Recipients(['signers' => $recipients]),
+            'status' => 'sent', 'transaction_id' => $transactionId,
+        ]);
+        $result = (new EnvelopesApi($this->getApiClient()))->createEnvelope($this->accountId(), $envelope);
+
+        return (string) $result->getEnvelopeId();
+    }
+
+    /** Pure validation used before any DocuSign call and by isolated tests. */
+    public function validarManifestFirmantesEmptyLegs(array $signers): array
+    {
+        abort_unless(count($signers) === 2, 409, 'empty_leg_signer_manifest_invalid');
+        $roles = array_column($signers, 'role');
+        sort($roles);
+        $recipientIds = array_map(fn ($signer) => (string) ($signer['recipient_id'] ?? ''), $signers);
+        $orders = array_map(fn ($signer) => (string) ($signer['routing_order'] ?? ''), $signers);
+        sort($recipientIds); sort($orders);
+        abort_unless($roles === ['client', 'representative'] && $recipientIds === ['1', '2'] && $orders === ['1', '2'], 409, 'empty_leg_signer_manifest_invalid');
+        foreach ($signers as $signer) {
+            $role = (string) ($signer['role'] ?? '');
+            $anchor = $role === 'client' ? '/sig_empty_leg_client/' : '/sig_empty_leg_representative/';
+            $dateAnchor = $role === 'client' ? '/date_empty_leg_client/' : '/date_empty_leg_representative/';
+            abort_unless(in_array((string) ($signer['recipient_id'] ?? ''), ['1', '2'], true)
+                && filled($signer['name'] ?? null) && filter_var($signer['email'] ?? null, FILTER_VALIDATE_EMAIL)
+                && (int) ($signer['user_id'] ?? 0) > 0
+                && ($signer['anchor'] ?? null) === $anchor && ($signer['date_anchor'] ?? null) === $dateAnchor
+                && (bool) ($signer['embedded'] ?? false) === ($role === 'client'), 409, 'empty_leg_signer_manifest_invalid');
+        }
+
+        return $signers;
+    }
+
     public function crearRecipientView(
         string $envelopeId,
         string $signerName,
         string $signerEmail,
         string $clientUserId,
-        string $returnUrl
+        string $returnUrl,
+        string $recipientId = '1'
     ): string {
         Log::info('DOCUSIGN 7 - Preparando recipient view', [
             'envelope_id' => $envelopeId,
@@ -257,7 +360,7 @@ class DocuSignServicio
             'email' => $signerEmail,
             'user_name' => $signerName,
             'client_user_id' => $clientUserId,
-            'recipient_id' => '1',
+            'recipient_id' => $recipientId,
         ]);
 
         $result = $envelopesApi->createRecipientView($this->accountId(), $envelopeId, $viewRequest);
@@ -311,6 +414,42 @@ class DocuSignServicio
         return $matchingSigner;
     }
 
+    /** Confirms the exact recipients frozen in the Empty Legs document snapshot. */
+    public function verificarEnvelopeEmptyLegsCompletado(string $envelopeId, array $expectedSigners): bool
+    {
+        $api = new EnvelopesApi($this->getApiClient());
+        if (Str::lower((string) $api->getEnvelope($this->accountId(), $envelopeId)->getStatus()) !== 'completed') return false;
+        $response = $api->listRecipients($this->accountId(), $envelopeId);
+        $actual = method_exists($response, 'getSigners') ? (array) $response->getSigners() : [];
+        if (count($actual) !== count($expectedSigners) || $actual === []) return false;
+        foreach ($expectedSigners as $expected) {
+            $match = null;
+            foreach ($actual as $recipient) {
+                if ((string) $recipient->getRecipientId() === (string) ($expected['recipient_id'] ?? '')) { $match = $recipient; break; }
+            }
+            if (! $match
+                || Str::lower(trim((string) $match->getEmail())) !== Str::lower(trim((string) ($expected['email'] ?? '')))
+                || Str::lower(trim((string) $match->getStatus())) !== 'completed'
+                || (($expected['embedded'] ?? false) && trim((string) $match->getClientUserId()) !== (string) ($expected['user_id'] ?? ''))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** @return array<int, array{recipient_id:string,status:string}> */
+    public function estadosDestinatariosEmptyLegs(string $envelopeId): array
+    {
+        $response = (new EnvelopesApi($this->getApiClient()))->listRecipients($this->accountId(), $envelopeId);
+        $signers = method_exists($response, 'getSigners') ? (array) $response->getSigners() : [];
+
+        return array_map(fn ($signer) => [
+            'recipient_id' => (string) $signer->getRecipientId(),
+            'status' => Str::lower(trim((string) $signer->getStatus())) ?: 'unknown',
+        ], $signers);
+    }
+
     public function descargarPdfCombinado(string $envelopeId): string
     {
         $apiClient = $this->getApiClient();
@@ -338,8 +477,8 @@ class DocuSignServicio
 
     public function construirReturnUrl(int $contractId, ?string $returnPath = null, array $query = []): string
     {
-        $frontendUrl = rtrim((string) config('services.docusign.frontend_url'), '/');
-        $path = $returnPath ?: (string) config('services.docusign.return_path', '/cliente/historial/');
+        $frontendUrl = rtrim((string) $this->setting('frontend_url'), '/');
+        $path = $returnPath ?: (string) $this->setting('return_path', '/cliente/historial/');
         $path = '/'.ltrim($path, '/');
 
         $queryString = http_build_query(array_filter([
@@ -353,7 +492,7 @@ class DocuSignServicio
 
     private function getApiClient(): ApiClient
     {
-        if (config('financial_environment.environment') === 'demo') {
+        if ($this->configurationPath === 'services.docusign' && config('financial_environment.environment') === 'demo') {
             throw new RuntimeException('DOCUSIGN_DISABLED_IN_FINANCIAL_DEMO');
         }
 
@@ -370,26 +509,26 @@ class DocuSignServicio
         }
 
         $config = new Configuration();
-        $config->setHost((string) config('services.docusign.base_path'));
-        $config->setCurlConnectTimeout((int) config('services.docusign.connect_timeout', 10));
-        $config->setCurlTimeout((int) config('services.docusign.request_timeout', 30));
+        $config->setHost((string) $this->setting('base_path'));
+        $config->setCurlConnectTimeout((int) $this->setting('connect_timeout', 10));
+        $config->setCurlTimeout((int) $this->setting('request_timeout', 30));
 
         $apiClient = new ApiClient($config);
-        $apiClient->getOAuth()->setOAuthBasePath((string) config('services.docusign.oauth_base_path'));
+        $apiClient->getOAuth()->setOAuthBasePath((string) $this->setting('oauth_base_path'));
 
         $privateKey = $this->resolvePrivateKeyContents();
 
         try {
             Log::info('DOCUSIGN 3 - Solicitando JWT', [
-                'base_path' => (string) config('services.docusign.base_path'),
-                'oauth_base_path' => (string) config('services.docusign.oauth_base_path'),
-                'connect_timeout' => (int) config('services.docusign.connect_timeout', 10),
-                'request_timeout' => (int) config('services.docusign.request_timeout', 30),
+                'base_path' => (string) $this->setting('base_path'),
+                'oauth_base_path' => (string) $this->setting('oauth_base_path'),
+                'connect_timeout' => (int) $this->setting('connect_timeout', 10),
+                'request_timeout' => (int) $this->setting('request_timeout', 30),
             ]);
 
             $response = $apiClient->requestJWTUserToken(
-                (string) config('services.docusign.integration_key'),
-                (string) config('services.docusign.user_id'),
+                (string) $this->setting('integration_key'),
+                (string) $this->setting('user_id'),
                 $privateKey,
                 ['signature', 'impersonation'],
                 3600
@@ -410,12 +549,47 @@ class DocuSignServicio
 
     private function accountId(): string
     {
-        return (string) config('services.docusign.account_id');
+        return (string) $this->setting('account_id');
+    }
+
+    private function isScopedProfile(): bool
+    {
+        return $this->configurationPath !== 'services.docusign';
+    }
+
+    private function setting(string $key, mixed $default = null): mixed
+    {
+        return config($this->configurationPath.'.'.$key, $default);
+    }
+
+    private function profileEnvironmentCompatible(): bool
+    {
+        if (! $this->isScopedProfile()) {
+            return true;
+        }
+
+        return str_ends_with($this->configurationPath, '.test')
+            ? $this->estaConfiguradoParaTestHost()
+            : $this->estaConfiguradoParaLiveHost();
+    }
+
+    private function estaConfiguradoParaTestHost(): bool
+    {
+        return strtolower((string) parse_url((string) $this->setting('base_path'), PHP_URL_HOST)) === 'demo.docusign.net'
+            && strtolower(trim((string) $this->setting('oauth_base_path'))) === 'account-d.docusign.com';
+    }
+
+    private function estaConfiguradoParaLiveHost(): bool
+    {
+        $host = strtolower((string) parse_url((string) $this->setting('base_path'), PHP_URL_HOST));
+
+        return $host !== '' && ! str_contains($host, 'demo')
+            && strtolower(trim((string) $this->setting('oauth_base_path'))) === 'account.docusign.com';
     }
 
     private function resolvePrivateKeyPath(): string
     {
-        $path = (string) config('services.docusign.private_key_path');
+        $path = (string) $this->setting('private_key_path');
 
         if ($path === '') {
             return '';
@@ -431,7 +605,7 @@ class DocuSignServicio
 
     private function privateKeySource(): string
     {
-        $inlineKey = $this->sanitizeInlinePrivateKey((string) config('services.docusign.private_key', ''));
+        $inlineKey = $this->sanitizeInlinePrivateKey((string) $this->setting('private_key', ''));
         $path = $this->resolvePrivateKeyPath();
         $fileContents = $path !== '' && is_file($path) ? (string) file_get_contents($path) : null;
         $fileIsValid = is_string($fileContents) && $this->validatePrivateKey($this->normalizePrivateKeyContents($fileContents)) === null;
@@ -461,7 +635,7 @@ class DocuSignServicio
 
     private function resolvePrivateKeyContents(bool $throwIfMissing = true): ?string
     {
-        $inlineKey = $this->sanitizeInlinePrivateKey((string) config('services.docusign.private_key', ''));
+        $inlineKey = $this->sanitizeInlinePrivateKey((string) $this->setting('private_key', ''));
 
         if ($inlineKey !== '') {
             $normalizedInlineKey = $this->normalizePrivateKeyContents(
@@ -541,7 +715,7 @@ class DocuSignServicio
 
     private function detectInvalidPrivateKeyError(): ?string
     {
-        $inlineKey = $this->sanitizeInlinePrivateKey((string) config('services.docusign.private_key', ''));
+        $inlineKey = $this->sanitizeInlinePrivateKey((string) $this->setting('private_key', ''));
 
         if ($inlineKey !== '') {
             return $this->validatePrivateKey(

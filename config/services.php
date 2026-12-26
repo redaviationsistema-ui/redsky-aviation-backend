@@ -85,4 +85,41 @@ return [
         'webhook_secret' => env('DOCUSIGN_WEBHOOK_SECRET'),
     ],
 
+    // Empty Legs owns independent DocuSign accounts and webhook secrets.
+    // These profiles fail closed until explicitly enabled and fully configured.
+    'empty_leg_docusign' => [
+        'test' => [
+            'enabled' => (bool) env('EMPTY_LEG_DOCUSIGN_TEST_ENABLED', false),
+            'integration_key' => env('EMPTY_LEG_DOCUSIGN_TEST_INTEGRATION_KEY'),
+            'user_id' => env('EMPTY_LEG_DOCUSIGN_TEST_USER_ID'),
+            'account_id' => env('EMPTY_LEG_DOCUSIGN_TEST_ACCOUNT_ID'),
+            'base_path' => env('EMPTY_LEG_DOCUSIGN_TEST_BASE_PATH', 'https://demo.docusign.net/restapi'),
+            'oauth_base_path' => env('EMPTY_LEG_DOCUSIGN_TEST_OAUTH_BASE_PATH', 'account-d.docusign.com'),
+            'connect_timeout' => (int) env('EMPTY_LEG_DOCUSIGN_TEST_CONNECT_TIMEOUT', 10),
+            'request_timeout' => (int) env('EMPTY_LEG_DOCUSIGN_TEST_REQUEST_TIMEOUT', 30),
+            'private_key' => env('EMPTY_LEG_DOCUSIGN_TEST_PRIVATE_KEY'),
+            'private_key_path' => env('EMPTY_LEG_DOCUSIGN_TEST_PRIVATE_KEY_PATH', 'storage/app/docusign/empty-legs/test-private.key'),
+            'frontend_url' => env('EMPTY_LEG_DOCUSIGN_TEST_FRONTEND_URL', env('APP_FRONTEND_URL', env('FRONTEND_URL', 'http://localhost:5173'))),
+            'backend_url' => env('EMPTY_LEG_DOCUSIGN_TEST_BACKEND_URL', env('APP_BACKEND_URL', env('APP_URL', 'http://localhost:8000'))),
+            'return_path' => env('EMPTY_LEG_DOCUSIGN_TEST_RETURN_PATH', '/cliente/empty-legs/contratos'),
+            'webhook_secret' => env('EMPTY_LEG_DOCUSIGN_TEST_WEBHOOK_SECRET'),
+        ],
+        'live' => [
+            'enabled' => (bool) env('EMPTY_LEG_DOCUSIGN_LIVE_ENABLED', false),
+            'integration_key' => env('EMPTY_LEG_DOCUSIGN_LIVE_INTEGRATION_KEY'),
+            'user_id' => env('EMPTY_LEG_DOCUSIGN_LIVE_USER_ID'),
+            'account_id' => env('EMPTY_LEG_DOCUSIGN_LIVE_ACCOUNT_ID'),
+            'base_path' => env('EMPTY_LEG_DOCUSIGN_LIVE_BASE_PATH'),
+            'oauth_base_path' => env('EMPTY_LEG_DOCUSIGN_LIVE_OAUTH_BASE_PATH', 'account.docusign.com'),
+            'connect_timeout' => (int) env('EMPTY_LEG_DOCUSIGN_LIVE_CONNECT_TIMEOUT', 10),
+            'request_timeout' => (int) env('EMPTY_LEG_DOCUSIGN_LIVE_REQUEST_TIMEOUT', 30),
+            'private_key' => env('EMPTY_LEG_DOCUSIGN_LIVE_PRIVATE_KEY'),
+            'private_key_path' => env('EMPTY_LEG_DOCUSIGN_LIVE_PRIVATE_KEY_PATH', 'storage/app/docusign/empty-legs/live-private.key'),
+            'frontend_url' => env('EMPTY_LEG_DOCUSIGN_LIVE_FRONTEND_URL', env('APP_FRONTEND_URL', env('FRONTEND_URL', 'http://localhost:5173'))),
+            'backend_url' => env('EMPTY_LEG_DOCUSIGN_LIVE_BACKEND_URL', env('APP_BACKEND_URL', env('APP_URL', 'http://localhost:8000'))),
+            'return_path' => env('EMPTY_LEG_DOCUSIGN_LIVE_RETURN_PATH', '/cliente/empty-legs/contratos'),
+            'webhook_secret' => env('EMPTY_LEG_DOCUSIGN_LIVE_WEBHOOK_SECRET'),
+        ],
+    ],
+
 ];

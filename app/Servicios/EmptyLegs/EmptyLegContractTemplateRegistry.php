@@ -15,26 +15,43 @@ class EmptyLegContractTemplateRegistry
             return null;
         }
 
-        return $this->integrityValid($template) ? $template : null;
+        if (! $this->integrityValid($template)) return null;
+        if ($template->view_name === 'pdf.empty_leg_contract_sky_group_draft'
+            && ! app(EmptyLegContractSignatoryResolver::class)->representativeConfigured($template)) return null;
+
+        return $template;
     }
 
     public function createDraft(array $data, int $actorId): EmptyLegContractTemplate
     {
+        $viewName = ($data['design'] ?? null) === 'sky_group_llc_executive'
+            ? 'pdf.empty_leg_contract_sky_group_draft'
+            : 'pdf.empty_leg_contract';
+        $isSkyGroupDraft = $viewName === 'pdf.empty_leg_contract_sky_group_draft';
         Validator::make($data, [
             'version' => ['required', 'string', 'max:80', 'regex:/^[A-Za-z0-9._-]+$/'],
+            'design' => ['sometimes', 'in:default,sky_group_llc_executive'],
             'company_snapshot' => ['required', 'array'],
             'company_snapshot.legal_name' => ['required', 'string', 'max:200'],
             'company_snapshot.identification' => ['required', 'string', 'max:120'],
             'company_snapshot.contact' => ['required', 'string', 'max:300'],
+            'company_snapshot.authorized_representative_user_id' => [$isSkyGroupDraft ? 'required' : 'nullable', 'integer', 'exists:users,id'],
+            'company_snapshot.signature_order' => [$isSkyGroupDraft ? 'required' : 'nullable', 'in:client_first,representative_first'],
+            'company_snapshot.authorized_representative_authority_confirmed' => [$isSkyGroupDraft ? 'required' : 'sometimes', 'accepted'],
+            'company_snapshot.authorized_representative_authority_reference' => [$isSkyGroupDraft ? 'required' : 'sometimes', 'string', 'min:8', 'max:160'],
             'legal_sections' => ['required', 'array', 'min:1'],
             'legal_sections.*.title' => ['required', 'string', 'max:160'],
             'legal_sections.*.body' => ['required', 'string', 'min:20', 'max:12000'],
         ])->validate();
-        $path = resource_path('views/pdf/empty_leg_contract.blade.php');
+        if ($isSkyGroupDraft) {
+            $data['company_snapshot']['authorized_representative_authority_confirmed_by_user_id'] = $actorId;
+            $data['company_snapshot']['authorized_representative_authority_confirmed_at'] = now()->toIso8601String();
+        }
+        $path = resource_path('views/'.str_replace('.', '/', $viewName).'.blade.php');
         abort_unless(is_file($path), 500, 'empty_leg_contract_view_missing');
 
         return EmptyLegContractTemplate::query()->create([
-            'version' => $data['version'], 'status' => 'draft', 'view_name' => 'pdf.empty_leg_contract',
+            'version' => $data['version'], 'status' => 'draft', 'view_name' => $viewName,
             'view_sha256' => hash_file('sha256', $path), 'company_snapshot' => $data['company_snapshot'],
             'company_snapshot_sha256' => $this->canonicalHash($data['company_snapshot']),
             'legal_sections' => array_values($data['legal_sections']), 'created_by_user_id' => $actorId,
@@ -76,6 +93,9 @@ class EmptyLegContractTemplateRegistry
             $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
             abort_unless($locked->status === 'approved' && $locked->approved_at && $locked->approval_reference, 409, 'template_not_approved');
             abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');
+            if ($locked->view_name === 'pdf.empty_leg_contract_sky_group_draft') {
+                app(EmptyLegContractSignatoryResolver::class)->representativeForTemplate($locked);
+            }
             EmptyLegContractTemplate::query()->where('status', 'active')->lockForUpdate()->update(['status' => 'superseded', 'updated_at' => now()]);
             $locked->forceFill(['status' => 'active', 'activated_at' => now()])->save();
 

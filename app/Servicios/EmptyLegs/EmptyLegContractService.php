@@ -8,7 +8,6 @@ use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Servicios\Contratos\ContratoPdfServicio;
-use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -21,7 +20,8 @@ class EmptyLegContractService
     public function __construct(
         private readonly EmptyLegContractTemplateRegistry $templates,
         private readonly ContratoPdfServicio $pdf,
-        private readonly DocuSignServicio $docuSign,
+        private readonly EmptyLegDocuSignProfileResolver $docuSignProfiles,
+        private readonly EmptyLegContractSignatoryResolver $signatories = new EmptyLegContractSignatoryResolver(),
     ) {}
 
     public function approvedTemplateVersion(): ?string
@@ -104,10 +104,25 @@ class EmptyLegContractService
         }
         $signaturePending = $documentAvailable && ! $signedDocumentAvailable
             && ! in_array($document?->signature_status, ['completed', 'declined'], true);
-        $signingReasons = $signaturePending
-            ? [(bool) $booking->is_test ? 'test_signature_disabled' : (! $this->docuSign->estaConfiguradoParaTest() ? 'docusign_test_unavailable' : null)]
-            : [];
+        $signingUnavailableReason = $this->docuSignProfiles->unavailableReason($booking);
+        $signingReady = $signingUnavailableReason === null;
+        $signingReasons = $signaturePending ? [$signingUnavailableReason] : [];
         $signingReasons = array_values(array_filter($signingReasons));
+        $signerState = [];
+        if ($contract && $document) {
+            $latestSignerEvent = EmptyLegContractEvent::query()
+                ->where('contract_id', $contract->id)
+                ->whereIn('event', ['signature_status_updated', 'signature_verified', 'stale_signature_ignored'])
+                ->whereJsonContains('metadata->document_version', (int) $document->version)
+                ->latest('created_at')->first();
+            $signerState = (array) data_get($latestSignerEvent?->metadata, 'signers', []);
+            if ($signerState === []) {
+                $signerState = array_map(fn (array $signer): array => [
+                    'role' => $signer['role'], 'recipient_id' => (string) $signer['recipient_id'],
+                    'status' => $document->docusign_envelope_id ? 'sent' : 'not_started',
+                ], (array) data_get($document->snapshot, 'signature.signers', []));
+            }
+        }
 
         return [
             'booking_id' => (int) $booking->id,
@@ -119,13 +134,14 @@ class EmptyLegContractService
             'eligible' => $reasons === [],
             'generation_status' => $document ? ($document->failure_code ? 'failed' : ($documentAvailable ? 'available' : 'pending')) : 'not_started',
             'signature_status' => $document?->signature_status ?? 'not_started',
+            'signature_signers' => $signerState,
             'actions' => [
                 'generate' => $reasons === [] && ($contract === null || $contractStatus === 'generation_failed'),
                 'view_document' => $documentAvailable,
                 'download_signed_document' => $signedDocumentAvailable,
                 'sign' => $documentAvailable && ! $signedDocumentAvailable && ! (bool) $booking->is_test
                     && ! in_array($document?->signature_status, ['completed', 'declined'], true)
-                    && $this->docuSign->estaConfiguradoParaTest(),
+                    && $signingReady,
             ],
             'reasons' => $reasons,
             'signing_reasons' => $signingReasons,
@@ -187,7 +203,7 @@ class EmptyLegContractService
                 'idempotency_key_hash' => hash('sha256', $idempotencyKey), 'metadata' => ['document_version' => $version, 'template_version' => $template->version],
             ]);
 
-            return ['document_id' => $document->id, 'contract_id' => $contract->id, 'booking_id' => $booking->id, 'contract_uuid' => $contract->contract_uuid, 'version' => $version, 'snapshot' => $snapshot];
+            return ['document_id' => $document->id, 'contract_id' => $contract->id, 'booking_id' => $booking->id, 'contract_uuid' => $contract->contract_uuid, 'version' => $version, 'snapshot' => $snapshot, 'view_name' => $template->view_name, 'scope' => (bool) $booking->is_test ? 'test' : 'live'];
         }, 3);
 
         if (! empty($claim['blocked']) || ! empty($claim['in_progress'])) {
@@ -198,7 +214,7 @@ class EmptyLegContractService
         }
 
         try {
-            $stored = $this->pdf->guardarEmptyLegContract($claim['contract_uuid'], $claim['version'], $claim['snapshot']);
+            $stored = $this->pdf->guardarEmptyLegContract($claim['contract_uuid'], $claim['version'], $claim['snapshot'], false, $claim['view_name'], $claim['scope']);
             DB::transaction(function () use ($claim, $stored, $actorId, $idempotencyKey): void {
                 $document = EmptyLegContractDocument::query()->lockForUpdate()->findOrFail($claim['document_id']);
                 $contract = EmptyLegContract::query()->lockForUpdate()->findOrFail($claim['contract_id']);
@@ -346,6 +362,13 @@ class EmptyLegContractService
         $sum = (int) $succeeded->sum('amount_received_minor');
         $balance = max(0, (int) $booking->total_minor - $sum);
         $generatedAt = now('UTC');
+        $signature = $this->signatories->forBooking($booking, $template);
+        $company = (array) $template->company_snapshot;
+        $representative = collect($signature['signers'])->firstWhere('role', 'representative');
+        if ($representative) {
+            $company['signer_name'] = $representative['name'];
+            $company['signer_email'] = $representative['email'];
+        }
 
         return [
             'document' => [
@@ -354,8 +377,13 @@ class EmptyLegContractService
                 'template_version' => $template->version,
                 'generated_at' => $generatedAt->toIso8601String(),
                 'signature_anchor' => '/sig_empty_leg_client/',
+                'financial_scope' => (bool) $booking->is_test ? 'test' : 'live',
             ],
-            'company' => $template->company_snapshot,
+            'company' => $company,
+            'signature' => [
+                'required_roles' => $signature['order'],
+                'signers' => $signature['signers'],
+            ],
             'client' => [
                 'name' => (string) ($booking->client?->name ?? ''),
                 'email' => (string) ($booking->client?->email ?? ''),

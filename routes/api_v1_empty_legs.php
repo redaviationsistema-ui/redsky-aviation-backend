@@ -145,7 +145,9 @@ Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin
 });
 
 Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/signatory-candidates', [EmptyLegContractTemplateAdminControlador::class, 'signatoryCandidates']);
     Route::get('/', [EmptyLegContractAdminControlador::class, 'templates']);
+    Route::get('/{template}/preview', [EmptyLegContractAdminControlador::class, 'draftPreview'])->whereNumber('template');
     Route::get('/{template}/events', [EmptyLegContractAdminControlador::class, 'templateEvents'])->whereNumber('template');
     Route::get('/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');
     Route::post('/', [EmptyLegContractTemplateAdminControlador::class, 'store']);

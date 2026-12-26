@@ -3,12 +3,34 @@
 namespace App\Http\Controladores;
 
 use App\Modelos\EmptyLegContractTemplate;
+use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class EmptyLegContractTemplateAdminControlador extends ControladorBase
 {
     public function __construct(private readonly EmptyLegContractTemplateRegistry $templates) {}
+
+    public function signatoryCandidates(): JsonResponse
+    {
+        $candidates = Usuario::query()
+            ->where('role', Usuario::ROLE_ADMIN)
+            ->orderBy('name')
+            ->orderBy('id')
+            ->get(['id', 'name', 'email', 'role', 'status', 'email_verified_at'])
+            ->map(fn (Usuario $user): array => [
+                'id' => (int) $user->id,
+                'name' => (string) $user->name,
+                'role' => (string) $user->role,
+                'account_status' => (string) $user->status,
+                'email_verified' => $user->email_verified_at !== null,
+                'email_masked' => $this->maskEmail((string) $user->email),
+                'represented_party' => 'SKY GROUP LLC',
+            ])->values();
+
+        return $this->ok(['representative_candidates' => $candidates]);
+    }
 
     public function store(Request $request)
     {
@@ -49,6 +71,14 @@ class EmptyLegContractTemplateAdminControlador extends ControladorBase
         $this->writeAudit($request, 'empty_leg_contract_template_retired', 'empty_legs_contracts', context: ['entity' => 'empty_leg_contract_template', 'entity_id' => $template->id, 'result' => 'success', 'metadata' => ['version' => $template->version]]);
 
         return $this->ok(['template' => $this->summary($template)]);
+    }
+
+    private function maskEmail(string $email): string
+    {
+        [$local, $domain] = array_pad(explode('@', trim($email), 2), 2, '');
+        if ($local === '' || $domain === '') return 'Correo no disponible';
+        $visible = mb_substr($local, 0, 1);
+        return $visible.str_repeat('•', max(2, min(6, mb_strlen($local) - 1))).'@'.$domain;
     }
 
     private function summary(EmptyLegContractTemplate $template): array

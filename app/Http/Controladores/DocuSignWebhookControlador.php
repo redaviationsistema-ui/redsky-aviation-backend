@@ -7,6 +7,7 @@ use App\Servicios\Contratos\ContratoPdfServicio;
 use App\Servicios\Contratos\ContratoReservaServicio;
 use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\EmptyLegs\EmptyLegDocuSignService;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -48,21 +49,9 @@ class DocuSignWebhookControlador extends ControladorBase
             return response()->json(['success' => false, 'code' => 'INVALID_DOCUSIGN_EVENT'], 422);
         }
 
-        // Envelope ownership is resolved from Laravel's persisted document association,
-        // never from webhook metadata. Charter handling below remains unchanged.
+        // Empty Legs envelopes are only accepted on their profile-specific route.
         if (\App\Modelos\EmptyLegContractDocument::query()->where('docusign_envelope_id', $envelopeId)->exists()) {
-            try {
-                $result = app(EmptyLegDocuSignService::class)->handle($envelopeId, $docusignStatus, $payload);
-
-                return response()->json(['success' => true, 'received' => true, ...$result]);
-            } catch (Throwable $exception) {
-                Log::warning('No fue posible procesar el webhook DocuSign de Empty Legs.', [
-                    'envelope_id_hash' => hash('sha256', $envelopeId),
-                    'exception_class' => $exception::class,
-                ]);
-
-                return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_WEBHOOK_FAILED'], 409);
-            }
+            return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_WRONG_WEBHOOK'], 409);
         }
 
         $contract = ContratoReserva::query()
@@ -238,12 +227,60 @@ class DocuSignWebhookControlador extends ControladorBase
         }
     }
 
+    public function emptyLegWebhook(Request $request, string $scope)
+    {
+        abort_unless(in_array($scope, ['test', 'live'], true), 404);
+        $profiles = app(EmptyLegDocuSignProfileResolver::class);
+        $secret = $profiles->webhookSecret($scope);
+        $signature = trim((string) $request->header('X-DocuSign-Signature-1'));
+        $expected = $secret !== '' ? base64_encode(hash_hmac('sha256', $request->getContent(), $secret, true)) : '';
+        if ($secret === '' || $signature === '' || ! hash_equals($expected, $signature)) {
+            return response()->json(['success' => false, 'code' => 'INVALID_EMPTY_LEG_DOCUSIGN_WEBHOOK_SIGNATURE'], 401);
+        }
+
+        $payload = $request->all();
+        $envelopeId = $this->extractEnvelopeId($payload);
+        $status = $this->extractStatus($payload);
+        if ($envelopeId === '' || $status === '') {
+            return response()->json(['success' => false, 'code' => 'INVALID_DOCUSIGN_EVENT'], 422);
+        }
+
+        $document = \App\Modelos\EmptyLegContractDocument::query()
+            ->where('docusign_envelope_id', $envelopeId)
+            ->with('contract.booking')
+            ->first();
+        if (! $document || ! $document->contract?->booking) {
+            return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_ENVELOPE_UNKNOWN'], 404);
+        }
+        $persistedScope = (bool) $document->contract->booking->is_test ? 'test' : 'live';
+        if (! hash_equals($persistedScope, $scope)) {
+            return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_SCOPE_MISMATCH'], 409);
+        }
+        if (! $profiles->accountMatchesWebhook($scope, $payload)) {
+            return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_ACCOUNT_MISMATCH'], 409);
+        }
+        try {
+            $result = app(EmptyLegDocuSignService::class)->handle($envelopeId, $status, $payload, $scope);
+
+            return response()->json(['success' => true, 'received' => true, ...$result]);
+        } catch (Throwable $exception) {
+            Log::warning('No fue posible procesar el webhook DocuSign Empty Legs.', [
+                'scope' => $scope,
+                'envelope_id_hash' => hash('sha256', $envelopeId),
+                'exception_class' => $exception::class,
+            ]);
+
+            return response()->json(['success' => false, 'code' => 'EMPTY_LEG_DOCUSIGN_WEBHOOK_FAILED'], 409);
+        }
+    }
+
     private function extractEnvelopeId(array $payload): string
     {
         return (string) (
             data_get($payload, 'data.envelopeId')
             ?? data_get($payload, 'envelopeId')
             ?? data_get($payload, 'envelopeSummary.envelopeId')
+            ?? data_get($payload, 'EnvelopeID')
             ?? ''
         );
     }
@@ -254,6 +291,7 @@ class DocuSignWebhookControlador extends ControladorBase
             data_get($payload, 'data.status')
             ?? data_get($payload, 'status')
             ?? data_get($payload, 'envelopeSummary.status')
+            ?? data_get($payload, 'Status')
             ?? ''
         )));
 

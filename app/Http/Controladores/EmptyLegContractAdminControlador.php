@@ -7,22 +7,21 @@ use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Modelos\RegistroAuditoria;
-use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class EmptyLegContractAdminControlador extends ControladorBase
 {
-    private ?bool $docuSignTestConfigured = null;
-
     public function __construct(
         private readonly EmptyLegContractService $contracts,
         private readonly EmptyLegContractTemplateRegistry $templates,
@@ -49,6 +48,44 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $templates->through(fn (EmptyLegContractTemplate $template) => $this->templateSummary($template, $actorId));
 
         return $this->ok(['templates' => $templates, 'filters' => $filters]);
+    }
+
+    public function draftPreview(Request $request, int $template)
+    {
+        $record = $this->templateQuery()->findOrFail($template);
+        abort_unless($record->status === 'draft', 404);
+        abort_unless($record->view_name === 'pdf.empty_leg_contract_sky_group_draft', 404);
+        $snapshot = [
+            'document' => ['contract_code' => 'PREVIEW-SKY-GROUP', 'template_version' => $record->version],
+            'company' => $record->company_snapshot,
+            'client' => ['name' => 'Cliente TEST de demostración', 'email' => 'demo@example.test', 'phone' => 'No aplica'],
+            'provider' => ['legal_name' => 'Operador de demostración', 'permit' => 'Dato TEST no vinculante', 'address' => 'Domicilio de ejemplo'],
+            'booking' => ['folio' => 'DEMO-EMPTY-LEG', 'quantity' => 2],
+            'route' => [
+                'origin' => ['city' => 'Toluca', 'code' => 'MMTO'],
+                'destination' => ['city' => 'Cancún', 'code' => 'MMUN'],
+                'departure' => ['local' => '23 ene 2027 · 16:09 GMT-6', 'timezone' => 'America/Mexico_City'],
+                'arrival' => ['local' => '23 ene 2027 · 18:09 GMT-5', 'timezone' => 'America/Cancun'],
+                'duration' => '2 horas', 'modality' => 'Solo ida',
+            ],
+            'aircraft' => ['model' => 'Learjet 31A', 'registration' => 'Matrícula TEST'],
+            'economics' => [
+                'unit_price_display' => 'USD 8,500.00', 'total_display' => 'USD 17,000.00',
+                'deposit_percentage' => 50, 'remaining_percentage' => 50,
+                'paid_display' => 'USD 8,500.00', 'balance_display' => 'USD 8,500.00',
+                'balance_due_at' => 'Fecha de ejemplo',
+            ],
+        ];
+        $pdf = Pdf::loadView('pdf.empty_leg_contract_sky_group_draft', [
+            'snapshot' => $snapshot, 'demo' => true, 'documentVersion' => 1,
+        ])->setPaper('a4', 'portrait');
+
+        return response($pdf->output(), 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="sky-group-contract-draft-preview.pdf"',
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function template(Request $request, int $template): JsonResponse
@@ -251,25 +288,32 @@ class EmptyLegContractAdminControlador extends ControladorBase
     {
         $status = (string) $template->status;
         $integrityValid = $this->templates->integrityValid($template);
-        $contractualAvailable = $status === 'active' && $integrityValid;
-        $this->docuSignTestConfigured ??= app(DocuSignServicio::class)->estaConfiguradoParaTest();
+        $signerConfigurationReady = app(\App\Servicios\EmptyLegs\EmptyLegContractSignatoryResolver::class)->representativeConfigured($template);
+        $contractualAvailable = $status === 'active' && $integrityValid && $signerConfigurationReady;
+        $profiles = app(EmptyLegDocuSignProfileResolver::class);
+        $testDocuSign = $profiles->diagnostics('test');
+        $liveDocuSign = $profiles->diagnostics('live');
         return [
             'id' => (int) $template->id,
             'name' => 'Contrato Empty Legs',
             'product' => 'empty_legs',
             'version' => $template->version,
             'status' => $status,
+            'is_sky_group_draft' => $template->view_name === 'pdf.empty_leg_contract_sky_group_draft',
+            'signer_configuration_ready' => $signerConfigurationReady,
             'integrity_valid' => $integrityValid,
             'contractual_available' => $contractualAvailable,
+            'docusign_profiles' => ['test' => $testDocuSign, 'live' => $liveDocuSign],
             'mode_compatibility' => [
-                'test' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $this->docuSignTestConfigured],
-                'live' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => false],
+                'test' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $testDocuSign['available']],
+                'live' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $liveDocuSign['available']],
             ],
             'availability_reasons' => array_values(array_filter([
                 $status !== 'active' ? 'template_not_active' : null,
                 ! $integrityValid ? 'template_integrity_invalid' : null,
-                $contractualAvailable && ! $this->docuSignTestConfigured ? 'docusign_test_unavailable' : null,
-                $contractualAvailable ? 'live_docusign_disabled' : null,
+                ! $signerConfigurationReady ? 'contract_representative_not_configured' : null,
+                $contractualAvailable && ! $testDocuSign['available'] ? 'docusign_test_unavailable' : null,
+                $contractualAvailable && ! $liveDocuSign['available'] ? 'docusign_live_unavailable' : null,
             ])),
             'created_at' => $template->created_at?->toIso8601String(),
             'responsible' => [
@@ -288,7 +332,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
                 'view_history' => true,
                 'submit' => $status === 'draft',
                 'approve' => $status === 'pending_approval' && (int) $template->submitted_by_user_id !== $actorId && $integrityValid,
-                'activate' => $status === 'approved' && $integrityValid,
+                'activate' => $status === 'approved' && $integrityValid && $signerConfigurationReady,
                 'retire' => in_array($status, ['active', 'approved'], true),
                 'edit' => false,
             ],
@@ -371,6 +415,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
             'flight' => ['departure_at' => $leg?->departure_at?->toIso8601String(), 'arrival_at' => $leg?->arrival_at?->toIso8601String()],
             'status' => $state['status'],
             'signature_status' => $state['signature_status'],
+            'signature_signers' => $state['signature_signers'],
             'template_version' => $contract->template_version,
             'document_version' => (int) $contract->current_document_version,
             'generated_at' => $contract->generated_at?->toIso8601String(),
