@@ -88,6 +88,9 @@ class EmptyLegContractService
         $document = $contract?->documents->first();
         $documentAvailable = $this->documentIntegrity($document);
         $signedDocumentAvailable = $this->documentIntegrity($document, true);
+        if ($document && ! $documentAvailable && ! ($document->failure_code && ! $document->pdf_private_path)) {
+            $reasons[] = 'document_integrity_invalid';
+        }
         $contractStatus = $contract?->status;
         if (! $contractStatus) {
             $contractStatus = in_array($status, ['cancelled', 'expired'], true) || $financial === 'refunded'
@@ -99,6 +102,12 @@ class EmptyLegContractService
         if ($contract && $reasons === []) {
             $contractStatus = $contract->status;
         }
+        $signaturePending = $documentAvailable && ! $signedDocumentAvailable
+            && ! in_array($document?->signature_status, ['completed', 'declined'], true);
+        $signingReasons = $signaturePending
+            ? [(bool) $booking->is_test ? 'test_signature_disabled' : (! $this->docuSign->estaConfiguradoParaTest() ? 'docusign_test_unavailable' : null)]
+            : [];
+        $signingReasons = array_values(array_filter($signingReasons));
 
         return [
             'booking_id' => (int) $booking->id,
@@ -119,6 +128,7 @@ class EmptyLegContractService
                     && $this->docuSign->estaConfiguradoParaTest(),
             ],
             'reasons' => $reasons,
+            'signing_reasons' => $signingReasons,
             'synthetic' => (bool) $booking->is_test,
             'commercially_valid' => ! (bool) $booking->is_test,
             'contract_id' => $contract?->id,
@@ -135,6 +145,15 @@ class EmptyLegContractService
         $claim = DB::transaction(function () use ($bookingId, $clientId, $actorId, $idempotencyKey): array {
             $booking = EmptyLegBooking::query()->whereKey($bookingId)->where('client_id', $clientId)->lockForUpdate()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts', 'financialExceptions', 'contract.documents'])->firstOrFail();
             abort_unless($this->allowsRealContract($booking), 409, 'test_booking_contracts_disabled');
+            $existingContract = $booking->contract;
+            $existingDocument = $existingContract?->documents->first();
+            if ($existingDocument && $this->documentIntegrity($existingDocument)) {
+                return ['existing' => true, 'booking_id' => $booking->id];
+            }
+            if ($existingDocument && ! $existingDocument->failure_code) {
+                return ['in_progress' => true, 'state' => $this->state($booking)];
+            }
+
             $template = $this->templateFor($booking);
             $state = $this->state($booking);
             if (! $state['eligible'] || ! $template) {
@@ -146,15 +165,6 @@ class EmptyLegContractService
                 ]);
 
                 return ['blocked' => true, 'state' => $state];
-            }
-
-            $existingContract = $booking->contract;
-            $existingDocument = $existingContract?->documents->first();
-            if ($existingDocument && $this->documentIntegrity($existingDocument)) {
-                return ['existing' => true, 'booking_id' => $booking->id];
-            }
-            if ($existingDocument && ! $existingDocument->failure_code) {
-                return ['in_progress' => true, 'state' => $this->state($booking)];
             }
 
             $snapshot = $this->buildSnapshot($booking, $template, $existingContract?->contract_uuid ?? (string) Str::uuid());

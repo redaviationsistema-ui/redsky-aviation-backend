@@ -160,7 +160,10 @@ class EmptyLegContractTest extends TestCase
         $docuSign->method('estaConfiguradoParaTest')->willReturn(false);
         $this->app->instance(DocuSignServicio::class, $docuSign);
 
-        $this->getJson($this->url($booking))->assertOk()->assertJsonPath('contract_state.actions.sign', false);
+        $this->getJson($this->url($booking))->assertOk()
+            ->assertJsonPath('contract_state.actions.sign', false)
+            ->assertJsonPath('contract_state.signing_reasons.0', 'docusign_test_unavailable')
+            ->assertJsonPath('contract_state.eligible', true);
         $this->postJson($this->url($booking).'/signature')->assertStatus(503);
         $other = $this->client();
         $this->withToken(TokenApi::issue($other));

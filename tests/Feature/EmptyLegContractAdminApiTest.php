@@ -46,6 +46,10 @@ class EmptyLegContractAdminApiTest extends TestCase
 
         $this->withToken($token)->getJson('/api/v1/admin/empty-legs/contract-templates?status=draft&per_page=5')
             ->assertOk()->assertJsonPath('templates.data.0.id', $templateId)
+            ->assertJsonPath('templates.data.0.product', 'empty_legs')
+            ->assertJsonPath('templates.data.0.contractual_available', false)
+            ->assertJsonPath('templates.data.0.mode_compatibility.test.template_available', false)
+            ->assertJsonPath('templates.data.0.mode_compatibility.live.docusign_signing_available', false)
             ->assertJsonPath('templates.data.0.actions.submit', true)
             ->assertJsonPath('templates.data.0.actions.edit', false);
         $this->withToken($token)->getJson('/api/v1/admin/empty-legs/contract-templates/'.$templateId)

@@ -160,7 +160,8 @@ class EmptyLegContractConcurrencyTest extends TestCase
             $this->assertContains($statuses[0] === 201 ? $statuses[1] : $statuses[0], [200, 409]);
             $this->assertSame(1, EmptyLegContract::query()->where('empty_leg_booking_id', $booking->id)->count());
             $this->assertSame(1, EmptyLegContractDocument::query()->whereHas('contract', fn ($query) => $query->where('empty_leg_booking_id', $booking->id))->count());
-            $this->assertSame(2, EmptyLegContractEvent::query()->where('empty_leg_booking_id', $booking->id)->count());
+            $events = EmptyLegContractEvent::query()->where('empty_leg_booking_id', $booking->id)->get(['event', 'reason_code', 'idempotency_key_hash']);
+            $this->assertCount(2, $events, json_encode($events->toArray(), JSON_THROW_ON_ERROR));
             $this->assertDatabaseCount('empty_leg_contract_templates', 1);
         } finally {
             foreach ($processes as $process) {

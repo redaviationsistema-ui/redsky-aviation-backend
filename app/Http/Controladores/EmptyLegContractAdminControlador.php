@@ -7,6 +7,7 @@ use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Modelos\RegistroAuditoria;
+use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use Carbon\CarbonImmutable;
@@ -20,6 +21,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class EmptyLegContractAdminControlador extends ControladorBase
 {
+    private ?bool $docuSignTestConfigured = null;
+
     public function __construct(
         private readonly EmptyLegContractService $contracts,
         private readonly EmptyLegContractTemplateRegistry $templates,
@@ -248,11 +251,26 @@ class EmptyLegContractAdminControlador extends ControladorBase
     {
         $status = (string) $template->status;
         $integrityValid = $this->templates->integrityValid($template);
+        $contractualAvailable = $status === 'active' && $integrityValid;
+        $this->docuSignTestConfigured ??= app(DocuSignServicio::class)->estaConfiguradoParaTest();
         return [
             'id' => (int) $template->id,
             'name' => 'Contrato Empty Legs',
+            'product' => 'empty_legs',
             'version' => $template->version,
             'status' => $status,
+            'integrity_valid' => $integrityValid,
+            'contractual_available' => $contractualAvailable,
+            'mode_compatibility' => [
+                'test' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $this->docuSignTestConfigured],
+                'live' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => false],
+            ],
+            'availability_reasons' => array_values(array_filter([
+                $status !== 'active' ? 'template_not_active' : null,
+                ! $integrityValid ? 'template_integrity_invalid' : null,
+                $contractualAvailable && ! $this->docuSignTestConfigured ? 'docusign_test_unavailable' : null,
+                $contractualAvailable ? 'live_docusign_disabled' : null,
+            ])),
             'created_at' => $template->created_at?->toIso8601String(),
             'responsible' => [
                 'created_by' => $template->createdBy?->name,
