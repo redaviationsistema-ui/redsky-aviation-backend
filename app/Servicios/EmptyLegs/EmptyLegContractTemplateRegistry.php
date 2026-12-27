@@ -8,9 +8,11 @@ use Illuminate\Support\Facades\Validator;
 
 class EmptyLegContractTemplateRegistry
 {
-    public function active(): ?EmptyLegContractTemplate
+    public function active(string $scope = 'live'): ?EmptyLegContractTemplate
     {
-        $template = EmptyLegContractTemplate::query()->where('status', 'active')->first();
+        abort_unless(in_array($scope, ['test', 'live'], true), 404, 'contract_template_scope_invalid');
+        $column = $scope === 'test' ? 'test_activated_at' : 'live_activated_at';
+        $template = EmptyLegContractTemplate::query()->whereNotNull($column)->orderByDesc($column)->first();
         if (! $template || ! $template->approved_at || ! $template->approval_reference) {
             return null;
         }
@@ -87,17 +89,39 @@ class EmptyLegContractTemplateRegistry
         }, 3);
     }
 
-    public function activate(EmptyLegContractTemplate $template): EmptyLegContractTemplate
+    public function reject(EmptyLegContractTemplate $template, int $actorId, string $reason): EmptyLegContractTemplate
     {
-        return DB::transaction(function () use ($template) {
+        Validator::make(['reason' => $reason], ['reason' => ['required', 'string', 'min:10', 'max:2000']])->validate();
+
+        return DB::transaction(function () use ($template, $actorId, $reason) {
             $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
-            abort_unless($locked->status === 'approved' && $locked->approved_at && $locked->approval_reference, 409, 'template_not_approved');
+            abort_unless($locked->status === 'pending_approval' && $locked->submitted_at, 409, 'template_not_pending_approval');
+            abort_unless((int) $locked->submitted_by_user_id !== $actorId, 403, 'template_submitter_cannot_reject');
+            abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');
+            $locked->forceFill(['status' => 'rejected', 'rejected_by_user_id' => $actorId, 'rejected_at' => now(), 'rejection_reason' => trim($reason)])->save();
+
+            return $locked->fresh();
+        }, 3);
+    }
+
+    public function activate(EmptyLegContractTemplate $template, string $scope): EmptyLegContractTemplate
+    {
+        abort_unless(in_array($scope, ['test', 'live'], true), 422, 'contract_template_scope_invalid');
+        return DB::transaction(function () use ($template, $scope) {
+            $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
+            abort_unless(in_array($locked->status, ['approved', 'active'], true) && $locked->approved_at && $locked->approval_reference, 409, 'template_not_approved');
             abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');
             if ($locked->view_name === 'pdf.empty_leg_contract_sky_group_draft') {
                 app(EmptyLegContractSignatoryResolver::class)->representativeForTemplate($locked);
             }
-            EmptyLegContractTemplate::query()->where('status', 'active')->lockForUpdate()->update(['status' => 'superseded', 'updated_at' => now()]);
-            $locked->forceFill(['status' => 'active', 'activated_at' => now()])->save();
+            $scopeColumn = $scope === 'test' ? 'test_activated_at' : 'live_activated_at';
+            EmptyLegContractTemplate::query()->whereNotNull($scopeColumn)->lockForUpdate()->get()->each(function (EmptyLegContractTemplate $previous) use ($scopeColumn): void {
+                $otherScopeActive = $scopeColumn === 'test_activated_at'
+                    ? $previous->live_activated_at !== null
+                    : $previous->test_activated_at !== null;
+                $previous->forceFill([$scopeColumn => null, 'status' => $otherScopeActive ? 'active' : 'approved'])->save();
+            });
+            $locked->forceFill(['status' => 'active', 'activated_at' => $locked->activated_at ?? now(), $scopeColumn => now()])->save();
 
             return $locked->fresh();
         }, 3);
@@ -108,7 +132,7 @@ class EmptyLegContractTemplateRegistry
         return DB::transaction(function () use ($template) {
             $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
             abort_unless(in_array($locked->status, ['active', 'approved'], true), 409, 'template_not_retirable');
-            $locked->forceFill(['status' => 'retired', 'retired_at' => now()])->save();
+            $locked->forceFill(['status' => 'retired', 'retired_at' => now(), 'test_activated_at' => null, 'live_activated_at' => null])->save();
 
             return $locked->fresh();
         }, 3);

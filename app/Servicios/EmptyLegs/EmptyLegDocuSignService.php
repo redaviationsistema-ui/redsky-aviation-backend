@@ -4,8 +4,10 @@ namespace App\Servicios\EmptyLegs;
 
 use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegContractDocument;
+use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractEvent;
 use App\Servicios\Contratos\ContratoPdfServicio;
+use App\Modelos\Usuario;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -37,7 +39,7 @@ final class EmptyLegDocuSignService
 
         $bookingState = $this->contracts->state($booking);
         abort_unless($bookingState['eligible'], 409, (string) ($bookingState['reasons'][0] ?? 'contract_not_eligible'));
-        $approvedTemplateVersion = $this->contracts->approvedTemplateVersion();
+        $approvedTemplateVersion = $this->contracts->approvedTemplateVersion($booking);
         abort_unless($approvedTemplateVersion !== null
             && hash_equals((string) $approvedTemplateVersion, (string) $contract->template_version)
             && hash_equals((string) $approvedTemplateVersion, (string) $document->template_version), 409, 'approved_template_version_unavailable');
@@ -127,6 +129,49 @@ final class EmptyLegDocuSignService
 
         return ['signing_url' => $url, 'document_version' => $version, 'signature_status' => $document->signature_status,
             'waiting_for_representative' => false];
+    }
+
+    public function startRepresentative(EmptyLegBooking $booking, EmptyLegContract $contract, int $actorId): array
+    {
+        $booking->loadMissing(['client', 'contract.documents']);
+        abort_unless($booking->contract && (int) $booking->contract->id === (int) $contract->id, 404);
+        $version = (int) $contract->current_document_version;
+        $document = $contract->documents->first(fn ($item) => (int) $item->version === $version);
+        abort_unless($document && $this->contracts->isDocumentIntegrityValid($document), 409, 'current_contract_document_unavailable');
+        abort_unless($document->docusign_envelope_id && ! $document->signed_at, 409, 'contract_envelope_not_ready');
+        $manifest = (array) data_get($document->snapshot, 'signature.signers', []);
+        $representative = collect($manifest)->firstWhere('role', 'representative');
+        abort_unless($representative && (int) ($representative['user_id'] ?? 0) === $actorId, 403, 'contract_representative_not_authorized');
+        $actor = Usuario::query()->findOrFail($actorId);
+        abort_unless($actor->role === Usuario::ROLE_ADMIN && $actor->status === 'active' && $actor->hasVerifiedEmail(), 403, 'contract_representative_not_authorized');
+        abort_unless(hash_equals(strtolower((string) ($representative['email'] ?? '')), strtolower((string) $actor->email)), 403, 'contract_representative_identity_mismatch');
+        abort_unless(hash_equals((string) $contract->template_version, (string) $document->template_version), 409, 'contract_template_version_mismatch');
+        $template = \App\Modelos\EmptyLegContractTemplate::query()->where('version', $contract->template_version)->first();
+        abort_unless($template && $this->contracts->isTemplateIntegrityValid($template), 409, 'contract_template_integrity_invalid');
+        abort_unless((int) data_get($template->company_snapshot, 'authorized_representative_user_id', 0) === $actorId, 403, 'contract_representative_not_authorized');
+
+        $scope = (bool) $booking->is_test ? 'test' : 'live';
+        $client = collect($manifest)->firstWhere('role', 'client');
+        abort_unless($client, 409, 'contract_client_signer_missing');
+        $representativeOrder = (int) ($representative['routing_order'] ?? 0);
+        $clientOrder = (int) ($client['routing_order'] ?? 0);
+        abort_unless($representativeOrder > 0 && $clientOrder > 0, 409, 'contract_signer_order_invalid');
+        $profile = $this->profiles->forBooking($booking);
+        $reason = $this->profiles->unavailableReason($booking);
+        abort_unless($reason === null, 503, $this->unavailableCode($reason));
+        $statuses = $profile->estadosDestinatariosEmptyLegs((string) $document->docusign_envelope_id);
+        $repStatus = strtolower((string) (collect($statuses)->firstWhere('recipient_id', (string) $representative['recipient_id'])['status'] ?? ''));
+        $clientStatus = strtolower((string) (collect($statuses)->firstWhere('recipient_id', (string) $client['recipient_id'])['status'] ?? ''));
+        abort_unless($repStatus !== 'completed' && ! in_array($repStatus, ['declined', 'voided', 'expired'], true), 409, 'representative_signature_not_pending');
+        abort_unless($representativeOrder < $clientOrder || $clientStatus === 'completed', 409, 'contract_signature_order_not_ready');
+
+        $returnUrl = $profile->construirReturnUrl((int) $contract->id, '/admin/empty-legs/contratos', [
+            'booking_id' => (int) $booking->id, 'document_version' => $version, 'signer' => 'representative',
+        ]);
+
+        return ['signing_url' => $profile->crearRecipientView((string) $document->docusign_envelope_id,
+            (string) $actor->name, (string) $actor->email, (string) $actor->id, $returnUrl,
+            (string) $representative['recipient_id']), 'document_version' => $version, 'scope' => $scope];
     }
 
     public function handle(string $envelopeId, string $status, array $payload, string $expectedScope): array

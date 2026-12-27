@@ -24,11 +24,11 @@ class EmptyLegContractService
         private readonly EmptyLegContractSignatoryResolver $signatories = new EmptyLegContractSignatoryResolver(),
     ) {}
 
-    public function approvedTemplateVersion(): ?string
+    public function approvedTemplateVersion(?EmptyLegBooking $booking = null): ?string
     {
         return config('financial_environment.environment') === 'demo'
             ? ($this->demoIdentityVerified() ? 'demo-synthetic-v1' : null)
-            : $this->templates->active()?->version;
+            : ($booking ? $this->templates->active((bool) $booking->is_test ? 'test' : 'live')?->version : null);
     }
 
     public function allowsRealContract(EmptyLegBooking $booking): bool
@@ -292,6 +292,11 @@ class EmptyLegContractService
         return $this->documentIntegrity($document, $signed);
     }
 
+    public function isTemplateIntegrityValid(EmptyLegContractTemplate $template): bool
+    {
+        return $this->templates->integrityValid($template);
+    }
+
     private function privateFileExists(?string $path): bool
     {
         if (! $path || str_starts_with($path, '/') || str_contains($path, '..')) {
@@ -430,9 +435,10 @@ class EmptyLegContractService
 
     private function templateFor(EmptyLegBooking $booking): ?EmptyLegContractTemplate
     {
-        if (! (bool) $booking->is_test) return $this->templates->active();
+        if (! (bool) $booking->is_test) return $this->templates->active('live');
         if (! $this->demoIdentityVerified()) return null;
 
+        // Keep synthetic TEST documents outside the real template and signature pipeline.
         return new EmptyLegContractTemplate([
             'version' => 'demo-synthetic-v1', 'status' => 'active',
             'legal_sections' => ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.'],

@@ -30,7 +30,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
     public function templates(Request $request): JsonResponse
     {
         $filters = $request->validate([
-            'status' => ['sometimes', Rule::in(['draft', 'pending_approval', 'approved', 'active', 'superseded', 'retired'])],
+            'status' => ['sometimes', Rule::in(['draft', 'pending_approval', 'approved', 'rejected', 'active', 'superseded', 'retired'])],
             'version' => ['sometimes', 'string', 'max:80'],
             'created_from' => ['sometimes', 'date_format:Y-m-d'],
             'created_to' => ['sometimes', 'date_format:Y-m-d', ...($request->filled('created_from') ? ['after_or_equal:created_from'] : [])],
@@ -53,11 +53,16 @@ class EmptyLegContractAdminControlador extends ControladorBase
     public function draftPreview(Request $request, int $template)
     {
         $record = $this->templateQuery()->findOrFail($template);
-        abort_unless($record->status === 'draft', 404);
+        abort_unless(in_array($record->status, ['draft', 'pending_approval'], true), 404);
         abort_unless($record->view_name === 'pdf.empty_leg_contract_sky_group_draft', 404);
         $snapshot = [
-            'document' => ['contract_code' => 'PREVIEW-SKY-GROUP', 'template_version' => $record->version],
-            'company' => $record->company_snapshot,
+            'document' => ['contract_code' => 'REVISION-SKY-GROUP', 'template_version' => $record->version, 'review' => true],
+            'company' => $record->company_snapshot + [
+                'signer_name' => $record->company_snapshot['authorized_representative_name'] ?? optional(\App\Modelos\Usuario::query()->find(data_get($record->company_snapshot, 'authorized_representative_user_id')))->name,
+                'signature_order' => data_get($record->company_snapshot, 'signature_order'),
+                'authority_reference' => data_get($record->company_snapshot, 'authorized_representative_authority_reference'),
+            ],
+            'legal_sections' => array_values($record->legal_sections ?? []),
             'client' => ['name' => 'Cliente TEST de demostración', 'email' => 'demo@example.test', 'phone' => 'No aplica'],
             'provider' => ['legal_name' => 'Operador de demostración', 'permit' => 'Dato TEST no vinculante', 'address' => 'Domicilio de ejemplo'],
             'booking' => ['folio' => 'DEMO-EMPTY-LEG', 'quantity' => 2],
@@ -82,7 +87,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
 
         return response($pdf->output(), 200, [
             'Content-Type' => 'application/pdf',
-            'Content-Disposition' => 'inline; filename="sky-group-contract-draft-preview.pdf"',
+            'Content-Disposition' => 'inline; filename="sky-group-contract-review-v'.preg_replace('/[^A-Za-z0-9._-]/', '-', $record->version).'.pdf"',
             'Cache-Control' => 'private, no-store, max-age=0',
             'X-Content-Type-Options' => 'nosniff',
         ]);
@@ -131,6 +136,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $filters = $request->validate([
             'status' => ['sometimes', Rule::in(['pending_settlement', 'pending_requirements', 'template_pending', 'available_to_generate', 'generating', 'document_available', 'pending_signature', 'signing', 'signed', 'cancelled', 'generation_failed'])],
             'signature_status' => ['sometimes', Rule::in(['not_started', 'pending', 'sent', 'signing', 'signed', 'failed'])],
+            'representative_pending' => ['sometimes', 'boolean'],
             'financial_status' => ['sometimes', Rule::in(['unpaid', 'processing', 'partially_paid', 'paid', 'refund_pending', 'partially_refunded', 'refunded', 'review_required'])],
             'booking_id' => ['sometimes', 'integer', 'min:1'],
             'client_id' => ['sometimes', 'integer', 'min:1'],
@@ -151,16 +157,17 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $sort = $filters['sort'] ?? 'created_at';
         $direction = $filters['direction'] ?? 'desc';
         $records = $query->orderBy($sort, $direction)->orderBy('id', $direction)->paginate((int) ($filters['per_page'] ?? 20))->withQueryString();
-        $records->through(fn (EmptyLegContract $contract) => $this->contractSummary($contract));
+        $actorId = (int) $request->user()->id;
+        $records->through(fn (EmptyLegContract $contract) => $this->contractSummary($contract, $actorId));
 
         return $this->ok(['contracts' => $records, 'filters' => $filters]);
     }
 
-    public function contract(int $contract): JsonResponse
+    public function contract(Request $request, int $contract): JsonResponse
     {
         $record = $this->contractQuery()->findOrFail($contract);
         $booking = $record->booking;
-        $data = $this->contractSummary($record);
+        $data = $this->contractSummary($record, (int) $request->user()->id);
         $data['booking']['passenger_count'] = (int) $booking->quantity;
         $data['booking']['held_at'] = $booking->created_at?->toIso8601String();
         $data['booking']['expires_at'] = $booking->expires_at?->toIso8601String();
@@ -181,6 +188,18 @@ class EmptyLegContractAdminControlador extends ControladorBase
         })->values()->all();
 
         return $this->ok(['contract' => $data]);
+    }
+
+    public function representativeSignature(Request $request, int $contract, \App\Servicios\EmptyLegs\EmptyLegDocuSignService $signatures): JsonResponse
+    {
+        $record = $this->contractQuery()->findOrFail($contract);
+        $result = $signatures->startRepresentative($record->booking, $record, (int) $request->user()->id);
+        $this->writeAudit($request, 'empty_leg_contract_representative_signing_view_created', 'empty_legs_contracts', context: [
+            'entity' => 'empty_leg_contract', 'entity_id' => $record->id, 'result' => 'success',
+            'metadata' => ['document_version' => $result['document_version'], 'scope' => $result['scope']],
+        ]);
+
+        return $this->ok(['signature' => $result]);
     }
 
     public function contractEvents(Request $request, int $contract): JsonResponse
@@ -274,7 +293,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
     private function templateQuery(array $filters = []): Builder
     {
         return EmptyLegContractTemplate::query()->with([
-            'createdBy:id,name', 'submittedBy:id,name', 'approvedBy:id,name',
+            'createdBy:id,name', 'submittedBy:id,name', 'approvedBy:id,name', 'rejectedBy:id,name',
         ])
             ->when(isset($filters['status']), fn (Builder $query) => $query->where('status', $filters['status']))
             ->when(isset($filters['version']), fn (Builder $query) => $query->where('version', $filters['version']))
@@ -289,7 +308,9 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $status = (string) $template->status;
         $integrityValid = $this->templates->integrityValid($template);
         $signerConfigurationReady = app(\App\Servicios\EmptyLegs\EmptyLegContractSignatoryResolver::class)->representativeConfigured($template);
-        $contractualAvailable = $status === 'active' && $integrityValid && $signerConfigurationReady;
+        $testAvailable = $template->test_activated_at !== null && $integrityValid && $signerConfigurationReady;
+        $liveAvailable = $template->live_activated_at !== null && $integrityValid && $signerConfigurationReady;
+        $contractualAvailable = $testAvailable || $liveAvailable;
         $profiles = app(EmptyLegDocuSignProfileResolver::class);
         $testDocuSign = $profiles->diagnostics('test');
         $liveDocuSign = $profiles->diagnostics('live');
@@ -305,11 +326,12 @@ class EmptyLegContractAdminControlador extends ControladorBase
             'contractual_available' => $contractualAvailable,
             'docusign_profiles' => ['test' => $testDocuSign, 'live' => $liveDocuSign],
             'mode_compatibility' => [
-                'test' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $testDocuSign['available']],
-                'live' => ['template_available' => $contractualAvailable, 'docusign_signing_available' => $contractualAvailable && $liveDocuSign['available']],
+                'test' => ['template_available' => $testAvailable, 'docusign_signing_available' => $testAvailable && $testDocuSign['available']],
+                'live' => ['template_available' => $liveAvailable, 'docusign_signing_available' => $liveAvailable && $liveDocuSign['available']],
             ],
             'availability_reasons' => array_values(array_filter([
-                $status !== 'active' ? 'template_not_active' : null,
+                ! $testAvailable ? 'template_not_activated_for_test' : null,
+                ! $liveAvailable ? 'template_not_activated_for_live' : null,
                 ! $integrityValid ? 'template_integrity_invalid' : null,
                 ! $signerConfigurationReady ? 'contract_representative_not_configured' : null,
                 $contractualAvailable && ! $testDocuSign['available'] ? 'docusign_test_unavailable' : null,
@@ -320,22 +342,34 @@ class EmptyLegContractAdminControlador extends ControladorBase
                 'created_by' => $template->createdBy?->name,
                 'submitted_by' => $template->submittedBy?->name,
                 'approved_by' => $template->approvedBy?->name,
+                'rejected_by' => $template->rejectedBy?->name,
             ],
             'submitted_at' => $template->submitted_at?->toIso8601String(),
             'approval_reference' => $template->approval_reference,
             'approved_at' => $template->approved_at?->toIso8601String(),
             'activated_at' => $template->activated_at?->toIso8601String(),
+            'test_activated_at' => $template->test_activated_at?->toIso8601String(),
+            'live_activated_at' => $template->live_activated_at?->toIso8601String(),
             'retired_at' => $template->retired_at?->toIso8601String(),
+            'rejected_at' => $template->rejected_at?->toIso8601String(),
+            'rejection_reason' => $template->rejection_reason,
             'actions' => [
                 'view' => true,
                 'view_content' => true,
                 'view_history' => true,
                 'submit' => $status === 'draft',
                 'approve' => $status === 'pending_approval' && (int) $template->submitted_by_user_id !== $actorId && $integrityValid,
-                'activate' => $status === 'approved' && $integrityValid && $signerConfigurationReady,
+                'reject' => $status === 'pending_approval' && (int) $template->submitted_by_user_id !== $actorId && $integrityValid,
+                'activation_scopes' => ['test' => in_array($status, ['approved', 'active'], true) && $integrityValid && $signerConfigurationReady, 'live' => in_array($status, ['approved', 'active'], true) && $integrityValid && $signerConfigurationReady],
+                'activate' => false,
                 'retire' => in_array($status, ['active', 'approved'], true),
                 'edit' => false,
             ],
+            'approval_block_reason' => $status !== 'pending_approval'
+                ? 'La versión no está pendiente de aprobación.'
+                : ((int) $template->submitted_by_user_id === $actorId
+                    ? 'La persona que envió esta versión no puede aprobarla ni rechazarla.'
+                    : (! $integrityValid ? 'La verificación de integridad falló; Laravel bloqueó la decisión.' : null)),
         ];
     }
 
@@ -365,11 +399,21 @@ class EmptyLegContractAdminControlador extends ControladorBase
             'booking.refunds',
             'booking.financialExceptions',
             'booking.publication.emptyLeg.provider:id,company_name,commercial_name,legal_name',
+            'booking.publication.emptyLeg.aircraft:id,model,registration',
             'booking.publication.emptyLeg.originAirport:id,name,city,iata,icao,timezone',
             'booking.publication.emptyLeg.destinationAirport:id,name,city,iata,icao,timezone',
         ])
             ->when(isset($filters['status']), fn (Builder $query) => $query->where('status', $filters['status']))
             ->when(isset($filters['signature_status']), fn (Builder $query) => $query->whereHas('documents', fn (Builder $document) => $document->where('signature_status', $filters['signature_status'])))
+            ->when(($filters['representative_pending'] ?? false) === true || ($filters['representative_pending'] ?? null) === '1', function (Builder $query): void {
+                $query->whereHas('documents', function (Builder $document): void {
+                    $document->whereColumn('version', 'empty_leg_contracts.current_document_version')
+                        ->whereIn('signature_status', ['sent', 'signing', 'pending', 'pending_signature'])
+                        ->whereNotNull('docusign_envelope_id')
+                        ->whereJsonContains('snapshot->signature->signers', [['role' => 'representative']]);
+                })->whereDoesntHave('events', fn (Builder $event) => $event->whereIn('event', ['signature_status_updated', 'signature_verified'])
+                    ->whereJsonContains('metadata->signers', [['role' => 'representative', 'status' => 'completed']]));
+            })
             ->when(isset($filters['booking_id']), fn (Builder $query) => $query->where('empty_leg_booking_id', $filters['booking_id']))
             ->when(isset($filters['client_id']), fn (Builder $query) => $query->whereHas('booking', fn (Builder $booking) => $booking->where('client_id', $filters['client_id'])))
             ->when(isset($filters['provider_id']), fn (Builder $query) => $query->whereHas('booking.publication.emptyLeg', fn (Builder $leg) => $leg->where('provider_id', $filters['provider_id'])))
@@ -384,7 +428,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
             ->when(isset($filters['flight_to']), fn (Builder $query) => $query->whereHas('booking.publication.emptyLeg', fn (Builder $leg) => $leg->whereDate('departure_at', '<=', $filters['flight_to'])));
     }
 
-    private function contractSummary(EmptyLegContract $contract): array
+    private function contractSummary(EmptyLegContract $contract, ?int $actorId = null): array
     {
         $booking = $contract->booking;
         $leg = $booking->publication?->emptyLeg;
@@ -393,6 +437,25 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $snapshot = is_array($contract->snapshot) ? $contract->snapshot : [];
         $documentSnapshot = data_get($snapshot, 'document', []);
         $provider = $leg?->provider;
+        $currentSigners = (array) data_get($document?->snapshot, 'signature.signers', []);
+        $representative = collect($currentSigners)->firstWhere('role', 'representative');
+        $representativeState = collect($state['signature_signers'] ?? [])->firstWhere('role', 'representative');
+        $clientState = collect($state['signature_signers'] ?? [])->firstWhere('role', 'client');
+        $clientManifest = collect($currentSigners)->firstWhere('role', 'client');
+        $signatureOrderReady = $representative && $clientManifest
+            && ((int) ($representative['routing_order'] ?? 0) < (int) ($clientManifest['routing_order'] ?? 0)
+                || strtolower((string) ($clientState['status'] ?? '')) === 'completed');
+        $actor = $actorId ? \App\Modelos\Usuario::query()->find($actorId) : null;
+        $docuSignReady = app(EmptyLegDocuSignProfileResolver::class)->unavailableReason($booking) === null;
+        $representativeAction = $representative
+            && ! in_array(strtolower((string) ($representativeState['status'] ?? '')), ['completed', 'declined', 'voided', 'expired'], true)
+            && $signatureOrderReady
+            && (int) ($representative['user_id'] ?? 0) === (int) $actorId
+            && $actor?->role === \App\Modelos\Usuario::ROLE_ADMIN
+            && $actor?->status === 'active' && $actor?->hasVerifiedEmail()
+            && $docuSignReady
+            && $document?->docusign_envelope_id && ! $document?->signed_at
+            && $this->contracts->isDocumentIntegrityValid($document);
         return [
             'id' => (int) $contract->id,
             'folio' => data_get($documentSnapshot, 'contract_code'),
@@ -402,6 +465,10 @@ class EmptyLegContractAdminControlador extends ControladorBase
                 'folio' => $booking->folio,
                 'status' => $booking->status?->value ?? (string) $booking->status,
                 'financial_status' => $booking->financial_status?->value ?? (string) $booking->financial_status,
+                'passenger_count' => (int) $booking->quantity,
+                'passengers' => $booking->passengers->map(fn ($passenger) => ['name' => $passenger->full_name])->values()->all(),
+                'total_minor' => (int) $booking->total_minor,
+                'currency' => (string) $booking->currency,
             ],
             'client' => ['id' => (int) $booking->client_id, 'name' => $booking->client?->name],
             'provider' => [
@@ -413,9 +480,11 @@ class EmptyLegContractAdminControlador extends ControladorBase
                 'destination' => ['city' => $leg?->destinationAirport?->city, 'name' => $leg?->destinationAirport?->name, 'code' => $leg?->destinationAirport?->iata ?: $leg?->destinationAirport?->icao],
             ],
             'flight' => ['departure_at' => $leg?->departure_at?->toIso8601String(), 'arrival_at' => $leg?->arrival_at?->toIso8601String()],
+            'aircraft' => ['model' => $leg?->aircraft?->model, 'registration' => $leg?->aircraft?->registration],
             'status' => $state['status'],
             'signature_status' => $state['signature_status'],
             'signature_signers' => $state['signature_signers'],
+            'signature_order' => array_values(array_map(fn (array $signer): string => (string) ($signer['role'] ?? ''), $currentSigners)),
             'template_version' => $contract->template_version,
             'document_version' => (int) $contract->current_document_version,
             'generated_at' => $contract->generated_at?->toIso8601String(),
@@ -426,6 +495,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
             'eligible' => $state['eligible'],
             'reasons' => $state['reasons'],
             'actions' => $state['actions'],
+            'admin_actions' => ['sign_as_representative' => (bool) $representativeAction],
             'failure' => $contract->failure_code ? ['code' => $contract->failure_code] : null,
         ];
     }

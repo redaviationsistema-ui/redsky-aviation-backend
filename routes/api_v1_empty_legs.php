@@ -154,6 +154,7 @@ Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', '
     Route::post('/', [EmptyLegContractTemplateAdminControlador::class, 'store']);
     Route::post('/{template}/submit', [EmptyLegContractTemplateAdminControlador::class, 'submit'])->whereNumber('template');
     Route::post('/{template}/approve', [EmptyLegContractTemplateAdminControlador::class, 'approve'])->whereNumber('template');
+    Route::post('/{template}/reject', [EmptyLegContractTemplateAdminControlador::class, 'reject'])->whereNumber('template');
     Route::post('/{template}/activate', [EmptyLegContractTemplateAdminControlador::class, 'activate'])->whereNumber('template');
     Route::post('/{template}/retire', [EmptyLegContractTemplateAdminControlador::class, 'retire'])->whereNumber('template');
 });
@@ -190,6 +191,7 @@ Route::prefix('admin/empty-leg-contracts')->middleware(['auth.token', 'role:admi
     Route::get('/{contract}/events', [EmptyLegContractAdminControlador::class, 'contractEvents'])->whereNumber('contract');
     Route::get('/{contract}/pdf', [EmptyLegContractAdminControlador::class, 'pdf'])->whereNumber('contract');
     Route::get('/{contract}/signed-pdf', [EmptyLegContractAdminControlador::class, 'signedPdf'])->whereNumber('contract');
+    Route::post('/{contract}/representative-signature', [EmptyLegContractAdminControlador::class, 'representativeSignature'])->whereNumber('contract');
     Route::get('/{contract}', [EmptyLegContractAdminControlador::class, 'contract'])->whereNumber('contract');
 });
 

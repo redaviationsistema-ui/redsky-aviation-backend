@@ -74,10 +74,23 @@ class EmptyLegContractTemplateAdminControlador extends ControladorBase
         return $this->ok(['template' => $this->summary($template)]);
     }
 
+    public function reject(Request $request, EmptyLegContractTemplate $template)
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'min:10', 'max:2000']]);
+        $template = $this->templates->reject($template, (int) $request->user()->id, $data['reason']);
+        $this->writeAudit($request, 'empty_leg_contract_template_rejected', 'empty_legs_contracts', context: [
+            'entity' => 'empty_leg_contract_template', 'entity_id' => $template->id, 'result' => 'success',
+            'metadata' => ['version' => $template->version, 'reason' => $template->rejection_reason],
+        ]);
+
+        return $this->ok(['template' => $this->summary($template)]);
+    }
+
     public function activate(Request $request, EmptyLegContractTemplate $template)
     {
-        $template = $this->templates->activate($template);
-        $this->writeAudit($request, 'empty_leg_contract_template_activated', 'empty_legs_contracts', context: ['entity' => 'empty_leg_contract_template', 'entity_id' => $template->id, 'result' => 'success', 'metadata' => ['version' => $template->version]]);
+        $data = $request->validate(['scope' => ['required', 'in:test,live']]);
+        $template = $this->templates->activate($template, $data['scope']);
+        $this->writeAudit($request, 'empty_leg_contract_template_activated', 'empty_legs_contracts', context: ['entity' => 'empty_leg_contract_template', 'entity_id' => $template->id, 'result' => 'success', 'metadata' => ['version' => $template->version, 'scope' => $data['scope']]]);
 
         return $this->ok(['template' => $this->summary($template)]);
     }
@@ -100,6 +113,6 @@ class EmptyLegContractTemplateAdminControlador extends ControladorBase
 
     private function summary(EmptyLegContractTemplate $template): array
     {
-        return ['id' => $template->id, 'version' => $template->version, 'status' => $template->status, 'view_sha256' => $template->view_sha256, 'legal_content_sha256' => $template->legal_content_sha256, 'submitted_at' => $template->submitted_at?->toIso8601String(), 'approved_at' => $template->approved_at?->toIso8601String(), 'activated_at' => $template->activated_at?->toIso8601String()];
+        return ['id' => $template->id, 'version' => $template->version, 'status' => $template->status, 'view_sha256' => $template->view_sha256, 'legal_content_sha256' => $template->legal_content_sha256, 'submitted_at' => $template->submitted_at?->toIso8601String(), 'approved_at' => $template->approved_at?->toIso8601String(), 'activated_at' => $template->activated_at?->toIso8601String(), 'rejected_at' => $template->rejected_at?->toIso8601String(), 'rejection_reason' => $template->rejection_reason, 'test_activated_at' => $template->test_activated_at?->toIso8601String(), 'live_activated_at' => $template->live_activated_at?->toIso8601String()];
     }
 }
