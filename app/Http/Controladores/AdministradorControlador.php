@@ -259,6 +259,7 @@ class AdministradorControlador extends ControladorBase
     public function providers()
     {
         $providers = Proveedor::query()
+            ->select('providers.*')
             ->selectSub(DB::table('empty_legs')->selectRaw('count(*)')->whereColumn('empty_legs.provider_id', 'providers.id')
                 ->where('is_test', false), 'commercial_empty_legs_count')
             ->selectSub(DB::table('empty_legs')->selectRaw('count(*)')->whereColumn('empty_legs.provider_id', 'providers.id')

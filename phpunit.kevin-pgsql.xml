@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/bootstrap-kevin-pgsql.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="Unit">
+            <directory>tests/Unit</directory>
+            <exclude>tests/Unit/PhpUnitDatabaseIsolationTest.php</exclude>
+        </testsuite>
+        <testsuite name="Feature PostgreSQL Kevin">
+            <directory>tests/Feature</directory>
+            <exclude>tests/Feature/EmptyLegA1FixtureCommandTest.php</exclude>
+            <exclude>tests/Feature/CharterTestFixtureConcurrencyA1Test.php</exclude>
+            <exclude>tests/Feature/ProviderFlightNotificationsTest.php</exclude>
+            <exclude>tests/Feature/FinancialPermissionAuthorizationA1Test.php</exclude>
+            <exclude>tests/Feature/FinancialPermissionBootstrapCommandA1Test.php</exclude>
+            <exclude>tests/Feature/EmptyLegProviderScopeAuthorizationA1Test.php</exclude>
+        </testsuite>
+    </testsuites>
+    <source><include><directory>app</directory></include></source>
+    <php>
+        <env name="APP_ENV" value="testing" force="true"/>
+        <env name="APP_KEY" value="base64:S0VWSU4tUEdTUUwtVEVTVC1PTkxZLUtFWS0wMDAwMDA=" force="true"/>
+        <env name="APP_MAINTENANCE_DRIVER" value="file" force="true"/>
+        <env name="BCRYPT_ROUNDS" value="4" force="true"/>
+        <env name="BROADCAST_CONNECTION" value="null" force="true"/>
+        <env name="CACHE_STORE" value="array" force="true"/>
+        <env name="DB_CONNECTION" value="pgsql" force="true"/>
+        <env name="DB_HOST" value="127.0.0.1" force="true"/>
+        <env name="DB_PORT" value="55439" force="true"/>
+        <env name="DB_DATABASE" value="uber_aviones_kevin_test" force="true"/>
+        <env name="DB_USERNAME" value="kevin_test" force="true"/>
+        <env name="DB_URL" value="" force="true"/>
+        <env name="DB_SSLMODE" value="disable" force="true"/>
+        <env name="DATABASE_URL" value="" force="true"/>
+        <env name="FILESYSTEM_DISK" value="local" force="true"/>
+        <env name="LOG_CHANNEL" value="stderr" force="true"/>
+        <env name="MAIL_MAILER" value="array" force="true"/>
+        <env name="QUEUE_CONNECTION" value="sync" force="true"/>
+        <env name="SESSION_DRIVER" value="array" force="true"/>
+        <env name="PULSE_ENABLED" value="false" force="true"/>
+        <env name="TELESCOPE_ENABLED" value="false" force="true"/>
+        <env name="NIGHTWATCH_ENABLED" value="false" force="true"/>
+        <env name="STRIPE_SECRET_KEY" value="" force="true"/>
+        <env name="STRIPE_PUBLISHABLE_KEY" value="" force="true"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="" force="true"/>
+        <env name="STRIPE_TEST_SECRET_KEY" value="" force="true"/>
+        <env name="STRIPE_TEST_PUBLISHABLE_KEY" value="" force="true"/>
+        <env name="STRIPE_TEST_WEBHOOK_SECRET" value="" force="true"/>
+        <env name="DOCUSIGN_INTEGRATION_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_USER_ID" value="" force="true"/>
+        <env name="DOCUSIGN_ACCOUNT_ID" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY" value="" force="true"/>
+        <env name="DOCUSIGN_PRIVATE_KEY_PATH" value="" force="true"/>
+        <env name="EMPTY_LEG_DOCUSIGN_TEST_ENABLED" value="false" force="true"/>
+        <env name="EMPTY_LEG_DOCUSIGN_LIVE_ENABLED" value="false" force="true"/>
+        <env name="EMPTY_LEG_LIVE_PAYMENTS_ENABLED" value="false" force="true"/>
+    </php>
+</phpunit>

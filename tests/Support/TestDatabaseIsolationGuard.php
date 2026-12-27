@@ -23,8 +23,8 @@ final class TestDatabaseIsolationGuard
         return rtrim($raw, '/');
     }
 
-    /** @return 'sqlite'|'pgsql'|'phase-g-pgsql'|'phase-g2-pgsql'|'empty-leg-concurrency-pgsql' */
-    public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null, ?string $concurrencyFlag = null): string
+    /** @return 'sqlite'|'pgsql'|'phase-g-pgsql'|'phase-g2-pgsql'|'empty-leg-concurrency-pgsql'|'kevin-pgsql' */
+    public static function assertAllowed(string $environment, array $configuration, ?string $isolatedFlag, ?string $phaseGFlag = null, ?string $concurrencyFlag = null, ?string $kevinFlag = null): string
     {
         if ($environment !== 'testing') {
             throw new RuntimeException('Tests blocked: APP_ENV must be testing.');
@@ -54,6 +54,18 @@ final class TestDatabaseIsolationGuard
 
         if ($allowedPostgres) {
             return 'pgsql';
+        }
+
+        $allowedKevinPostgres = $kevinFlag === '1'
+            && $driver === 'pgsql'
+            && blank(data_get($configuration, 'connections.pgsql.url'))
+            && $host === '127.0.0.1'
+            && (string) data_get($configuration, 'connections.pgsql.port') === '55439'
+            && data_get($configuration, 'connections.pgsql.database') === 'uber_aviones_kevin_test'
+            && data_get($configuration, 'connections.pgsql.username') === 'kevin_test';
+
+        if ($allowedKevinPostgres) {
+            return 'kevin-pgsql';
         }
 
         $allowedPhaseGPostgres = $phaseGFlag === '1'

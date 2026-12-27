@@ -4,7 +4,9 @@ namespace Tests\Feature;
 
 use App\Modelos\Aeronave;
 use App\Modelos\CharterPaymentOperation;
+use App\Modelos\CharterTestPaymentAuthorization;
 use App\Modelos\ContratoReserva;
+use App\Modelos\Cotizacion;
 use App\Modelos\Pago;
 use App\Modelos\Proveedor;
 use App\Modelos\Reserva;
@@ -27,7 +29,14 @@ class ContractSignatureFinancialProtectionTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['charter_payments.payment_writes_enabled' => true]);
+        config([
+            'charter_payments.payment_writes_enabled' => true,
+            'charter_payments.test_payments_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_contract_fixture',
+            'services.stripe.test_publishable' => 'pk_test_contractfixture',
+            'services.stripe.test_webhook_secret' => 'whsec_contract_fixture',
+            'services.stripe.test_webhook_secret_mode' => 'test',
+        ]);
     }
 
     public function test_completed_signature_creates_one_reusable_pending_placeholder_and_enables_valid_flow(): void
@@ -43,19 +52,24 @@ class ContractSignatureFinancialProtectionTest extends TestCase
         $this->assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
         $this->assertSame('pago pendiente', $context['flight']->fresh()->workflow_status);
 
+        // This is a local TEST fixture: the completed signature is synthetic and
+        // therefore has no external DocuSign envelope identity.
+        $context['contract']->forceFill(['docusign_envelope_id' => null])->save();
+        $this->assertTrue((bool) $context['contract']->fresh()->is_test);
+        $this->assertNotNull($context['contract']->fresh()->completed_at);
+        $this->assertNull($context['contract']->fresh()->docusign_envelope_id);
+
         $availability = Mockery::mock(AircraftAvailabilityService::class);
-        $availability->shouldReceive('evaluateReservationPaymentAvailability')->once()->andReturn([
-            'can_pay' => true, 'hold_valid' => true, 'reservation_booked' => false,
-            'availability' => ['available' => true], 'invalid_reason' => null,
-        ]);
+        $availability->shouldNotReceive('evaluateReservationPaymentAvailability');
         $authorization = (new ReservationPaymentAuthorizationService($availability, app(CommercialSnapshotService::class)))
             ->evaluate($context['reservation']->fresh(['contract', 'payments', 'flightRequest', 'aircraft']));
-        $this->assertTrue($authorization['can_pay']);
+        $this->assertTrue($authorization['can_pay'], json_encode($authorization));
 
         $operation = app(CharterPaymentOperationService::class)->acquire(
             $context['reservation']->fresh(), $context['flight']->fresh(), $context['client']->id,
             'payment_intent', 1599000, 'USD', ['amount' => 1599000],
         );
+        $this->assertArrayNotHasKey('conflict', $operation, json_encode($operation));
         $this->assertTrue($operation['should_call_stripe']);
         $this->assertSame($result?->id, $operation['operation']->payment_id);
         $this->assertSame('stripe', $result->fresh()->provider);
@@ -241,16 +255,23 @@ class ContractSignatureFinancialProtectionTest extends TestCase
     {
         $client = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT, 'status' => 'active']);
         $providerUser = Usuario::factory()->create(['role' => Usuario::ROLE_PROVIDER, 'status' => 'active']);
+        $testAdmin = Usuario::factory()->create(['role' => Usuario::ROLE_ADMIN, 'status' => 'active']);
+        CharterTestPaymentAuthorization::query()->create([
+            'user_id' => $client->id, 'authorized_by' => $testAdmin->id, 'active' => true,
+            'reason' => 'Local contract signature Stripe TEST authorization', 'authorized_at' => now(),
+        ]);
         $provider = Proveedor::query()->create([
             'user_id' => $providerUser->id, 'company_name' => 'Contract Guard',
             'commercial_name' => 'Contract Guard', 'approval_status' => 'approved',
         ]);
+        $provider->forceFill(['is_test' => true])->save();
         $aircraft = Aeronave::query()->create([
             'provider_id' => $provider->id, 'model' => 'Citation Contract',
             'registration' => 'XA-'.strtoupper(substr(uniqid(), -7)), 'capacity' => 6,
             'base_airport' => 'MMMX', 'range_km' => 2500, 'speed_kmh' => 700,
             'hourly_rate' => 5000, 'status' => 'active', 'currency' => 'USD',
         ]);
+        $aircraft->forceFill(['is_test' => true])->save();
         $flight = SolicitudVuelo::query()->create([
             'client_id' => $client->id, 'origin' => 'MMMX', 'destination' => 'MMTO',
             'departure_datetime' => now()->addDays(5), 'passengers' => 2, 'trip_type' => 'one_way',
@@ -258,16 +279,25 @@ class ContractSignatureFinancialProtectionTest extends TestCase
             'final_price' => 15990, 'currency' => 'USD', 'status' => 'reserved',
             'workflow_status' => 'contrato pendiente', 'payment_status' => 'pending',
         ]);
+        $flight->forceFill(['is_test' => true])->save();
+        $quote = Cotizacion::query()->create([
+            'flight_request_id' => $flight->id, 'provider_id' => $provider->id, 'aircraft_id' => $aircraft->id,
+            'subtotal' => 15990, 'taxes' => 0, 'fees' => 0, 'total' => 15990,
+            'currency' => 'USD', 'status' => 'accepted', 'expires_at' => now()->addDay(),
+        ]);
+        $quote->forceFill(['is_test' => true])->save();
         $reservation = Reserva::query()->create([
             'client_id' => $client->id, 'provider_id' => $provider->id, 'aircraft_id' => $aircraft->id,
-            'flight_request_id' => $flight->id, 'reservation_code' => 'PV-CONTRACT-'.$flight->id,
+            'flight_request_id' => $flight->id, 'quote_id' => $quote->id, 'reservation_code' => 'PV-CONTRACT-'.$flight->id,
             'status' => 'pending_payment', 'total_amount' => '15990.00', 'currency' => 'USD',
         ]);
+        $reservation->forceFill(['is_test' => true])->save();
         $reservation = app(CommercialSnapshotService::class)->persistIfMissing($reservation);
         $envelopeId = 'env-contract-'.$reservation->id;
         $contract = ContratoReserva::query()->create([
             'reservation_id' => $reservation->id, 'contract_code' => 'CTR-CONTRACT-'.$reservation->id,
             'status' => 'sent', 'docusign_status' => 'sent', 'docusign_envelope_id' => $envelopeId,
+            'is_test' => true,
             'signer_name' => $client->name, 'signer_email' => $client->email,
             'client_user_id' => 'client_'.$reservation->id,
             'terms_snapshot' => [
@@ -276,6 +306,7 @@ class ContractSignatureFinancialProtectionTest extends TestCase
                 'conditions' => ['Payment due after verified signature.'],
             ],
         ]);
+        $contract->forceFill(['is_test' => true])->save();
 
         return compact('client', 'provider', 'aircraft', 'flight', 'reservation', 'contract', 'envelopeId') + [
             'snapshotHash' => $reservation->commercial_snapshot_hash,

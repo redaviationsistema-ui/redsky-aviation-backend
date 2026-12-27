@@ -58,13 +58,21 @@ class EmptyLegConcurrencyTest extends TestCase
         config(['empty_legs.bookings_enabled' => true]);
 
         $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, case when inet_server_addr() is null then 1 else 0 end as socket');
-        $this->assertSame('empty_legs_8a_concurrency', $target->name);
-        $this->assertSame('empty_legs_concurrency_test', $target->user_name);
-        $this->assertSame('127.0.0.1', $target->host);
-        $this->assertSame(55439, (int) $target->port);
-        $this->assertSame(0, (int) $target->socket);
-        $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $target->data_directory);
-        $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
+        if (getenv('KEVIN_PGSQL_ISOLATED') === '1') {
+            $this->assertSame('uber_aviones_kevin_test', $target->name);
+            $this->assertSame('kevin_test', $target->user_name);
+            $this->assertSame(5432, (int) $target->port);
+            $this->assertSame('/var/lib/postgresql/data', $target->data_directory);
+            $this->assertSame(0, (int) $target->socket);
+        } else {
+            $this->assertSame('empty_legs_8a_concurrency', $target->name);
+            $this->assertSame('empty_legs_concurrency_test', $target->user_name);
+            $this->assertSame('127.0.0.1', $target->host);
+            $this->assertSame(55439, (int) $target->port);
+            $this->assertSame(0, (int) $target->socket);
+            $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $target->data_directory);
+            $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
+        }
         $this->assertFalse(A1PreparedSchemaGuard::enabled());
         $this->assertTrue(app()->environment('testing'));
     }
@@ -599,18 +607,21 @@ class EmptyLegConcurrencyTest extends TestCase
                     'DB_CONNECTION' => 'pgsql',
                     'DB_HOST' => explode(';', (string) config('database.connections.pgsql.host'))[0],
                     'DB_PORT' => (string) config('database.connections.pgsql.port'),
-                    'DB_DATABASE' => 'empty_legs_8a_concurrency',
-                    'DB_USERNAME' => 'empty_legs_concurrency_test',
+                    'DB_DATABASE' => (string) config('database.connections.pgsql.database'),
+                    'DB_USERNAME' => (string) config('database.connections.pgsql.username'),
                     'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
                     'DB_URL' => '',
                     'DATABASE_URL' => '',
-                    'EMPTY_LEG_CONCURRENCY_DATABASE' => 'empty_legs_8a_concurrency',
-                    'EMPTY_LEG_CONCURRENCY_ISOLATED' => '1',
+                    'DB_SSLMODE' => 'disable',
                     'EMPTY_LEG_BOOKINGS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENTS_ENABLED' => 'true',
                     'EMPTY_LEG_PAYMENT_RACE_FAKE' => 'true',
                     'EMPTY_LEG_FINANCIAL_ADMIN_USER_IDS' => (string) ($input['financial_admin_user_id'] ?? ''),
                 ];
+                $workerEnv[getenv('KEVIN_PGSQL_ISOLATED') === '1' ? 'KEVIN_PGSQL_ISOLATED' : 'EMPTY_LEG_CONCURRENCY_ISOLATED'] = '1';
+                if (getenv('KEVIN_PGSQL_ISOLATED') !== '1') {
+                    $workerEnv['EMPTY_LEG_CONCURRENCY_DATABASE'] = 'empty_legs_8a_concurrency';
+                }
                 if (($input['remote_succeeded'] ?? false) === true) {
                     $workerEnv['EMPTY_LEG_RACE_INTENT_SUCCEEDED'] = 'true';
                 }

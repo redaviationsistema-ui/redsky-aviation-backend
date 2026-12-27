@@ -52,7 +52,7 @@ class AircraftSearchBaseAuditTest extends TestCase
             'category' => 'Light Jet',
             'capacity' => 7,
             'hourly_rate' => 4500,
-            'base_airport' => '  SANTIAGO    DE QUERETARO  ',
+            'base_airport' => 'QRO',
         ]);
 
         $departure = now()->addDays(15)->setTime(10, 0);

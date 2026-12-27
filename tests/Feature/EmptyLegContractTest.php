@@ -126,7 +126,7 @@ class EmptyLegContractTest extends TestCase
         $this->assertSame('pending_approval', $template->status);
         $template = $registry->approve($template, $this->client()->id, 'legal-review-fixture-001');
         $this->assertSame('approved', $template->status);
-        $template = $registry->activate($template);
+        $template = $registry->activate($template, 'live');
         $this->assertSame('active', $template->status);
 
         $this->withToken(TokenApi::issue($client));
@@ -158,7 +158,7 @@ class EmptyLegContractTest extends TestCase
         $template = $registry->createDraft($this->templateData('sign-test-'.Str::lower(Str::random(8))), $client->id);
         $template = $registry->submit($template, $client->id);
         $template = $registry->approve($template, $this->client()->id, 'legal-sign-fixture-001');
-        $registry->activate($template);
+        $registry->activate($template, 'live');
         $this->withToken(TokenApi::issue($client));
         $this->postJson($this->url($booking).'/generate', [], ['Idempotency-Key' => 'signature-contract-'.Str::random(12)])->assertCreated();
 

@@ -90,7 +90,8 @@ class AdminReservationOperationsTest extends TestCase
         ]);
 
         $crew = Usuario::factory()->create([
-            'role' => Usuario::ROLE_SOBRECARGO,
+            'role' => Usuario::ROLE_CLIENT,
+            'operational_role' => Usuario::ROLE_SOBRECARGO,
             'status' => 'active',
             'name' => 'Crew Demo',
         ]);
@@ -286,7 +287,7 @@ class AdminReservationOperationsTest extends TestCase
         ]);
 
         $reservation->update([
-            'status' => 'reserved',
+            'status' => 'pending_payment',
             'confirmed_at' => null,
         ]);
 
@@ -312,7 +313,7 @@ class AdminReservationOperationsTest extends TestCase
         ]);
         $this->assertDatabaseHas('reservations', [
             'id' => $reservation->id,
-            'status' => 'reserved',
+            'status' => 'pending_payment',
         ]);
     }
 
@@ -329,7 +330,7 @@ class AdminReservationOperationsTest extends TestCase
         ]);
 
         $reservation->update([
-            'status' => 'reserved',
+            'status' => 'pending_payment',
             'confirmed_at' => null,
         ]);
 

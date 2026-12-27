@@ -300,6 +300,71 @@ class EmptyLegContractAdminApiTest extends TestCase
         ])->assertOk();
     }
 
+    public function test_rejected_template_requires_reason_is_audited_and_cannot_be_resubmitted(): void
+    {
+        $submitter = Usuario::factory()->create(['role' => 'admin']);
+        $reviewer = Usuario::factory()->create(['role' => 'admin']);
+        $created = $this->withToken(TokenApi::issue($submitter))->postJson('/api/v1/admin/empty-leg-contract-templates', [
+            'version' => 'reject-'.Str::lower(Str::random(8)),
+            'company_snapshot' => ['legal_name' => 'Synthetic provider', 'identification' => 'SYNTHETIC-REJECT', 'contact' => 'reject@example.test'],
+            'legal_sections' => [['title' => 'Fixture', 'body' => 'Synthetic content used only for a rejection transition test.']],
+        ])->assertCreated();
+        $templateId = (int) $created->json('template.id');
+        $submitterToken = TokenApi::issue($submitter);
+        $reviewerToken = TokenApi::issue($reviewer);
+        $this->withToken($submitterToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$templateId.'/submit')->assertOk();
+        $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$templateId.'/reject', ['reason' => 'Synthetic review rejection reason.'])
+            ->assertOk()->assertJsonPath('template.status', 'rejected')
+            ->assertJsonPath('template.rejection_reason', 'Synthetic review rejection reason.');
+
+        $rejected = EmptyLegContractTemplate::query()->findOrFail($templateId);
+        $this->assertSame((int) $reviewer->id, (int) $rejected->rejected_by_user_id);
+        $this->assertNotNull($rejected->rejected_at);
+        $this->assertDatabaseHas('audit_logs', [
+            'user_id' => $reviewer->id,
+            'action' => 'empty_leg_contract_template_rejected',
+            'module' => 'empty_legs_contracts',
+            'entity_id' => $templateId,
+        ]);
+        $this->withToken($submitterToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$templateId.'/submit')->assertStatus(409);
+        $this->assertSame('rejected', $rejected->fresh()->status);
+    }
+
+    public function test_template_activation_is_scoped_independently_to_test_and_live(): void
+    {
+        $submitter = Usuario::factory()->create(['role' => 'admin']);
+        $reviewer = Usuario::factory()->create(['role' => 'admin']);
+        $submitterToken = TokenApi::issue($submitter);
+        $reviewerToken = TokenApi::issue($reviewer);
+        $templateIds = [];
+
+        foreach (['test-scope-', 'live-scope-'] as $prefix) {
+            $created = $this->withToken($submitterToken)->postJson('/api/v1/admin/empty-leg-contract-templates', [
+                'version' => $prefix.Str::lower(Str::random(8)),
+                'company_snapshot' => ['legal_name' => 'Synthetic provider', 'identification' => 'SYNTHETIC-SCOPE', 'contact' => 'scope@example.test'],
+                'legal_sections' => [['title' => 'Fixture', 'body' => 'Synthetic content used only for scoped activation testing.']],
+            ])->assertCreated();
+            $id = (int) $created->json('template.id');
+            $templateIds[] = $id;
+            $this->withToken($submitterToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$id.'/submit')->assertOk();
+            $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$id.'/approve', [
+                'approval_reference' => 'synthetic-scope-'.Str::lower(Str::random(8)),
+            ])->assertOk();
+        }
+
+        $testActivation = $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$templateIds[0].'/activate', ['scope' => 'test'])->assertOk();
+        $this->assertIsString($testActivation->json('template.test_activated_at'));
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $this->assertSame($templateIds[0], (int) $registry->active('test')?->id);
+        $this->assertNull($registry->active('live'));
+
+        $liveActivation = $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$templateIds[1].'/activate', ['scope' => 'live'])->assertOk();
+        $this->assertIsString($liveActivation->json('template.live_activated_at'));
+        $this->assertSame($templateIds[0], (int) $registry->active('test')?->id);
+        $this->assertSame($templateIds[1], (int) $registry->active('live')?->id);
+        $this->assertNull(EmptyLegContractTemplate::query()->whereNotNull('test_activated_at')->whereNotNull('live_activated_at')->first());
+    }
+
     public function test_admin_booking_detail_exposes_read_only_contract_state_and_provider_scope_is_enforced(): void
     {
         $leg = $this->leg();
@@ -342,7 +407,7 @@ class EmptyLegContractAdminApiTest extends TestCase
         ], $client->id);
         $template = $registry->submit($template, $client->id);
         $template = $registry->approve($template, $this->client()->id, 'admin-api-test-reference');
-        $registry->activate($template);
+        $registry->activate($template, 'live');
 
         $this->withToken(TokenApi::issue($client))->postJson('/api/v1/client/empty-leg-bookings/'.$booking->id.'/contract/generate', [], [
             'Idempotency-Key' => 'admin-api-contract-'.Str::random(12),

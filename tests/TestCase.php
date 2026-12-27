@@ -21,13 +21,25 @@ abstract class TestCase extends BaseTestCase
             getenv('A1_PGSQL_ISOLATED') ?: null,
             getenv('PHASE_G_PGSQL_ISOLATED') ?: null,
             getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null,
+            getenv('KEVIN_PGSQL_ISOLATED') ?: null,
         );
 
         if ($target === 'sqlite') {
             \Illuminate\Support\Facades\Http::preventStrayRequests();
         }
 
-        if ($target === 'phase-g-pgsql') {
+        if ($target === 'kevin-pgsql') {
+            $identity = $app->make('db')->connection('pgsql')->selectOne(
+                'SELECT current_database() AS database_name, current_user AS user_name, inet_server_port() AS port, current_setting(\'data_directory\') AS data_directory, current_setting(\'server_version_num\')::integer AS server_version_num'
+            );
+            if ($identity->database_name !== 'uber_aviones_kevin_test'
+                || $identity->user_name !== 'kevin_test'
+                || (int) $identity->port !== 5432
+                || $identity->data_directory !== '/var/lib/postgresql/data'
+                || (int) $identity->server_version_num < 170000) {
+                throw new \RuntimeException('Tests blocked: PostgreSQL identity does not match Kevin’s disposable Docker PostgreSQL 17 instance.');
+            }
+        } elseif ($target === 'phase-g-pgsql') {
             $identity = $app->make('db')->connection('pgsql')->selectOne(
                 'SELECT current_database() AS database_name, current_user AS user_name, current_setting(\'port\')::integer AS port, current_setting(\'data_directory\') AS data_directory, inet_server_addr() IS NULL AS socket'
             );

@@ -23,7 +23,7 @@ class CrewEvidenceTest extends TestCase
         $flight = SolicitudVuelo::create([
             'client_id' => Usuario::where('email', 'cliente@privateflights.test')->value('id'),
             'origin' => 'MMMX', 'destination' => 'MMUN', 'departure_datetime' => now()->addDay(),
-            'passengers' => 3, 'trip_type' => 'one_way', 'status' => 'confirmada', 'workflow_status' => 'flight_confirmed',
+            'passengers' => 3, 'trip_type' => 'one_way', 'status' => 'flight_confirmed', 'workflow_status' => 'flight_confirmed',
         ]);
         $op = Operacion::create([
             'flight_request_id' => $flight->id, 'provider_id' => $provider->id,

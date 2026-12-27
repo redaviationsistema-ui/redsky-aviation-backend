@@ -23,6 +23,71 @@ class EmptyLegContractConcurrencyTest extends TestCase
 {
     use EmptyLegBookingFixtures;
 
+    public function test_parallel_template_activations_leave_one_active_template_in_the_same_scope(): void
+    {
+        if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+            $this->markTestSkipped('Requires PostgreSQL and process support.');
+        }
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $reviewer = Usuario::factory()->create(['role' => 'admin']);
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $templateIds = [];
+        foreach (['activation-race-a-', 'activation-race-b-'] as $prefix) {
+            $template = $registry->createDraft([
+                'version' => $prefix.Str::lower(Str::random(8)),
+                'company_snapshot' => ['legal_name' => 'Synthetic provider', 'identification' => 'SYNTHETIC-ACTIVATION', 'contact' => 'activation@example.test'],
+                'legal_sections' => [['title' => 'Fixture', 'body' => 'Synthetic content used only for activation concurrency validation.']],
+            ], (int) $admin->id);
+            $template = $registry->submit($template, (int) $admin->id);
+            $template = $registry->approve($template, (int) $reviewer->id, 'synthetic-activation-'.Str::lower(Str::random(8)));
+            $templateIds[] = (int) $template->id;
+        }
+
+        $raceDirectory = sys_get_temp_dir().'/kevin-empty-leg-activation-race-'.bin2hex(random_bytes(8));
+        mkdir($raceDirectory, 0700);
+        $processes = [];
+        try {
+            foreach ($templateIds as $index => $templateId) {
+                $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_template_activation_worker.php')], base_path());
+                $process->setEnv([
+                    'APP_ENV' => 'testing', 'DB_CONNECTION' => 'pgsql', 'DB_HOST' => (string) config('database.connections.pgsql.host'),
+                    'DB_PORT' => (string) config('database.connections.pgsql.port'), 'DB_DATABASE' => (string) config('database.connections.pgsql.database'),
+                    'DB_USERNAME' => (string) config('database.connections.pgsql.username'), 'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
+                    'DB_URL' => '', 'DATABASE_URL' => '', 'DB_SSLMODE' => 'disable', 'KEVIN_PGSQL_ISOLATED' => '1',
+                ]);
+                $process->setInput(json_encode([
+                    'template_id' => $templateId, 'scope' => 'test', 'ready_path' => $raceDirectory.'/ready-'.$index,
+                    'go_path' => $raceDirectory.'/go',
+                ], JSON_THROW_ON_ERROR));
+                $process->start();
+                $processes[] = $process;
+            }
+            $deadline = microtime(true) + 15;
+            while ((! file_exists($raceDirectory.'/ready-0') || ! file_exists($raceDirectory.'/ready-1')) && microtime(true) < $deadline) {
+                usleep(10000);
+            }
+            $this->assertFileExists($raceDirectory.'/ready-0');
+            $this->assertFileExists($raceDirectory.'/ready-1');
+            file_put_contents($raceDirectory.'/go', 'go');
+            foreach ($processes as $process) {
+                $this->assertSame(0, $process->wait(), $process->getErrorOutput());
+                $result = json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+                $this->assertSame('active', $result['status']);
+            }
+            $this->assertSame(1, EmptyLegContractTemplate::query()->whereNotNull('test_activated_at')->count());
+            $this->assertNotNull($registry->active('test'));
+            $this->assertNull($registry->active('live'));
+        } finally {
+            foreach ($processes as $process) {
+                if ($process->isRunning()) $process->stop(1);
+            }
+            EmptyLegContractTemplate::query()->whereIn('id', $templateIds)->delete();
+            Usuario::query()->whereKey($admin->id)->delete();
+            Usuario::query()->whereKey($reviewer->id)->delete();
+            File::deleteDirectory($raceDirectory);
+        }
+    }
+
     public function test_synthetic_publication_cleanup_uses_event_uuid_and_preserves_unrelated_events_after_failure(): void
     {
         $leg = $this->leg();
@@ -81,13 +146,21 @@ class EmptyLegContractConcurrencyTest extends TestCase
         if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
             $this->markTestSkipped('Requires PostgreSQL and process support.');
         }
+        $kevinTarget = getenv('KEVIN_PGSQL_ISOLATED') === '1';
         $identity = DB::selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir');
-        $this->assertSame('empty_legs_8a_concurrency', $identity->db);
-        $this->assertSame('empty_legs_concurrency_test', $identity->usr);
-        $this->assertSame('127.0.0.1', $identity->host);
-        $this->assertSame(55439, (int) $identity->port);
-        $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $identity->data_dir);
-        $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
+        if ($kevinTarget) {
+            $this->assertSame('uber_aviones_kevin_test', $identity->db);
+            $this->assertSame('kevin_test', $identity->usr);
+            $this->assertSame(5432, (int) $identity->port);
+            $this->assertSame('/var/lib/postgresql/data', $identity->data_dir);
+        } else {
+            $this->assertSame('empty_legs_8a_concurrency', $identity->db);
+            $this->assertSame('empty_legs_concurrency_test', $identity->usr);
+            $this->assertSame('127.0.0.1', $identity->host);
+            $this->assertSame(55439, (int) $identity->port);
+            $this->assertStringStartsWith('/tmp/skygroup-empty-leg-concurrency.', $identity->data_dir);
+            $this->assertSame('1', getenv('EMPTY_LEG_CONCURRENCY_ISOLATED'));
+        }
 
         $client = $this->client();
         $leg = $this->leg();
@@ -110,6 +183,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
             'stripe_idempotency_key' => 'contract-race-'.Str::random(24), 'stripe_status' => 'succeeded', 'paid_at' => now(),
         ]);
         $registry = app(EmptyLegContractTemplateRegistry::class);
+        $templateCountBefore = EmptyLegContractTemplate::query()->count();
         $template = $registry->createDraft([
             'version' => 'race-'.Str::lower(Str::random(10)),
             'company_snapshot' => ['legal_name' => 'Synthetic Company', 'identification' => 'SYNTHETIC', 'contact' => 'synthetic@example.test'],
@@ -118,7 +192,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
         $template = $registry->submit($template, $client->id);
         $reviewer = $this->client();
         $template = $registry->approve($template, $reviewer->id, 'concurrency-fixture-reference');
-        $registry->activate($template);
+        $registry->activate($template, 'live');
 
         $raceDirectory = sys_get_temp_dir().'/empty-leg-contract-race-'.bin2hex(random_bytes(8));
         mkdir($raceDirectory, 0700);
@@ -128,12 +202,17 @@ class EmptyLegContractConcurrencyTest extends TestCase
         try {
             foreach ([1, 2] as $worker) {
                 $process = new Process([PHP_BINARY, base_path('tests/Support/empty_leg_contract_generation_worker.php')], base_path());
-                $process->setEnv([
-                    'APP_ENV' => 'testing', 'EMPTY_LEG_CONCURRENCY_ISOLATED' => '1', 'DB_CONNECTION' => 'pgsql',
-                    'DB_HOST' => '127.0.0.1', 'DB_PORT' => '55439', 'DB_DATABASE' => 'empty_legs_8a_concurrency',
-                    'DB_USERNAME' => 'empty_legs_concurrency_test', 'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
+                $processEnvironment = [
+                    'APP_ENV' => 'testing', 'DB_CONNECTION' => 'pgsql',
+                    'DB_HOST' => (string) config('database.connections.pgsql.host'),
+                    'DB_PORT' => (string) config('database.connections.pgsql.port'),
+                    'DB_DATABASE' => (string) config('database.connections.pgsql.database'),
+                    'DB_USERNAME' => (string) config('database.connections.pgsql.username'),
+                    'DB_PASSWORD' => (string) config('database.connections.pgsql.password'),
                     'DB_URL' => '', 'DATABASE_URL' => '', 'CHARTER_PRIVATE_STORAGE_DRIVER' => 'local',
-                ]);
+                ];
+                $processEnvironment[$kevinTarget ? 'KEVIN_PGSQL_ISOLATED' : 'EMPTY_LEG_CONCURRENCY_ISOLATED'] = '1';
+                $process->setEnv($processEnvironment);
                 $process->setInput(json_encode([
                     'worker_name' => 'empty-leg-contract-worker-'.$worker.'-'.Str::random(6),
                     'booking_id' => $booking->id, 'client_id' => $client->id,
@@ -163,7 +242,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
             $this->assertSame(1, EmptyLegContractDocument::query()->whereHas('contract', fn ($query) => $query->where('empty_leg_booking_id', $booking->id))->count());
             $events = EmptyLegContractEvent::query()->where('empty_leg_booking_id', $booking->id)->get(['event', 'reason_code', 'idempotency_key_hash']);
             $this->assertCount(2, $events, json_encode($events->toArray(), JSON_THROW_ON_ERROR));
-            $this->assertDatabaseCount('empty_leg_contract_templates', 1);
+            $this->assertDatabaseCount('empty_leg_contract_templates', $templateCountBefore + 1);
         } finally {
             foreach ($processes as $process) {
                 if ($process->isRunning()) {

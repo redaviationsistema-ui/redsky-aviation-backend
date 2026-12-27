@@ -13,22 +13,11 @@ return new class extends Migration
 
         DB::unprepared(<<<'SQL'
 DO $$
-DECLARE
-    constraint_name text;
 BEGIN
-    -- Drop the existing CHECK constraint on the status column
-    SELECT con.conname
-      INTO constraint_name
-      FROM pg_constraint con
-      INNER JOIN pg_class rel ON rel.oid = con.conrelid
-      INNER JOIN pg_namespace nsp ON nsp.oid = con.connamespace
-     WHERE rel.relname = 'flight_requests'
-       AND con.contype = 'c'
-       AND pg_get_constraintdef(con.oid) ILIKE '%status%';
-
-    IF constraint_name IS NOT NULL THEN
-        EXECUTE format('ALTER TABLE flight_requests DROP CONSTRAINT %I', constraint_name);
-    END IF;
+    -- Match the exact constraint name: the previous broad definition search
+    -- could remove workflow_status instead and leave this name in place.
+    ALTER TABLE flight_requests
+        DROP CONSTRAINT IF EXISTS flight_requests_status_check;
 
     -- Add the new expanded CHECK constraint for the status column
     ALTER TABLE flight_requests

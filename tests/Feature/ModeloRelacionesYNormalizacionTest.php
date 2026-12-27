@@ -164,7 +164,7 @@ class ModeloRelacionesYNormalizacionTest extends TestCase
             'passengers' => 4,
             'trip_type' => 'one_way',
             'status' => 'pending',
-            'workflow_status' => 'draft',
+            'workflow_status' => 'pendiente',
         ]);
 
         $payment = Pago::create([

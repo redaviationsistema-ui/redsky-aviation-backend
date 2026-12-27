@@ -19,7 +19,6 @@ use App\Servicios\Pagos\CharterStripeRefundGateway;
 use App\Servicios\Contratos\ContratoReservaServicio;
 use App\Servicios\Contratos\DocuSignServicio;
 use App\Servicios\Reservas\CommercialSnapshotService;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
@@ -32,8 +31,6 @@ use Tests\TestCase;
 
 class CharterPaymentOperationConcurrencyTest extends TestCase
 {
-    use RefreshDatabase;
-
     /** @var array<int, array<string, int>> */
     private array $syntheticReservationContexts = [];
 
@@ -73,11 +70,6 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         if ($cleanupErrors !== []) {
             throw new \RuntimeException('Synthetic Charter fixture cleanup failed: '.implode('; ', $cleanupErrors));
         }
-    }
-
-    protected function beginDatabaseTransaction(): void
-    {
-        // The forked workers must see committed fixture rows on independent PostgreSQL connections.
     }
 
     public function test_independent_processes_share_one_operation_and_lock_out_a_second_channel(): void
@@ -521,6 +513,9 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $this->syntheticTemporaryDirectories[] = $directory;
         $barrier = $directory.'/go';
         $children = [];
+        // Do not fork while the parent owns a live PDO socket. A fork duplicates the
+        // client descriptor, so child disconnects can corrupt the parent's protocol.
+        DB::disconnect('pgsql');
         foreach ($workers as $index => $worker) {
             $pid = pcntl_fork();
             if ($pid === -1) throw new \RuntimeException('Unable to fork webhook worker.');
@@ -529,10 +524,13 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     putenv('CHARTER_PAYMENT_WRITES_ENABLED=true');
                     DB::disconnect('pgsql'); DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
+                    \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+                    \Illuminate\Support\Facades\Facade::setFacadeApplication($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                    $this->attachIndependentPostgresSession();
                     config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
-                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
+                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null, getenv('KEVIN_PGSQL_ISOLATED') ?: null);
                     app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
                     {
                         public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
@@ -540,10 +538,14 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                         { return ['mode' => (string) $operation->stripe_mode, 'livemode' => (bool) $operation->livemode, 'authorization_id' => null]; }
                     });
                     $identity = DB::connection('pgsql')->selectOne('SELECT current_database() db, current_user usr, host(inet_server_addr()) host, inet_server_port() port, current_setting(\'data_directory\') data_dir, pg_backend_pid() backend_pid');
-                    if ($identity->db !== 'empty_legs_8a_concurrency' || $identity->usr !== 'empty_legs_concurrency_test'
-                        || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55439
-                        || ! str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.')) {
+                    $kevinTarget = getenv('KEVIN_PGSQL_ISOLATED') === '1';
+                    $identityAllowed = $kevinTarget
+                        ? $identity->db === 'uber_aviones_kevin_test' && $identity->usr === 'kevin_test'
+                            && (int) $identity->port === 5432 && $identity->data_dir === '/var/lib/postgresql/data'
+                        : $identity->db === 'empty_legs_8a_concurrency' && $identity->usr === 'empty_legs_concurrency_test'
+                            && $identity->host === '127.0.0.1' && (int) $identity->port === 55439
+                            && str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.');
+                    if (! $identityAllowed) {
                         throw new \RuntimeException('Webhook worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -688,6 +690,8 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $barrier = $directory.'/go';
         $children = [];
 
+        // Each child must establish its own PostgreSQL session after fork.
+        DB::disconnect('pgsql');
         foreach ($workers as $index => $worker) {
             $pid = pcntl_fork();
             if ($pid === -1) {
@@ -699,10 +703,13 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     DB::disconnect('pgsql');
                     DB::purge('pgsql');
                     $application = require base_path('bootstrap/app.php');
+                    \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+                    \Illuminate\Support\Facades\Facade::setFacadeApplication($application);
                     $application->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                    $this->attachIndependentPostgresSession();
                     config(['charter_payments.payment_writes_enabled' => true, 'charter_payments.live_payments_enabled' => true]);
                     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
-                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
+                        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null, getenv('KEVIN_PGSQL_ISOLATED') ?: null);
                     app()->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
                     {
                         public function forNewOperation(Reserva $reservation, int $userId): array { return ['mode' => 'live', 'livemode' => true, 'authorization_id' => null]; }
@@ -712,11 +719,14 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
                     $identity = DB::connection('pgsql')->selectOne(
                         'SELECT current_database() AS db, current_user AS usr, host(inet_server_addr()) AS host, inet_server_port() AS port, current_setting(\'data_directory\') AS data_dir'
                     );
-                    if ($identity->db !== 'empty_legs_8a_concurrency'
-                        || $identity->usr !== 'empty_legs_concurrency_test'
-                        || $identity->host !== '127.0.0.1'
-                        || (int) $identity->port !== 55439
-                        || ! str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.')) {
+                    $kevinTarget = getenv('KEVIN_PGSQL_ISOLATED') === '1';
+                    $identityAllowed = $kevinTarget
+                        ? $identity->db === 'uber_aviones_kevin_test' && $identity->usr === 'kevin_test'
+                            && (int) $identity->port === 5432 && $identity->data_dir === '/var/lib/postgresql/data'
+                        : $identity->db === 'empty_legs_8a_concurrency' && $identity->usr === 'empty_legs_concurrency_test'
+                            && $identity->host === '127.0.0.1' && (int) $identity->port === 55439
+                            && str_starts_with($identity->data_dir, '/tmp/skygroup-empty-leg-concurrency.');
+                    if (! $identityAllowed) {
                         throw new \RuntimeException('Worker connected to an unexpected database.');
                     }
                     file_put_contents($directory.'/ready-'.$index, 'ready');
@@ -819,6 +829,20 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
         $this->forgetSyntheticDirectory($directory);
 
         return $results;
+    }
+
+    private function attachIndependentPostgresSession(): void
+    {
+        $database = config('database.connections.pgsql');
+        $dsn = sprintf('pgsql:host=%s;port=%s;dbname=%s;sslmode=%s',
+            $database['host'], $database['port'], $database['database'], $database['sslmode'] ?? 'disable');
+        $pdo = new \PDO($dsn, $database['username'], $database['password'], [
+            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+
+        DB::purge('pgsql');
+        DB::connection('pgsql')->setPdo($pdo);
     }
 
     private function createReservationContext(string $code): array

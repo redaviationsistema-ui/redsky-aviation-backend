@@ -35,4 +35,5 @@ enum EstadoWorkflowSolicitud: string
     case Finalizada = 'finalizada';
     case Cancelada = 'cancelada';
     case Expirada = 'expirada';
+    case PaymentReviewRequired = 'payment_review_required';
 }

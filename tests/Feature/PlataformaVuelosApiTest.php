@@ -922,8 +922,8 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'operador_asignado',
-            'workflow_status' => 'tracking_live',
+            'status' => 'matched',
+            'workflow_status' => 'operador_asignado',
         ]);
 
         Operacion::query()->create([
@@ -976,7 +976,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1041,7 +1041,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1115,7 +1115,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'payment_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'payment_confirmed',
@@ -1152,7 +1152,7 @@ class PlataformaVuelosApiTest extends TestCase
         $secondCrew = Usuario::factory()->create([
             'name' => 'Sobrecargo Reasignada',
             'email' => 'sobrecargo.reasignada@test.com',
-            'role' => Usuario::ROLE_SOBRECARGO,
+            'role' => Usuario::ROLE_CLIENT,
             'operational_role' => Usuario::ROLE_SOBRECARGO,
             'status' => 'active',
         ]);
@@ -1179,7 +1179,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1252,7 +1252,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => $departure,
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1306,7 +1306,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => $pastDeparture,
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1353,7 +1353,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => $departure,
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1400,7 +1400,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => $departure,
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'presentation_time' => '11:00',
@@ -1459,7 +1459,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => $pastDeparture,
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'presentation_time' => now()->copy()->addHours(2)->format('H:i'),
@@ -1570,7 +1570,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1582,7 +1582,7 @@ class PlataformaVuelosApiTest extends TestCase
             'flight_request_id' => $flightRequest->id,
             'provider_id' => $provider->id,
             'aircraft_id' => $aircraft->id,
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
         ]);
 
         $this->withToken($adminToken)
@@ -1618,7 +1618,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'payment_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'payment_confirmed',
@@ -1670,7 +1670,7 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 1,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
             'visibility_payload' => [
                 'operational_status' => 'flight_confirmed',
@@ -1917,8 +1917,8 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDay(),
             'passengers' => 4,
             'trip_type' => 'one_way',
-            'status' => 'operador_asignado',
-            'workflow_status' => 'operator_assigned',
+            'status' => 'matched',
+            'workflow_status' => 'operador_asignado',
         ]);
 
         $operation = Operacion::query()->create([
@@ -1926,7 +1926,7 @@ class PlataformaVuelosApiTest extends TestCase
             'provider_id' => $provider->id,
             'aircraft_id' => $aircraft->id,
             'sobrecargo_user_id' => $sobrecargo->id,
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'crew_status' => 'crew_confirmed',
         ]);
 
@@ -1992,8 +1992,8 @@ class PlataformaVuelosApiTest extends TestCase
             'departure_datetime' => now()->addDays(2),
             'passengers' => 5,
             'trip_type' => 'one_way',
-            'status' => 'operador_asignado',
-            'workflow_status' => 'operator_assigned',
+            'status' => 'matched',
+            'workflow_status' => 'operador_asignado',
         ]);
 
         $operation = Operacion::query()->create([
@@ -2001,7 +2001,7 @@ class PlataformaVuelosApiTest extends TestCase
             'provider_id' => $provider->id,
             'aircraft_id' => $aircraft->id,
             'sobrecargo_user_id' => $crew->id,
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'crew_status' => 'crew_confirmed',
         ]);
 

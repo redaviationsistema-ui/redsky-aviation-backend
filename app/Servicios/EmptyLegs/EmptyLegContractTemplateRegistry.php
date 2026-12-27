@@ -108,6 +108,9 @@ class EmptyLegContractTemplateRegistry
     {
         abort_unless(in_array($scope, ['test', 'live'], true), 422, 'contract_template_scope_invalid');
         return DB::transaction(function () use ($template, $scope) {
+            if (DB::getDriverName() === 'pgsql') {
+                DB::select('SELECT pg_advisory_xact_lock(20261226, ?)', [$scope === 'test' ? 1 : 2]);
+            }
             $locked = EmptyLegContractTemplate::query()->lockForUpdate()->findOrFail($template->id);
             abort_unless(in_array($locked->status, ['approved', 'active'], true) && $locked->approved_at && $locked->approval_reference, 409, 'template_not_approved');
             abort_unless($this->integrityValid($locked), 409, 'template_integrity_invalid');

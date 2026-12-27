@@ -288,6 +288,7 @@ class ClientAccessBillingFlowTest extends TestCase
 
     public function test_me_and_access_status_prioritize_user_access_expiry_as_source_of_truth(): void
     {
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-26 12:00:00', 'America/Mexico_City'));
         $this->seed();
 
         $user = Usuario::query()->create([

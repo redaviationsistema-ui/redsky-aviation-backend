@@ -42,7 +42,7 @@ class CrewWorkflowHardeningTest extends TestCase
     public function test_crew_cannot_access_another_crews_workflow_or_incident(): void
     {
         [$operation, $owner] = $this->crewOperation();
-        $other = Usuario::factory()->create(['email' => 'other.crew@test.com', 'role' => Usuario::ROLE_SOBRECARGO, 'operational_role' => Usuario::ROLE_SOBRECARGO]);
+        $other = Usuario::factory()->create(['email' => 'other.crew@test.com', 'role' => Usuario::ROLE_CLIENT, 'operational_role' => Usuario::ROLE_SOBRECARGO]);
         $token = $this->postJson('/api/v1/auth/login', ['email' => $other->email, 'password' => 'password'])->assertOk()->json('token');
 
         $this->withToken($token)->getJson("/api/v1/sobrecargo/operations/{$operation->id}/workflow")->assertForbidden();
@@ -187,7 +187,7 @@ class CrewWorkflowHardeningTest extends TestCase
     public function test_notification_endpoints_are_paginated_and_protected_against_idor(): void
     {
         [$operation, $crew, $token] = $this->crewOperation();
-        $other = Usuario::factory()->create(['role' => Usuario::ROLE_SOBRECARGO, 'operational_role' => Usuario::ROLE_SOBRECARGO]);
+        $other = Usuario::factory()->create(['role' => Usuario::ROLE_CLIENT, 'operational_role' => Usuario::ROLE_SOBRECARGO]);
         $own = Notificacion::create(['user_id' => $crew->id, 'type' => 'new_assignment', 'title' => 'Propia', 'message' => 'Mensaje']);
         $foreign = Notificacion::create(['user_id' => $other->id, 'type' => 'new_assignment', 'title' => 'Ajena', 'message' => 'Mensaje']);
 
@@ -233,7 +233,7 @@ class CrewWorkflowHardeningTest extends TestCase
             'return_datetime' => now()->addDays(4),
             'passengers' => 2,
             'trip_type' => 'one_way',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
         ]);
         Operacion::create([
@@ -253,7 +253,7 @@ class CrewWorkflowHardeningTest extends TestCase
             'return_datetime' => now()->addDays(6),
             'passengers' => 4,
             'trip_type' => 'round_trip',
-            'status' => 'confirmada',
+            'status' => 'flight_confirmed',
             'workflow_status' => 'flight_confirmed',
         ]);
         $realAssignmentWithoutSnapshot = Operacion::create([
@@ -384,7 +384,7 @@ class CrewWorkflowHardeningTest extends TestCase
         $flight = SolicitudVuelo::create([
             'client_id' => $client->id, 'origin' => 'MMMX', 'destination' => 'MMUN',
             'departure_datetime' => now()->addDay(), 'return_datetime' => now()->addDays(2),
-            'passengers' => 3, 'trip_type' => 'round_trip', 'status' => 'confirmada', 'workflow_status' => 'flight_confirmed',
+            'passengers' => 3, 'trip_type' => 'round_trip', 'status' => 'flight_confirmed', 'workflow_status' => 'flight_confirmed',
         ]);
         $operation = Operacion::create([
             'flight_request_id' => $flight->id, 'provider_id' => $provider->id, 'aircraft_id' => $aircraft->id,

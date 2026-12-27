@@ -18,6 +18,27 @@ class TestDatabaseIsolationGuardTest extends TestCase
         self::assertSame('pgsql', TestDatabaseIsolationGuard::assertAllowed('testing', $this->configuration('pgsql'), '1'));
     }
 
+    public function test_exact_kevin_docker_postgres_target_requires_its_own_gate(): void
+    {
+        $config = $this->configuration('pgsql');
+        $config['connections']['pgsql'] = [
+            ...$config['connections']['pgsql'], 'port' => '55439',
+            'database' => 'uber_aviones_kevin_test', 'username' => 'kevin_test',
+        ];
+        self::assertSame('kevin-pgsql', TestDatabaseIsolationGuard::assertAllowed('testing', $config, null, null, null, '1'));
+
+        foreach ([['database' => 'skygroup_a1_charter_test_fresh'], ['username' => 'other_user'], ['port' => '55433'], ['host' => 'db.example.test']] as $override) {
+            $changed = $config;
+            $changed['connections']['pgsql'] = [...$changed['connections']['pgsql'], ...$override];
+            try {
+                TestDatabaseIsolationGuard::assertAllowed('testing', $changed, null, null, null, '1');
+                self::fail('A changed Kevin PostgreSQL identity was allowed.');
+            } catch (RuntimeException $exception) {
+                self::assertStringContainsString('not an explicitly authorized', $exception->getMessage());
+            }
+        }
+    }
+
     public function test_exact_phase_g_concurrency_postgres_target_is_allowed_without_connecting(): void
     {
         foreach (['phase_g_empty_legs_concurrency', 'phase_g_full_regression', 'phase_g_laravel_regression', 'phase_g_original_migrations'] as $database) {

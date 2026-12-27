@@ -26,14 +26,20 @@ $app->make(ConsoleKernel::class)->bootstrap();
 $target = DB::selectOne('select current_database() as name, current_user as user_name, current_setting(\'port\')::integer as port, current_setting(\'data_directory\') as data_directory, host(inet_server_addr()) as host, case when inet_server_addr() is null then 1 else 0 end as socket');
 try {
     TestDatabaseIsolationGuard::assertAllowed(app()->environment(), config('database'), getenv('A1_PGSQL_ISOLATED') ?: null,
-        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null);
+        getenv('PHASE_G_PGSQL_ISOLATED') ?: null, getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') ?: null, getenv('KEVIN_PGSQL_ISOLATED') ?: null);
 } catch (\Throwable) {
     exit(2);
 }
-if (! $app->environment('testing') || getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') !== '1'
-    || $target->name !== 'empty_legs_8a_concurrency' || $target->user_name !== 'empty_legs_concurrency_test'
-    || $target->host !== '127.0.0.1' || (int) $target->port !== 55439 || (int) $target->socket !== 0
-    || ! str_starts_with($target->data_directory, '/tmp/skygroup-empty-leg-concurrency.')) {
+$kevinTarget = getenv('KEVIN_PGSQL_ISOLATED') === '1';
+$identityAllowed = $kevinTarget
+    ? $target->name === 'uber_aviones_kevin_test' && $target->user_name === 'kevin_test'
+        && (int) $target->port === 5432 && $target->data_directory === '/var/lib/postgresql/data'
+        && (int) $target->socket === 0
+    : getenv('EMPTY_LEG_CONCURRENCY_ISOLATED') === '1'
+        && $target->name === 'empty_legs_8a_concurrency' && $target->user_name === 'empty_legs_concurrency_test'
+        && $target->host === '127.0.0.1' && (int) $target->port === 55439 && (int) $target->socket === 0
+        && str_starts_with($target->data_directory, '/tmp/skygroup-empty-leg-concurrency.');
+if (! $app->environment('testing') || ! $identityAllowed) {
     exit(2);
 }
 

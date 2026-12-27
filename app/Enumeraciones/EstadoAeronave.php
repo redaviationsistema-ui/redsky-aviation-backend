@@ -8,4 +8,5 @@ enum EstadoAeronave: string
     case Inactive = 'inactive';
     case Maintenance = 'maintenance';
     case Blocked = 'blocked';
+    case TrialActive = 'trial_active';
 }

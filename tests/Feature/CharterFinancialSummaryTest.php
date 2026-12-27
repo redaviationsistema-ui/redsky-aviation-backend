@@ -135,7 +135,10 @@ class CharterFinancialSummaryTest extends TestCase
         $gateway->shouldReceive('createRefund')->once()->withArgs(function ($payload, $key) use ($payment) {
             return $payload['payment_intent'] === $payment->stripe_payment_intent_id
                 && $payload['amount'] === 250000 && str_starts_with($key, 'charter-refund-');
-        })->andReturn((object) ['id' => 're_mock_pending', 'status' => 'pending', 'amount' => 250000, 'currency' => 'usd']);
+        })->andReturnUsing(fn ($payload) => (object) [
+            'id' => 're_mock_pending', 'status' => 'pending', 'amount' => 250000, 'currency' => 'usd',
+            'livemode' => false, 'metadata' => $payload['metadata'],
+        ]);
         $this->app->instance(CharterStripeRefundGateway::class, $gateway);
 
         $response = $this->withToken(TokenApi::issue($admin, 'refund-admin'))
@@ -186,7 +189,8 @@ class CharterFinancialSummaryTest extends TestCase
         $gateway->shouldReceive('createRefund')->twice()->andReturnUsing(function ($payload, $key) use (&$keys) {
             $keys[] = $key;
             if (count($keys) === 1) throw new \RuntimeException('simulated Stripe transport timeout');
-            return (object) ['id' => 're_recovered', 'status' => 'succeeded', 'amount' => $payload['amount'], 'currency' => 'usd'];
+            return (object) ['id' => 're_recovered', 'status' => 'succeeded', 'amount' => $payload['amount'], 'currency' => 'usd',
+                'livemode' => false, 'metadata' => $payload['metadata']];
         });
         $this->app->instance(CharterStripeRefundGateway::class, $gateway);
         $path = '/api/v1/admin/charter-finance/payments/'.$payment->id.'/refunds';
@@ -212,8 +216,9 @@ class CharterFinancialSummaryTest extends TestCase
             'charter_payments.reconciliation_user_ids' => [$admin->id],
             'charter_payments.reconciliation_enabled' => true, 'services.stripe.secret' => 'sk_test_unit']);
         $gateway = \Mockery::mock(CharterStripeRefundGateway::class);
-        $gateway->shouldReceive('retrievePaymentIntent')->once()->with('pi_abc123')
-            ->andReturn((object) ['status' => 'succeeded', 'amount_received' => 1599000, 'currency' => 'usd']);
+        $gateway->shouldReceive('retrievePaymentIntent')->once()->with('pi_abc123', 'test')
+            ->andReturn((object) ['status' => 'succeeded', 'amount_received' => 1599000, 'currency' => 'usd',
+                'livemode' => false, 'metadata' => (object) ['financial_product' => 'charter_reservation', 'payment_mode' => 'test']]);
         $this->app->instance(CharterStripeRefundGateway::class, $gateway);
 
         $this->withToken(TokenApi::issue($admin, 'reconcile-admin'))
@@ -557,6 +562,8 @@ class CharterFinancialSummaryTest extends TestCase
             'flight_request_id' => $ctx['flight']->id, 'payment_type' => 'reservation', 'amount' => '15990.00',
             'currency' => 'USD', 'provider' => 'stripe', 'status' => 'paid',
             'stripe_payment_intent_id' => 'pi_summary_'.$ctx['reservation']->id.'_'.bin2hex(random_bytes(3)),
+            'stripe_mode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? 'test' : null,
+            'livemode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? false : null,
         ], $overrides));
     }
 
@@ -590,6 +597,7 @@ class CharterFinancialSummaryTest extends TestCase
             'reservation_id' => $ctx['reservation']->id, 'flight_request_id' => $ctx['flight']->id,
             'stripe_payment_intent_id' => 'pi_exception_'.$ctx['reservation']->id.'_'.bin2hex(random_bytes(3)),
             'amount_minor' => 1599000, 'currency' => 'USD', 'status' => 'open',
+            'stripe_mode' => 'test', 'livemode' => false,
             'code' => 'charter_test_exception', 'details' => json_encode([]), 'created_at' => now(), 'updated_at' => now(),
         ], $overrides);
         $data['details'] = json_encode($data['details']);

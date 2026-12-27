@@ -287,7 +287,7 @@ class PrepararEmptyLegsA1FixturesComando extends Command
         $this->manifest['template_ids'][] = (int) $active->id;
         $active = $registry->submit($active, (int) $this->manifest['accounts']['contract_admin']['user_id']);
         $active = $registry->approve($active, (int) $this->manifest['accounts']['template_approver']['user_id'], 'A1-SYNTHETIC-'.$this->shortBatch());
-        $active = $registry->activate($active);
+        $active = $registry->activate($active, 'test');
         $this->manifest['scenario_ids']['template_active_id'] = (int) $active->id;
         $this->saveManifest();
         $retired = $registry->createDraft($this->templateData('a1-retired-'.$this->shortBatch()), (int) $this->manifest['accounts']['contract_admin']['user_id']);

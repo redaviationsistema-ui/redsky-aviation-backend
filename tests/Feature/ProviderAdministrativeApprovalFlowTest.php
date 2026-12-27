@@ -296,7 +296,6 @@ class ProviderAdministrativeApprovalFlowTest extends TestCase
 
     public function test_admin_provider_payloads_include_normalized_status_summary(): void
     {
-        $this->seed();
 
         $admin = $this->createAdmin();
         $provider = $this->createProviderForReview([
@@ -315,7 +314,7 @@ class ProviderAdministrativeApprovalFlowTest extends TestCase
         $listProvider = collect($listResponse->json('providers.data', []))
             ->firstWhere('provider_id', $provider->id);
 
-        $this->assertNotNull($listProvider);
+        $this->assertNotNull($listProvider, json_encode($listResponse->json()));
         $this->assertSame('approved', $listProvider['provider_status_summary']['status'] ?? null);
         $this->assertSame(6, $listProvider['provider_status_summary']['document_summary']['approved'] ?? null);
         $this->assertSame('no_aircraft', $listProvider['provider_status_summary']['fleet_summary']['status'] ?? null);

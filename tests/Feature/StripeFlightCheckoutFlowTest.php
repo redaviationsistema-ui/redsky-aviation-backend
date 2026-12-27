@@ -33,7 +33,14 @@ class StripeFlightCheckoutFlowTest extends TestCase
     {
         parent::setUp();
         // This suite explicitly exercises Stripe creation using mocked SDK aliases.
-        config(['charter_payments.payment_writes_enabled' => true]);
+        config([
+            'charter_payments.payment_writes_enabled' => true,
+            'charter_payments.test_payments_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_backend_checkout',
+            'services.stripe.test_publishable' => 'pk_test_backendcheckout',
+            'services.stripe.test_webhook_secret' => 'whsec_backend_checkout',
+            'services.stripe.test_webhook_secret_mode' => 'test',
+        ]);
     }
 
     protected function tearDown(): void
@@ -390,6 +397,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'user_id' => $admin->id, 'authorized_by' => $admin->id, 'active' => true,
             'reason' => 'verified_demo_environment_system_principal', 'authorized_at' => now(),
         ]);
+        CharterTestPaymentAuthorization::query()->where('user_id', $context['user']->id)->delete();
         $context['provider']->forceFill(['is_test' => true])->save();
         $context['aircraft']->forceFill(['is_test' => true])->save();
         $context['flightRequest']->forceFill(['is_test' => true])->save();
@@ -1011,8 +1019,10 @@ class StripeFlightCheckoutFlowTest extends TestCase
 
     private function configureStripe(): void
     {
-        config()->set('services.stripe.secret', 'sk_test_backend_checkout');
-        config()->set('services.stripe.publishable', 'pk_test_backend_checkout');
+        config()->set('services.stripe.test_secret', 'sk_test_backend_checkout');
+        config()->set('services.stripe.test_publishable', 'pk_test_backendcheckout');
+        config()->set('services.stripe.test_webhook_secret', 'whsec_backend_checkout');
+        config()->set('services.stripe.test_webhook_secret_mode', 'test');
     }
 
     private function makeOpenCheckoutSession(string $sessionId, string $flightRequestId): StripeCheckoutSession
@@ -1093,6 +1103,18 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'status' => 'active',
             'email' => 'cliente.stripe@test.dev',
         ]);
+        $testAdmin = Usuario::factory()->create([
+            'role' => Usuario::ROLE_ADMIN,
+            'status' => 'active',
+            'email' => 'stripe-fixture-admin@test.dev',
+        ]);
+        CharterTestPaymentAuthorization::query()->create([
+            'user_id' => $user->id,
+            'authorized_by' => $testAdmin->id,
+            'active' => true,
+            'reason' => 'Local Stripe TEST fixture authorization',
+            'authorized_at' => now(),
+        ]);
 
         $providerUser = Usuario::factory()->create([
             'role' => Usuario::ROLE_PROVIDER,
@@ -1106,6 +1128,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'commercial_name' => 'Provider Stripe',
             'approval_status' => 'approved',
         ]);
+        $provider->forceFill(['is_test' => true])->save();
 
         $aircraft = Aeronave::query()->create([
             'provider_id' => $provider->id,
@@ -1121,6 +1144,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'status' => 'active',
             'currency' => 'USD',
         ]);
+        $aircraft->forceFill(['is_test' => true])->save();
 
         $flightRequest = SolicitudVuelo::query()->create([
             'client_id' => $user->id,
@@ -1147,6 +1171,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             ],
             'stripe_checkout_session_id' => $checkoutSessionId !== '' ? $checkoutSessionId : null,
         ]);
+        $flightRequest->forceFill(['is_test' => true])->save();
 
         $quote = Cotizacion::query()->create([
             'flight_request_id' => $flightRequest->id,
@@ -1160,6 +1185,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'status' => 'accepted',
             'expires_at' => now()->addDays(2),
         ]);
+        $quote->forceFill(['is_test' => true])->save();
 
         $reservation = Reserva::query()->create([
             'client_id' => $user->id,
@@ -1172,6 +1198,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'total_amount' => 15990,
             'currency' => 'USD',
         ]);
+        $reservation->forceFill(['is_test' => true])->save();
         $reservation = app(\App\Servicios\Reservas\CommercialSnapshotService::class)->persistIfMissing($reservation);
         $contractTerms = [
             ...$reservation->commercial_snapshot,
@@ -1179,19 +1206,21 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'conditions' => ['test conditions'],
         ];
 
-        ContratoReserva::query()->create([
+        $contract = ContratoReserva::query()->create([
             'reservation_id' => $reservation->id,
             'contract_code' => 'CTR-TEST-STRIPE',
             'status' => 'completed',
             'docusign_status' => 'completed',
             'signed_at' => now(),
             'completed_at' => now(),
-            'docusign_envelope_id' => 'env-stripe-fixture-'.$reservation->id,
+            'docusign_envelope_id' => null,
+            'is_test' => true,
             'signer_name' => $user->name,
             'signer_email' => $user->email,
             'client_user_id' => 'client_'.$reservation->id,
             'terms_snapshot' => $contractTerms,
         ]);
+        $contract->forceFill(['is_test' => true])->save();
 
         $token = TokenApi::issue($user, 'test-token');
 
