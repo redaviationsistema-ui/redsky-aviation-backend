@@ -99,6 +99,72 @@ class EmptyLegContractAdminApiTest extends TestCase
         $this->assertSame($documentsBefore, DB::table('empty_leg_contract_documents')->count());
     }
 
+    public function test_admin_can_clone_template_content_into_a_new_draft_without_changing_source(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin']);
+        $representative = Usuario::factory()->create([
+            'role' => 'admin', 'status' => 'active', 'email_verified_at' => now(),
+        ]);
+        $token = TokenApi::issue($admin);
+        $sourceResponse = $this->withToken($token)->postJson('/api/v1/admin/empty-leg-contract-templates', [
+            'version' => '1.0.1-clone-source-'.Str::lower(Str::random(6)),
+            'design' => 'sky_group_llc_executive',
+            'company_snapshot' => [
+                'legal_name' => 'SKY GROUP LLC', 'identification' => 'Verified identity', 'contact' => 'legal@example.test',
+                'authorized_representative_user_id' => $representative->id,
+                'signature_order' => 'representative_first',
+                'authorized_representative_authority_confirmed' => true,
+                'authorized_representative_authority_reference' => 'AUTHORITY-CLONE-2026',
+            ],
+            'legal_sections' => [['title' => 'Reviewed clause', 'body' => 'Reviewed clause content copied into a new version draft.']],
+        ])->assertCreated();
+        $sourceId = (int) $sourceResponse->json('template.id');
+        $source = EmptyLegContractTemplate::query()->findOrFail($sourceId);
+        $before = $source->getAttributes();
+
+        $clone = $this->withToken($token)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$sourceId.'/clone', [
+            'version' => '1.0.2',
+            'confirm_authority' => true,
+        ])->assertCreated()->assertJsonPath('template.status', 'draft');
+        $draft = EmptyLegContractTemplate::query()->findOrFail((int) $clone->json('template.id'));
+        $this->assertNotSame($sourceId, (int) $draft->id);
+        foreach ([
+            'legal_name', 'identification', 'contact', 'authorized_representative_user_id',
+            'signature_order', 'authorized_representative_authority_confirmed',
+            'authorized_representative_authority_reference',
+        ] as $key) {
+            $this->assertSame(data_get($source->company_snapshot, $key), data_get($draft->company_snapshot, $key));
+        }
+        $this->assertSame($source->legal_sections, $draft->legal_sections);
+        $this->assertSame('pdf.empty_leg_contract_sky_group_draft', $draft->view_name);
+        $this->assertNotEmpty($draft->view_sha256);
+        $this->assertNotEmpty($draft->company_snapshot_sha256);
+        $this->assertSame($before, $source->fresh()->getAttributes());
+        $this->assertDatabaseHas('audit_logs', [
+            'user_id' => $admin->id,
+            'action' => 'empty_leg_contract_template_cloned',
+            'module' => 'empty_legs_contracts',
+            'entity_id' => $draft->id,
+        ]);
+
+        $this->withToken($token)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$draft->id.'/submit')
+            ->assertOk()->assertJsonPath('template.status', 'pending_approval');
+        $this->withToken($token)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$draft->id.'/approve', [
+            'approval_reference' => 'same-admin-must-not-approve',
+        ])->assertForbidden();
+        $reviewer = Usuario::factory()->create(['role' => 'admin']);
+        $reviewerToken = TokenApi::issue($reviewer);
+        $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$draft->id.'/approve', [
+            'approval_reference' => 'reviewed-template-1.0.2',
+        ])->assertOk()->assertJsonPath('template.status', 'approved');
+        $this->withToken($reviewerToken)->postJson('/api/v1/admin/empty-leg-contract-templates/'.$draft->id.'/activate', [
+            'scope' => 'test',
+        ])->assertOk()->assertJsonStructure(['template' => ['test_activated_at']]);
+        $activated = $draft->fresh();
+        $this->assertNotNull($activated->test_activated_at);
+        $this->assertNull($activated->live_activated_at);
+    }
+
     public function test_sky_group_signers_resolve_from_the_template_and_booking_without_fixed_email_values(): void
     {
         $client = Usuario::factory()->create(['role' => 'client', 'email' => 'dynamic-client@example.test']);

@@ -5,6 +5,7 @@ use App\Http\Controladores\EmptyLegCancellationControlador;
 use App\Http\Controladores\EmptyLegContractControlador;
 use App\Http\Controladores\EmptyLegContractAdminControlador;
 use App\Http\Controladores\EmptyLegContractTemplateAdminControlador;
+use App\Http\Controladores\EmptyLegContractTestAuthorizationAdminControlador;
 use App\Http\Controladores\EmptyLegTermsAdminControlador;
 use App\Http\Controladores\EmptyLegTermsControlador;
 use App\Http\Controladores\EmptyLegControlador;
@@ -141,6 +142,9 @@ Route::get('/operator/empty-leg-bookings/{booking}/reschedule-proposals', [Empty
 
 Route::prefix('admin/empty-leg-bookings')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/', [EmptyLegBookingControlador::class, 'adminIndex']);
+    Route::get('/{booking}/contract-test-authorization', [EmptyLegContractTestAuthorizationAdminControlador::class, 'show'])->whereNumber('booking')->middleware('empty-leg.financial-admin:empty_legs.test_contracts.read');
+    Route::post('/{booking}/contract-test-authorizations', [EmptyLegContractTestAuthorizationAdminControlador::class, 'authorize'])->whereNumber('booking')->middleware('empty-leg.financial-admin:empty_legs.test_contracts.authorize');
+    Route::post('/{booking}/contract-test-authorizations/{authorization}/revoke', [EmptyLegContractTestAuthorizationAdminControlador::class, 'revoke'])->whereNumber('booking')->whereNumber('authorization')->middleware('empty-leg.financial-admin:empty_legs.test_contracts.revoke');
     Route::get('/{booking}', [EmptyLegBookingControlador::class, 'adminShow'])->whereNumber('booking');
 });
 
@@ -153,6 +157,7 @@ Route::prefix('admin/empty-leg-contract-templates')->middleware(['auth.token', '
     Route::get('/{template}', [EmptyLegContractAdminControlador::class, 'template'])->whereNumber('template');
     Route::post('/', [EmptyLegContractTemplateAdminControlador::class, 'store']);
     Route::post('/{template}/submit', [EmptyLegContractTemplateAdminControlador::class, 'submit'])->whereNumber('template');
+    Route::post('/{template}/clone', [EmptyLegContractTemplateAdminControlador::class, 'cloneDraft'])->whereNumber('template');
     Route::post('/{template}/approve', [EmptyLegContractTemplateAdminControlador::class, 'approve'])->whereNumber('template');
     Route::post('/{template}/reject', [EmptyLegContractTemplateAdminControlador::class, 'reject'])->whereNumber('template');
     Route::post('/{template}/activate', [EmptyLegContractTemplateAdminControlador::class, 'activate'])->whereNumber('template');

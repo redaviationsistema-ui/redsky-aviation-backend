@@ -133,6 +133,7 @@ final class EmptyLegDocuSignService
 
     public function startRepresentative(EmptyLegBooking $booking, EmptyLegContract $contract, int $actorId): array
     {
+        abort_unless($this->contracts->allowsRealContract($booking), 409, 'test_booking_contracts_disabled');
         $booking->loadMissing(['client', 'contract.documents']);
         abort_unless($booking->contract && (int) $booking->contract->id === (int) $contract->id, 404);
         $version = (int) $contract->current_document_version;

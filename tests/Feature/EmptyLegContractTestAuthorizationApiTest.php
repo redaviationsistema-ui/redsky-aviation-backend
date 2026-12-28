@@ -1,0 +1,185 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enumeraciones\EmptyLegPublicationStatus;
+use App\Modelos\EmptyLegTestProvider;
+use App\Modelos\TokenApi;
+use App\Modelos\Usuario;
+use App\Servicios\EmptyLegs\EmptyLegContractTestAuthorizationService;
+use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
+use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
+use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\EmptyLegs\EmptyLegService;
+use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Tests\Support\EmptyLegBookingFixtures;
+use Tests\Support\FinancialPermissionTestSupport;
+use Tests\TestCase;
+
+class EmptyLegContractTestAuthorizationApiTest extends TestCase
+{
+    use DatabaseTransactions;
+    use EmptyLegBookingFixtures;
+    use FinancialPermissionTestSupport;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        if (DB::getDriverName() !== 'pgsql' || ! Schema::hasTable('empty_leg_contract_test_authorizations')) {
+            $this->markTestSkipped('Requires the isolated PostgreSQL schema with TEST contract authorization migration.');
+        }
+        config(['financial_environment.environment' => 'demo', 'empty_legs.bookings_enabled' => true]);
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+        $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);
+        $profiles->method('unavailableReason')->willReturn(null);
+        $this->app->instance(EmptyLegDocuSignProfileResolver::class, $profiles);
+    }
+
+    private function activeTestTemplate(): void
+    {
+        $author = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $reviewer = Usuario::factory()->create(['role' => 'admin', 'status' => 'active', 'email_verified_at' => now()]);
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $template = $registry->createDraft([
+            'version' => 'contract-test-'.Str::lower(Str::random(10)),
+            'design' => 'sky_group_llc_executive',
+            'company_snapshot' => [
+                'legal_name' => 'SKY GROUP LLC', 'identification' => 'DEMO-TEST', 'contact' => 'legal@example.test',
+                'authorized_representative_user_id' => $reviewer->id,
+                'signature_order' => 'representative_first',
+                'authorized_representative_authority_confirmed' => true,
+                'authorized_representative_authority_reference' => 'AUTHORITY-DEMO-TEST',
+            ],
+            'legal_sections' => [['title' => 'Test clause', 'body' => 'Contract fixture clause for a DocuSign DEMO isolated authorization test.']],
+        ], (int) $author->id);
+        $registry->submit($template, (int) $author->id);
+        $registry->approve($template, (int) $reviewer->id, 'approval-demo-contract-test');
+        $registry->activate($template, 'test');
+    }
+
+    private function syntheticBooking(): \App\Modelos\EmptyLegBooking
+    {
+        $provider = $this->provider();
+        EmptyLegTestProvider::query()->create([
+            'provider_id' => $provider->id, 'authorized_by' => Usuario::factory()->create(['role' => 'admin'])->id,
+            'active' => true, 'reason' => 'Isolated TEST contract authorization feature test.',
+        ]);
+        [$origin, $destination] = collect([[19.43, -99.07], [20.53, -103.31]])->map(function (array $coordinates) {
+            return \App\Modelos\Aeropuerto::query()->create([
+                'icao' => strtoupper(Str::random(4)), 'name' => 'Synthetic test airport',
+                'latitude' => $coordinates[0], 'longitude' => $coordinates[1], 'status' => 'active',
+            ]);
+        });
+        $aircraft = \App\Modelos\Aeronave::factory()->create([
+            'provider_id' => $provider->id, 'is_empty_leg_test' => true, 'capacity' => 6, 'range_km' => 4000,
+            'registration' => 'XA-'.Str::upper(Str::random(8)), 'base_airport_id' => $origin->id,
+            'base_airport' => $origin->icao, 'approved_at' => now(), 'status' => 'active',
+        ]);
+        $leg = app(EmptyLegService::class)->save((int) $provider->id, null, [
+            'aircraft_id' => $aircraft->id, 'origin_airport_id' => $origin->id,
+            'destination_airport_id' => $destination->id,
+            'departure_at' => now('UTC')->addDay()->toISOString(),
+            'arrival_at' => now('UTC')->addDay()->addHours(2)->toISOString(),
+            'booking_deadline_at' => now('UTC')->addHours(20)->toISOString(),
+            'offered_seats' => 3, 'price_per_seat_minor' => 245000, 'currency' => 'MXN', 'deposit_percent' => 50,
+        ]);
+        $published = app(EmptyLegService::class)->transition(
+            (int) $provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, 'Isolated TEST contract authorization fixture',
+        );
+        $client = $this->client();
+
+        return app(\App\Servicios\EmptyLegs\EmptyLegBookingService::class)
+            ->create((int) $client->id, (int) $published->id, 1)['booking'];
+    }
+
+    public function test_only_demo_synthetic_test_booking_can_receive_a_scoped_expiring_authorization(): void
+    {
+        $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $this->grantFinancialPermissions($admin, ['empty_legs.test_contracts.authorize', 'empty_legs.test_contracts.read', 'empty_legs.test_contracts.revoke']);
+        $token = TokenApi::issue($admin);
+        $path = '/api/v1/admin/empty-leg-bookings/'.$booking->id.'/contract-test-authorizations';
+
+        $response = $this->withToken($token)->postJson($path, [
+            'reason' => 'Isolated end-to-end signature test.',
+            'expires_at' => now()->addDay()->toIso8601String(),
+        ])->assertCreated()->assertJsonPath('authorization.status', 'active');
+        $authorizationId = (int) $response->json('authorization.id');
+        self::assertTrue(app(EmptyLegContractTestAuthorizationService::class)->active($booking->fresh()));
+
+        $this->withToken($token)->getJson('/api/v1/admin/empty-leg-bookings/'.$booking->id.'/contract-test-authorization')
+            ->assertOk()->assertJsonPath('authorization.id', $authorizationId);
+        $this->withToken($token)->postJson($path.'/'.$authorizationId.'/revoke', [
+            'reason' => 'End isolated contract test authorization.',
+        ])->assertOk()->assertJsonPath('authorization.status', 'revoked');
+        self::assertFalse(app(EmptyLegContractTestAuthorizationService::class)->active($booking->fresh()));
+    }
+
+    public function test_authorization_requires_explicit_financial_permission_and_cannot_target_live_booking(): void
+    {
+        $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $path = '/api/v1/admin/empty-leg-bookings/'.$booking->id.'/contract-test-authorizations';
+        $this->withToken(TokenApi::issue($admin))->postJson($path, [
+            'reason' => 'Should be permission denied.', 'expires_at' => now()->addDay()->toIso8601String(),
+        ])->assertForbidden();
+        $this->assertDatabaseMissing('empty_leg_contract_test_authorizations', ['empty_leg_booking_id' => $booking->id]);
+
+        $live = new \App\Modelos\EmptyLegBooking(['is_test' => false]);
+        $this->expectException(\Symfony\Component\HttpKernel\Exception\HttpException::class);
+        app(EmptyLegContractTestAuthorizationService::class)->authorize(
+            $live, $admin, 'Should reject LIVE booking target.', now()->addDay(), null, null,
+        );
+    }
+
+    public function test_authorized_demo_booking_generates_a_test_template_pdf_without_becoming_commercially_valid(): void
+    {
+        $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $this->grantFinancialPermissions($admin, ['empty_legs.test_contracts.authorize']);
+        $authorization = app(EmptyLegContractTestAuthorizationService::class)->authorize(
+            $booking, $admin, 'Isolated generation test only.', now()->addDay(), '127.0.0.1', 'phpunit',
+        );
+
+        $booking->passengers()->create(['position' => 1, 'full_name' => 'Pasajero TEST aislado']);
+        $deposit = (int) $booking->deposit_minor;
+        $booking->forceFill([
+            'status' => 'confirmed', 'financial_status' => 'partially_paid',
+            'paid_minor' => $deposit, 'balance_minor' => (int) $booking->total_minor - $deposit,
+        ])->save();
+        $booking->paymentAttempts()->create([
+            'uuid' => (string) Str::uuid(), 'purpose' => 'deposit', 'status' => 'succeeded',
+            'currency' => $booking->currency, 'amount_requested_minor' => $deposit,
+            'amount_received_minor' => $deposit, 'amount_received_currency' => $booking->currency,
+            'idempotency_key_hash' => hash('sha256', 'isolated-test-contract-'.$booking->id),
+            'request_fingerprint' => hash('sha256', 'isolated-test-contract-request-'.$booking->id),
+            'stripe_idempotency_key' => 'empty-leg-isolated-test-'.Str::random(20),
+            'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+        ]);
+        Storage::fake('charter_private');
+
+        $contracts = app(EmptyLegContractService::class);
+        $state = $contracts->state($booking->fresh());
+        self::assertTrue($state['eligible'], json_encode($state));
+        self::assertSame($authorization->template_version, $state['template']['version']);
+        self::assertTrue($state['synthetic']);
+        self::assertFalse($state['commercially_valid']);
+
+        $result = $contracts->requestGeneration((int) $booking->id, (int) $booking->client_id, (int) $admin->id, 'isolated-test-contract-generation-'.$booking->id);
+        self::assertSame(201, $result['status_code']);
+        self::assertTrue($result['state']['document_available']);
+        self::assertSame($authorization->template_version, $result['state']['contract']['template_version']);
+        self::assertTrue($result['state']['contract']['synthetic']);
+        self::assertFalse($result['state']['contract']['commercially_valid']);
+    }
+}

@@ -21,11 +21,17 @@ class EmptyLegContractService
         private readonly EmptyLegContractTemplateRegistry $templates,
         private readonly ContratoPdfServicio $pdf,
         private readonly EmptyLegDocuSignProfileResolver $docuSignProfiles,
+        private readonly EmptyLegContractTestAuthorizationService $testContractAuthorizations,
         private readonly EmptyLegContractSignatoryResolver $signatories = new EmptyLegContractSignatoryResolver(),
     ) {}
 
     public function approvedTemplateVersion(?EmptyLegBooking $booking = null): ?string
     {
+        if ($booking && (bool) $booking->is_test && $this->demoIdentityVerified()
+            && $this->testContractAuthorizations->active($booking)) {
+            return $this->templates->active('test')?->version;
+        }
+
         return config('financial_environment.environment') === 'demo'
             ? ($this->demoIdentityVerified() ? 'demo-synthetic-v1' : null)
             : ($booking ? $this->templates->active((bool) $booking->is_test ? 'test' : 'live')?->version : null);
@@ -33,7 +39,8 @@ class EmptyLegContractService
 
     public function allowsRealContract(EmptyLegBooking $booking): bool
     {
-        return ! (bool) ($booking->is_test ?? false) || $this->demoIdentityVerified();
+        return ! (bool) ($booking->is_test ?? false)
+            || ($this->demoIdentityVerified() && $this->testContractAuthorizations->active($booking));
     }
 
     public function state(EmptyLegBooking $booking): array
@@ -139,7 +146,8 @@ class EmptyLegContractService
                 'generate' => $reasons === [] && ($contract === null || $contractStatus === 'generation_failed'),
                 'view_document' => $documentAvailable,
                 'download_signed_document' => $signedDocumentAvailable,
-                'sign' => $documentAvailable && ! $signedDocumentAvailable && ! (bool) $booking->is_test
+                'sign' => $documentAvailable && ! $signedDocumentAvailable
+                    && (! (bool) $booking->is_test || $this->testContractAuthorizations->active($booking))
                     && ! in_array($document?->signature_status, ['completed', 'declined', 'voided', 'expired'], true)
                     && $signingReady,
             ],
@@ -419,11 +427,12 @@ class EmptyLegContractService
                 'balance_status' => $balance === 0 ? 'Liquidado' : 'Pendiente',
                 'payments' => $succeeded->map(fn ($attempt) => ['purpose' => $attempt->purpose?->value ?? (string) $attempt->purpose, 'amount_minor' => (int) $attempt->amount_received_minor, 'currency' => $currency, 'confirmed_at' => $attempt->paid_at?->toIso8601String()])->values()->all(),
             ],
-            'legal_sections' => (bool) $booking->is_test
+            'legal_sections' => (bool) $booking->is_test && ! $this->testContractAuthorizations->active($booking)
                 ? ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.']
                 : array_values($template->legal_sections),
             'demo_scope' => (bool) $booking->is_test
-                ? ['synthetic' => true, 'commercially_valid' => false, 'signature_provider' => 'none'] : null,
+                ? ['synthetic' => true, 'commercially_valid' => false,
+                    'signature_provider' => $this->testContractAuthorizations->active($booking) ? 'docusign_demo' : 'none'] : null,
         ];
     }
 
@@ -437,6 +446,8 @@ class EmptyLegContractService
     {
         if (! (bool) $booking->is_test) return $this->templates->active('live');
         if (! $this->demoIdentityVerified()) return null;
+
+        if ($this->testContractAuthorizations->active($booking)) return $this->templates->active('test');
 
         // Keep synthetic TEST documents outside the real template and signature pipeline.
         return new EmptyLegContractTemplate([

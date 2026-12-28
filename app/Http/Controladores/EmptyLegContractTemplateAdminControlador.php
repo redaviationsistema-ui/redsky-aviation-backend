@@ -7,6 +7,7 @@ use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class EmptyLegContractTemplateAdminControlador extends ControladorBase
 {
@@ -55,6 +56,38 @@ class EmptyLegContractTemplateAdminControlador extends ControladorBase
         $this->writeAudit($request, 'empty_leg_contract_template_created', 'empty_legs_contracts', context: ['entity' => 'empty_leg_contract_template', 'entity_id' => $template->id, 'result' => 'success', 'metadata' => ['version' => $template->version]]);
 
         return $this->ok(['template' => $this->summary($template)], 201);
+    }
+
+    /** Create an immutable new draft from an existing template's reviewed content. */
+    public function cloneDraft(Request $request, EmptyLegContractTemplate $template): JsonResponse
+    {
+        $data = $request->validate([
+            'version' => [
+                'required', 'string', 'max:80', 'regex:/^[A-Za-z0-9._-]+$/',
+                Rule::unique('empty_leg_contract_templates', 'version'),
+            ],
+            'confirm_authority' => [
+                $template->view_name === 'pdf.empty_leg_contract_sky_group_draft' ? 'required' : 'sometimes',
+                'accepted',
+            ],
+        ]);
+        abort_unless(is_array($template->company_snapshot) && is_array($template->legal_sections), 409, 'template_content_unavailable');
+
+        $draft = $this->templates->createDraft([
+            'version' => $data['version'],
+            'design' => $template->view_name === 'pdf.empty_leg_contract_sky_group_draft'
+                ? 'sky_group_llc_executive' : 'default',
+            'company_snapshot' => $template->company_snapshot,
+            'legal_sections' => $template->legal_sections,
+        ], (int) $request->user()->id);
+
+        $this->writeAudit($request, 'empty_leg_contract_template_cloned', 'empty_legs_contracts', context: [
+            'entity' => 'empty_leg_contract_template', 'entity_id' => $draft->id, 'result' => 'success',
+            'metadata' => ['source_template_id' => (int) $template->id, 'source_version' => $template->version,
+                'version' => $draft->version],
+        ]);
+
+        return $this->ok(['template' => $this->summary($draft)], 201);
     }
 
     public function submit(Request $request, EmptyLegContractTemplate $template)
