@@ -45,6 +45,9 @@ class EmptyLegContractService
         if (! $this->allowsRealContract($booking)) {
             $reasons[] = 'test_booking_contracts_disabled';
         }
+        if ((bool) $booking->is_test && ! $this->demoIdentityVerified()) {
+            $reasons[] = 'demo_database_identity_unverified';
+        }
         $status = $booking->effectiveStatus(now('UTC'))->value;
         $financial = $booking->financial_status?->value ?? (string) $booking->financial_status;
         if (! in_array($status, ['confirmed', 'completed'], true)) {
@@ -509,7 +512,6 @@ class EmptyLegContractService
     private function templateFor(EmptyLegBooking $booking): ?EmptyLegContractTemplate
     {
         if (! (bool) $booking->is_test) return $this->templates->active('live');
-        if (! $this->demoIdentityVerified()) return null;
         return $this->templates->active('test');
     }
 

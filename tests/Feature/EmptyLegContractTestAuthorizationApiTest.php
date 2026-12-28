@@ -183,6 +183,63 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         self::assertFalse($state['actions']['generate']);
     }
 
+    public function test_test_template_visibility_is_separate_from_demo_database_and_booking_authorization(): void
+    {
+        $template = $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
+        $identity->method('demoIdentity')->willReturn(['verified' => false, 'reasons' => ['demo_database_identity_unverified']]);
+        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+
+        $state = app(EmptyLegContractService::class)->state($booking);
+
+        self::assertSame($template->version, $state['template']['version']);
+        self::assertSame('active', $state['template']['status']);
+        self::assertContains('demo_database_identity_unverified', $state['reasons']);
+        self::assertContains('test_booking_contracts_disabled', $state['reasons']);
+        self::assertNotContains('approved_template_unavailable', $state['reasons']);
+        self::assertFalse($state['eligible']);
+        self::assertFalse($state['actions']['generate']);
+    }
+
+    public function test_three_test_contract_permissions_are_assignable_through_financial_permission_management(): void
+    {
+        $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $grantingAdmin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $targetAdmin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $this->grantFinancialPermissions($grantingAdmin, [
+            'financial_permissions.read', 'financial_permissions.assign', 'financial_permissions.revoke',
+        ]);
+        $grantToken = TokenApi::issue($grantingAdmin);
+        $targetToken = TokenApi::issue($targetAdmin);
+
+        foreach ([
+            'empty_legs.test_contracts.read',
+            'empty_legs.test_contracts.authorize',
+            'empty_legs.test_contracts.revoke',
+        ] as $permission) {
+            $this->withToken($grantToken)->postJson('/api/v1/admin/users/'.$targetAdmin->id.'/financial-permissions', [
+                'permission_code' => $permission,
+                'reason' => 'Grant TEST contract controls to a separate active admin.',
+            ])->assertCreated()->assertJsonPath('assignment.permission.code', $permission);
+        }
+
+        $this->withToken($targetToken)->getJson('/api/v1/admin/empty-leg-contracts/test-bookings?per_page=20')
+            ->assertOk()->assertJsonPath('test_bookings.data.0.id', (int) $booking->id);
+        $this->withToken($targetToken)->getJson('/api/v1/admin/empty-leg-bookings/'.$booking->id.'/contract-test-authorization')
+            ->assertOk()->assertJsonPath('authorization', null);
+        $path = '/api/v1/admin/empty-leg-bookings/'.$booking->id.'/contract-test-authorizations';
+        $authorized = $this->withToken($targetToken)->postJson($path, [
+            'reason' => 'Scoped isolated contract signing verification.',
+            'expires_at' => now()->addDay()->toIso8601String(),
+        ])->assertCreated();
+        $authorizationId = (int) $authorized->json('authorization.id');
+        $this->withToken($targetToken)->postJson($path.'/'.$authorizationId.'/revoke', [
+            'reason' => 'End the isolated contract signing verification.',
+        ])->assertOk()->assertJsonPath('authorization.status', 'revoked');
+    }
+
     public function test_authorized_demo_booking_generates_a_test_template_pdf_without_becoming_commercially_valid(): void
     {
         $artifacts = glob(resource_path('views/pdf/empty_leg_contract_artifacts/sky_group_executive/*.blade.php')) ?: [];
