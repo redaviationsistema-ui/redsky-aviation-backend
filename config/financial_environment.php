@@ -15,4 +15,6 @@ return [
     ))),
     'charter_enabled' => (bool) env('FINANCIAL_CHARTER_ENABLED', true),
     'empty_legs_enabled' => (bool) env('FINANCIAL_EMPTY_LEGS_ENABLED', true),
+    // The LIVE automation gate stays off unless an explicitly reviewed deployment enables it.
+    'empty_leg_contract_auto_live_allowed' => (bool) env('FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_LIVE_ALLOWED', false),
 ];

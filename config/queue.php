@@ -13,7 +13,7 @@ return [
     |
     */
 
-    'default' => env('FINANCIAL_ENVIRONMENT') === 'demo' ? 'sync' : env('QUEUE_CONNECTION', 'database'),
+    'default' => env('QUEUE_CONNECTION', env('FINANCIAL_ENVIRONMENT') === 'demo' ? 'sync' : 'database'),
 
     /*
     |--------------------------------------------------------------------------

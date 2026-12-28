@@ -47,9 +47,12 @@ class FinancialEnvironmentIdentityResolver
             if (! $row || ! hash_equals($expectedServerAddress, (string) $row->server_host)) $reasons[] = 'demo_database_connected_host_mismatch';
             if (! $row || (bool) $row->privileged) $reasons[] = 'demo_database_user_is_privileged';
             foreach ($commercialDatabases as $commercialDatabase) {
-                if (! $row || (bool) $connection->selectOne(
-                    'select has_database_privilege(current_user, ?, \'CONNECT\') as allowed', [$commercialDatabase]
-                )->allowed) {
+                $commercialDatabaseIdentity = $connection->selectOne(
+                    "select has_database_privilege(current_user, datname, 'CONNECT') as allowed
+                     from pg_database where datname = ? and datallowconn = true",
+                    [$commercialDatabase],
+                );
+                if ($commercialDatabaseIdentity && (bool) $commercialDatabaseIdentity->allowed) {
                     $reasons[] = 'demo_database_user_can_connect_to_commercial_database';
                     break;
                 }

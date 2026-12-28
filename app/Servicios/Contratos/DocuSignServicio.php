@@ -547,6 +547,12 @@ class DocuSignServicio
         return $this->apiClient;
     }
 
+    /** Request a scoped JWT token without creating an envelope or exposing the token. */
+    public function verifyJwtConnectivity(): void
+    {
+        $this->getApiClient();
+    }
+
     private function accountId(): string
     {
         return (string) $this->setting('account_id');

@@ -43,6 +43,15 @@ class EmptyLegContractTestAuthorizationService
             ->where('empty_leg_booking_id', $booking->id)->latest('id')->first();
     }
 
+    /** An explicit administrator revocation remains a per-booking veto under the global TEST policy. */
+    public function hasRevokedException(EmptyLegBooking $booking): bool
+    {
+        if (! (bool) $booking->is_test || ! Schema::hasTable('empty_leg_contract_test_authorizations')) return false;
+
+        return EmptyLegContractTestAuthorization::query()->where('empty_leg_booking_id', $booking->id)
+            ->latest('id')->value('status') === 'revoked';
+    }
+
     public function authorize(
         EmptyLegBooking $booking,
         Usuario $actor,

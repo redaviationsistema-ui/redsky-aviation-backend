@@ -24,6 +24,7 @@ class EmptyLegContractService
         private readonly EmptyLegDocuSignProfileResolver $docuSignProfiles,
         private readonly EmptyLegContractTestAuthorizationService $testContractAuthorizations,
         private readonly EmptyLegContractSignatoryResolver $signatories = new EmptyLegContractSignatoryResolver(),
+        private readonly ?EmptyLegContractAutomationPolicy $automationPolicy = null,
     ) {}
 
     public function approvedTemplateVersion(?EmptyLegBooking $booking = null): ?string
@@ -33,8 +34,17 @@ class EmptyLegContractService
 
     public function allowsRealContract(EmptyLegBooking $booking): bool
     {
-        return ! (bool) ($booking->is_test ?? false)
-            || ($this->demoIdentityVerified() && $this->testContractAuthorizations->active($booking));
+        if (! (bool) ($booking->is_test ?? false)) {
+            return true;
+        }
+        if (! $this->demoIdentityVerified() || ! app(EmptyLegTestAuthorization::class)->bookingIsSynthetic($booking)) {
+            return false;
+        }
+
+        $automatic = $this->automationEnabled('test');
+        if ($automatic && $this->testContractAuthorizations->hasRevokedException($booking)) return false;
+
+        return $automatic || $this->testContractAuthorizations->active($booking);
     }
 
     public function state(EmptyLegBooking $booking): array
@@ -43,7 +53,9 @@ class EmptyLegContractService
         $reasons = [];
         // Synthetic bookings may never enter the real contract/document/signature pipeline.
         if (! $this->allowsRealContract($booking)) {
-            $reasons[] = 'test_booking_contracts_disabled';
+            $reasons[] = $this->automationEnabled('test') && $this->testContractAuthorizations->hasRevokedException($booking)
+                ? 'test_contract_exception_revoked'
+                : 'test_booking_contracts_disabled';
         }
         if ((bool) $booking->is_test && ! $this->demoIdentityVerified()) {
             $reasons[] = 'demo_database_identity_unverified';
@@ -136,6 +148,7 @@ class EmptyLegContractService
             'status' => $contractStatus,
             'template' => ['status' => $template ? 'active' : $this->latestTemplateStatus(), 'version' => $template?->version],
             'eligible' => $reasons === [],
+            'automatic_generation' => $this->automationEnabled((bool) $booking->is_test ? 'test' : 'live'),
             'generation_status' => $document ? ($document->failure_code ? 'failed' : ($documentAvailable ? 'available' : 'pending')) : 'not_started',
             'signature_status' => $document?->signature_status ?? 'not_started',
             'signature_signers' => $signerState,
@@ -144,7 +157,7 @@ class EmptyLegContractService
                 'view_document' => $documentAvailable,
                 'download_signed_document' => $signedDocumentAvailable,
                 'sign' => $documentAvailable && ! $signedDocumentAvailable
-                    && (! (bool) $booking->is_test || $this->testContractAuthorizations->active($booking))
+                    && $this->allowsRealContract($booking)
                     && ! in_array($document?->signature_status, ['completed', 'declined', 'voided', 'expired'], true)
                     && $signingReady,
             ],
@@ -162,7 +175,7 @@ class EmptyLegContractService
         ];
     }
 
-    public function requestGeneration(int $bookingId, int $clientId, int $actorId, string $idempotencyKey): array
+    public function requestGeneration(int $bookingId, int $clientId, ?int $actorId, string $idempotencyKey): array
     {
         $claim = DB::transaction(function () use ($bookingId, $clientId, $actorId, $idempotencyKey): array {
             $booking = EmptyLegBooking::query()->whereKey($bookingId)->where('client_id', $clientId)->lockForUpdate()->with(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts', 'financialExceptions', 'contract.documents'])->firstOrFail();
@@ -507,6 +520,11 @@ class EmptyLegContractService
     {
         if (config('financial_environment.environment') !== 'demo') return false;
         return app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'];
+    }
+
+    private function automationEnabled(string $scope): bool
+    {
+        return ($this->automationPolicy ?? app(EmptyLegContractAutomationPolicy::class))->enabled($scope);
     }
 
     private function templateFor(EmptyLegBooking $booking): ?EmptyLegContractTemplate

@@ -7,6 +7,7 @@ use App\Enumeraciones\EmptyLegFinancialStatus as FinancialStatus;
 use App\Enumeraciones\EmptyLegPaymentAttemptStatus as AttemptStatus;
 use App\Enumeraciones\EmptyLegPaymentPurpose as Purpose;
 use App\Jobs\EmptyLegs\ProcessEmptyLegRefund;
+use App\Jobs\EmptyLegs\GenerateEligibleEmptyLegContract;
 use App\Modelos\EmptyLeg;
 use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegFinancialException;
@@ -54,8 +55,9 @@ class EmptyLegPaymentWebhookService
         $bookingId = (int) $candidate->booking_id;
         $legId = (int) $candidate->booking()->with('publication')->firstOrFail()->publication->empty_leg_id;
         $refundId = null;
+        $contractBookingId = null;
 
-        DB::transaction(function () use ($intent, $intentId, $metadata, $candidate, $bookingId, $legId, $eventType, $eventId, $eventCreated, $source, $payloadHash, $eventLivemode, &$refundId) {
+        DB::transaction(function () use ($intent, $intentId, $metadata, $candidate, $bookingId, $legId, $eventType, $eventId, $eventCreated, $source, $payloadHash, $eventLivemode, &$refundId, &$contractBookingId) {
             if ($eventId && EmptyLegPaymentReconciliation::query()->where('stripe_event_id', $eventId)->exists()) {
                 return;
             }
@@ -196,6 +198,7 @@ class EmptyLegPaymentWebhookService
                     $this->events->record('empty_legs.booking.balance_settled', 'booking', (int) $booking->id,
                         'booking-balance-settled:'.$booking->id, ['booking_id' => (int) $booking->id, 'publication_id' => (int) $booking->publication_id]);
                 }
+                $contractBookingId = (int) $booking->id;
                 $this->reconciliation($attempt, $eventId, $eventType, $intentId, $source, 'processed', 'payment_verified', $payloadHash);
 
                 return;
@@ -222,6 +225,9 @@ class EmptyLegPaymentWebhookService
 
         if ($refundId) {
             ProcessEmptyLegRefund::dispatch($refundId)->afterCommit();
+        }
+        if ($contractBookingId !== null) {
+            GenerateEligibleEmptyLegContract::dispatch($contractBookingId, (string) ($eventId ?: $intentId))->afterCommit();
         }
     }
 

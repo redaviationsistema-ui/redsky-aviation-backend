@@ -10,6 +10,7 @@ use App\Modelos\RegistroAuditoria;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
+use App\Servicios\EmptyLegs\EmptyLegContractAutomationPolicy;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -26,6 +27,24 @@ class EmptyLegContractAdminControlador extends ControladorBase
         private readonly EmptyLegContractService $contracts,
         private readonly EmptyLegContractTemplateRegistry $templates,
     ) {}
+
+    public function automationPolicy(EmptyLegContractAutomationPolicy $policy): JsonResponse
+    {
+        return $this->ok(['automation_policy' => $policy->status()]);
+    }
+
+    public function updateAutomationPolicy(Request $request, EmptyLegContractAutomationPolicy $policy): JsonResponse
+    {
+        $data = $request->validate([
+            'test' => ['required', 'boolean'],
+            'live' => ['required', 'boolean'],
+            'reason' => ['required', 'string', 'min:10', 'max:500'],
+        ]);
+        $status = $policy->update($request->user(), (bool) $data['test'], (bool) $data['live'], $data['reason'],
+            $request->ip(), $request->userAgent(), $request->header('X-Request-Id'));
+
+        return $this->ok(['automation_policy' => $status]);
+    }
 
     public function templates(Request $request): JsonResponse
     {
@@ -196,6 +215,12 @@ class EmptyLegContractAdminControlador extends ControladorBase
                 'currency' => (string) $booking->currency,
                 'contract_status' => $state['status'],
                 'contract_exists' => (bool) $booking->contract,
+                'generation_status' => $state['generation_status'],
+                'signature_status' => $state['signature_status'],
+                'signature_signers' => $state['signature_signers'],
+                'document_available' => (bool) $state['document_available'],
+                'signed_document_available' => (bool) $state['signed_document_available'],
+                'template_version' => $state['template']['version'],
                 'eligible' => (bool) $state['eligible'],
                 'reasons' => array_values($state['reasons']),
             ];

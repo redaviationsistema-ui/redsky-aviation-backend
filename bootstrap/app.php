@@ -22,6 +22,8 @@ use App\Consola\Comandos\PrepararEmptyLegs8a1FixturesComando;
 use App\Consola\Comandos\PrepararEmptyLegsA1FixturesComando;
 use App\Consola\Comandos\PrepararIntegracionEmptyLegsComando;
 use App\Consola\Comandos\ProcesarEventosEmptyLegComando;
+use App\Consola\Comandos\ProcesarContratosAutomaticosEmptyLegComando;
+use App\Consola\Comandos\VerificarDocuSignTestEmptyLegComando;
 use App\Consola\Comandos\ReintentarDevolucionesEmptyLegComando;
 use App\Http\Intermediarios\ApiResponsePrivacy;
 use App\Http\Intermediarios\AsegurarAccesoPremium;
@@ -128,6 +130,8 @@ return Application::configure(basePath: dirname(__DIR__))
         PrepararEmptyLegsA1FixturesComando::class,
         ReintentarDevolucionesEmptyLegComando::class,
         ProcesarEventosEmptyLegComando::class,
+        ProcesarContratosAutomaticosEmptyLegComando::class,
+        VerificarDocuSignTestEmptyLegComando::class,
         DetectarRecordatoriosEmptyLegComando::class,
         ExpirarSuscripcionesAeronavesComando::class,
         ExpirarSuscripcionesComando::class,

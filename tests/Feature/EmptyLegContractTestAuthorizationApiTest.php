@@ -4,16 +4,21 @@ namespace Tests\Feature;
 
 use App\Enumeraciones\EmptyLegPublicationStatus;
 use App\Modelos\EmptyLegTestProvider;
+use App\Modelos\ConfiguracionSistema;
+use App\Modelos\EmptyLegContract;
+use App\Modelos\EmptyLegContractTestAuthorization;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use App\Servicios\EmptyLegs\EmptyLegContractTestAuthorizationService;
 use App\Servicios\EmptyLegs\EmptyLegContractTemplateRegistry;
 use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
+use App\Servicios\EmptyLegs\EmptyLegContractAutomationPolicy;
 use App\Servicios\EmptyLegs\EmptyLegService;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -295,5 +300,84 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
             ->get('/api/v1/client/empty-leg-bookings/'.$booking->id.'/contract/pdf');
         $download->assertOk()->assertHeader('content-type', 'application/pdf');
         self::assertStringStartsWith('%PDF-', $download->streamedContent());
+    }
+
+    public function test_automatic_test_policy_generates_distinct_contracts_for_multiple_bookings_without_individual_authorizations(): void
+    {
+        $template = $this->activeTestTemplate();
+        ConfiguracionSistema::query()->updateOrCreate(
+            ['key' => 'empty_legs.contract_automation.test'],
+            ['group' => 'empty_legs_contracts', 'value' => true],
+        );
+        $this->assertTrue(app(EmptyLegContractAutomationPolicy::class)->enabled('test'));
+        Storage::fake('charter_private');
+        $bookings = [$this->syntheticBooking(), $this->syntheticBooking()];
+
+        foreach ($bookings as $booking) {
+            $booking->passengers()->create(['position' => 1, 'full_name' => 'Pasajero TEST aislado']);
+            $deposit = (int) $booking->deposit_minor;
+            $booking->forceFill([
+                'status' => 'confirmed', 'financial_status' => 'partially_paid',
+                'paid_minor' => $deposit, 'balance_minor' => (int) $booking->total_minor - $deposit,
+            ])->save();
+            $booking->paymentAttempts()->create([
+                'uuid' => (string) Str::uuid(), 'purpose' => 'deposit', 'status' => 'succeeded',
+                'currency' => $booking->currency, 'amount_requested_minor' => $deposit,
+                'amount_received_minor' => $deposit, 'amount_received_currency' => $booking->currency,
+                'idempotency_key_hash' => hash('sha256', 'auto-test-contract-'.$booking->id),
+                'request_fingerprint' => hash('sha256', 'auto-test-contract-request-'.$booking->id),
+                'stripe_idempotency_key' => 'empty-leg-auto-test-'.Str::random(20),
+                'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            ]);
+        }
+        Artisan::call('skygroup:process-empty-leg-auto-contracts', ['--execute' => true, '--limit' => 10]);
+        self::assertStringContainsString('2 eligible synthetic TEST booking(s) found', Artisan::output());
+
+        $contracts = EmptyLegContract::query()->whereIn('empty_leg_booking_id', array_map(fn ($booking) => $booking->id, $bookings))->get();
+        self::assertCount(2, $contracts);
+        self::assertCount(2, $contracts->pluck('empty_leg_booking_id')->unique());
+        self::assertSame([$template->version], $contracts->pluck('template_version')->unique()->values()->all());
+        self::assertSame(0, DB::table('empty_leg_contract_test_authorizations')
+            ->whereIn('empty_leg_booking_id', array_map(fn ($booking) => $booking->id, $bookings))->count());
+        foreach ($bookings as $booking) {
+            $state = app(EmptyLegContractService::class)->state($booking->fresh());
+            self::assertTrue($state['document_available'], json_encode($state));
+            self::assertTrue($state['synthetic']);
+            self::assertFalse($state['commercially_valid']);
+        }
+
+        $exceptionBooking = $this->syntheticBooking();
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        EmptyLegContractTestAuthorization::query()->create([
+            'empty_leg_booking_id' => $exceptionBooking->id, 'authorized_by_user_id' => $admin->id,
+            'template_version' => $template->version, 'status' => 'revoked',
+            'reason' => 'Synthetic exception used to verify administrator revocation remains effective.',
+            'authorized_at' => now()->subMinute(), 'expires_at' => now()->addDay(),
+            'revoked_by_user_id' => $admin->id, 'revoked_at' => now(),
+            'revoked_reason' => 'Synthetic exception revoked in isolated test.',
+        ]);
+        self::assertFalse(app(EmptyLegContractService::class)->allowsRealContract($exceptionBooking));
+        self::assertContains('test_contract_exception_revoked', app(EmptyLegContractService::class)->state($exceptionBooking)['reasons']);
+    }
+
+    public function test_automation_policy_is_admin_permission_gated_audited_and_keeps_live_closed(): void
+    {
+        $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $this->grantFinancialPermissions($admin, ['financial_permissions.read', 'financial_permissions.assign']);
+        $token = TokenApi::issue($admin);
+        $path = '/api/v1/admin/empty-leg-contracts/automation-policy';
+
+        $this->withToken($token)->getJson($path)->assertOk()
+            ->assertJsonPath('automation_policy.test.enabled', false)
+            ->assertJsonPath('automation_policy.live.enabled', false);
+        $this->withToken($token)->putJson($path, [
+            'test' => true, 'live' => false, 'reason' => 'Enable isolated TEST automation after DEMO verification.',
+        ])->assertOk()->assertJsonPath('automation_policy.test.enabled', true);
+        $this->withToken($token)->putJson($path, [
+            'test' => true, 'live' => true, 'reason' => 'Attempt to enable LIVE during TEST validation.',
+        ])->assertStatus(409)->assertJsonFragment(['live_contract_automation_requires_deployment_gate']);
+
+        self::assertSame(1, DB::table('audit_logs')->where('action', 'empty_leg_contract_automation_policy_updated')->count());
+        self::assertFalse((bool) ConfiguracionSistema::query()->where('key', 'empty_legs.contract_automation.live')->first()?->value);
     }
 }
