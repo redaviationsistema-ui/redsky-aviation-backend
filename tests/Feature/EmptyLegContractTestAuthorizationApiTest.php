@@ -168,6 +168,21 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         );
     }
 
+    public function test_active_test_template_is_reported_without_authorizing_every_synthetic_booking(): void
+    {
+        $template = $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+
+        $state = app(EmptyLegContractService::class)->state($booking);
+
+        self::assertSame($template->version, $state['template']['version']);
+        self::assertSame('active', $state['template']['status']);
+        self::assertContains('test_booking_contracts_disabled', $state['reasons']);
+        self::assertNotContains('approved_template_unavailable', $state['reasons']);
+        self::assertFalse($state['eligible']);
+        self::assertFalse($state['actions']['generate']);
+    }
+
     public function test_authorized_demo_booking_generates_a_test_template_pdf_without_becoming_commercially_valid(): void
     {
         $artifacts = glob(resource_path('views/pdf/empty_leg_contract_artifacts/sky_group_executive/*.blade.php')) ?: [];

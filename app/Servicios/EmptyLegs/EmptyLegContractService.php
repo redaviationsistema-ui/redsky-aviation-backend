@@ -510,9 +510,6 @@ class EmptyLegContractService
     {
         if (! (bool) $booking->is_test) return $this->templates->active('live');
         if (! $this->demoIdentityVerified()) return null;
-
-        if (! $this->testContractAuthorizations->active($booking)) return null;
-
         return $this->templates->active('test');
     }
 
