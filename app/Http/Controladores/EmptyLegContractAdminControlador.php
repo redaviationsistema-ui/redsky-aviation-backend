@@ -55,6 +55,8 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $record = $this->templateQuery()->findOrFail($template);
         abort_unless(in_array($record->status, ['draft', 'pending_approval'], true), 404);
         abort_unless($record->view_name === 'pdf.empty_leg_contract_sky_group_draft', 404);
+        $renderView = $this->templates->viewNameFor($record);
+        abort_unless($renderView !== null, 409, 'template_integrity_invalid');
         $snapshot = [
             'document' => ['template_version' => $record->version, 'review' => true, 'environment' => 'test'],
             'company' => $record->company_snapshot + [
@@ -75,7 +77,7 @@ class EmptyLegContractAdminControlador extends ControladorBase
                     ? ['client', 'representative'] : ['representative', 'client'],
             ],
         ];
-        $pdf = Pdf::loadView('pdf.empty_leg_contract_sky_group_draft', [
+        $pdf = Pdf::loadView($renderView, [
             'snapshot' => $snapshot, 'demo' => true, 'documentVersion' => 1,
         ])->setPaper('a4', 'portrait');
 

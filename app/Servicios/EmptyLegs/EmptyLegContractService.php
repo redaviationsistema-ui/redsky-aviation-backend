@@ -206,7 +206,8 @@ class EmptyLegContractService
                 'idempotency_key_hash' => hash('sha256', $idempotencyKey), 'metadata' => ['document_version' => $version, 'template_version' => $template->version],
             ]);
 
-            return ['document_id' => $document->id, 'contract_id' => $contract->id, 'booking_id' => $booking->id, 'contract_uuid' => $contract->contract_uuid, 'version' => $version, 'snapshot' => $snapshot, 'view_name' => $template->view_name, 'scope' => (bool) $booking->is_test ? 'test' : 'live'];
+            $renderView = $this->templates->viewNameFor($template) ?? throw new \RuntimeException('Approved template renderer integrity changed during generation.');
+            return ['document_id' => $document->id, 'contract_id' => $contract->id, 'booking_id' => $booking->id, 'contract_uuid' => $contract->contract_uuid, 'version' => $version, 'snapshot' => $snapshot, 'view_name' => $renderView, 'scope' => (bool) $booking->is_test ? 'test' : 'live'];
         }, 3);
 
         if (! empty($claim['blocked']) || ! empty($claim['in_progress'])) {

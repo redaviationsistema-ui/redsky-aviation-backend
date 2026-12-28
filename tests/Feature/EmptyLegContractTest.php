@@ -98,7 +98,7 @@ class EmptyLegContractTest extends TestCase
             'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
         ]);
 
-        $state = app(EmptyLegContractService::class)->state($booking->fresh());
+        $state = app(EmptyLegContractService::class)->state($booking);
         $this->assertContains('approved_template_unavailable', $state['reasons']);
         $this->assertFalse($state['actions']['generate']);
         $this->assertSame('template_pending', $state['status']);
@@ -106,10 +106,16 @@ class EmptyLegContractTest extends TestCase
 
     public function test_test_booking_without_explicit_authorization_has_no_fallback_template(): void
     {
-        [$booking] = $this->heldBooking();
-        $booking->forceFill(['is_test' => true])->save();
+        $booking = new EmptyLegBooking([
+            'status' => 'held',
+            'financial_status' => 'unpaid',
+            'quantity' => 1,
+            'total_minor' => 100,
+            'deposit_minor' => 50,
+        ]);
+        $booking->forceFill(['is_test' => true]);
 
-        $state = app(EmptyLegContractService::class)->state($booking->fresh());
+        $state = app(EmptyLegContractService::class)->state($booking);
 
         $this->assertContains('test_booking_contracts_disabled', $state['reasons']);
         $this->assertContains('approved_template_unavailable', $state['reasons']);

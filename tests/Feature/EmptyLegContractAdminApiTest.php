@@ -195,6 +195,37 @@ class EmptyLegContractAdminApiTest extends TestCase
         $this->assertSame('/date_empty_leg_representative/', $signatures['signers'][0]['date_anchor']);
     }
 
+    public function test_template_fingerprints_are_stable_when_json_object_key_order_changes(): void
+    {
+        $author = Usuario::factory()->create(['role' => 'admin']);
+        $registry = app(EmptyLegContractTemplateRegistry::class);
+        $company = [
+            'legal_name' => 'Synthetic Legal Entity',
+            'identification' => 'Synthetic registration',
+            'contact' => 'synthetic@example.test',
+        ];
+        $sections = [[
+            'title' => 'Synthetic clause',
+            'body' => 'Synthetic contractual text used to verify stable fingerprint serialization.',
+        ]];
+        $first = $registry->createDraft([
+            'version' => 'fingerprint-'.Str::lower(Str::random(10)),
+            'company_snapshot' => $company,
+            'legal_sections' => $sections,
+        ], (int) $author->id);
+        $second = $registry->createDraft([
+            'version' => 'fingerprint-'.Str::lower(Str::random(10)),
+            'company_snapshot' => array_reverse($company, true),
+            'legal_sections' => $sections,
+        ], (int) $author->id);
+        $registry->submit($first, (int) $author->id);
+        $registry->submit($second, (int) $author->id);
+
+        self::assertSame($first->fresh()->company_snapshot_sha256, $second->fresh()->company_snapshot_sha256);
+        self::assertSame($first->fresh()->legal_content_sha256, $second->fresh()->legal_content_sha256);
+        self::assertSame($first->fresh()->view_sha256, $second->fresh()->view_sha256);
+    }
+
     public function test_admin_can_review_representative_candidates_without_automatically_assigning_one(): void
     {
         $admin = Usuario::factory()->create(['role' => 'admin']);

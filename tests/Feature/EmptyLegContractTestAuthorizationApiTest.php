@@ -42,7 +42,7 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         $this->app->instance(EmptyLegDocuSignProfileResolver::class, $profiles);
     }
 
-    private function activeTestTemplate(): void
+    private function activeTestTemplate(?string $rendererHash = null): \App\Modelos\EmptyLegContractTemplate
     {
         $author = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $reviewer = Usuario::factory()->create(['role' => 'admin', 'status' => 'active', 'email_verified_at' => now()]);
@@ -59,9 +59,14 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
             ],
             'legal_sections' => [['title' => 'Test clause', 'body' => 'Contract fixture clause for a DocuSign DEMO isolated authorization test.']],
         ], (int) $author->id);
+        if ($rendererHash !== null) {
+            $template->forceFill(['view_sha256' => $rendererHash])->save();
+        }
         $registry->submit($template, (int) $author->id);
         $registry->approve($template, (int) $reviewer->id, 'approval-demo-contract-test');
         $registry->activate($template, 'test');
+
+        return $template->fresh();
     }
 
     private function syntheticBooking(): \App\Modelos\EmptyLegBooking
@@ -165,7 +170,17 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
 
     public function test_authorized_demo_booking_generates_a_test_template_pdf_without_becoming_commercially_valid(): void
     {
-        $this->activeTestTemplate();
+        $artifacts = glob(resource_path('views/pdf/empty_leg_contract_artifacts/sky_group_executive/*.blade.php')) ?: [];
+        self::assertNotEmpty($artifacts, 'The approved renderer artifact is missing from this checkout.');
+        $artifactHash = hash_file('sha256', $artifacts[0]);
+        self::assertIsString($artifactHash);
+        $template = $this->activeTestTemplate($artifactHash);
+        self::assertTrue(app(EmptyLegContractTemplateRegistry::class)->integrityValid($template));
+        self::assertSame($template->view_sha256, hash_file('sha256', $artifacts[0]));
+        self::assertSame(
+            'pdf.empty_leg_contract_artifacts.sky_group_executive.'.$artifactHash,
+            app(EmptyLegContractTemplateRegistry::class)->viewNameFor($template),
+        );
         $booking = $this->syntheticBooking();
         $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $this->grantFinancialPermissions($admin, ['empty_legs.test_contracts.authorize']);
@@ -203,5 +218,10 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         self::assertSame($authorization->template_version, $result['state']['contract']['template_version']);
         self::assertTrue($result['state']['contract']['synthetic']);
         self::assertFalse($result['state']['contract']['commercially_valid']);
+
+        $download = $this->withToken(TokenApi::issue(Usuario::query()->findOrFail($booking->client_id)))
+            ->get('/api/v1/client/empty-leg-bookings/'.$booking->id.'/contract/pdf');
+        $download->assertOk()->assertHeader('content-type', 'application/pdf');
+        self::assertStringStartsWith('%PDF-', $download->streamedContent());
     }
 }

@@ -164,10 +164,36 @@ class EmptyLegContractTemplateRegistry
         return hash('sha256', json_encode($canonicalize($value), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     }
 
+    /** Resolve the exact immutable renderer bound to the approved fingerprint. */
+    public function viewNameFor(EmptyLegContractTemplate $template): ?string
+    {
+        $expected = (string) $template->view_sha256;
+        if (! preg_match('/^[a-f0-9]{64}$/D', $expected)) return null;
+
+        $artifactKind = match ((string) $template->view_name) {
+            'pdf.empty_leg_contract' => 'default',
+            'pdf.empty_leg_contract_sky_group_draft' => 'sky_group_executive',
+            default => null,
+        };
+        if ($artifactKind !== null) {
+            $artifactName = 'pdf.empty_leg_contract_artifacts.'.$artifactKind.'.'.$expected;
+            $artifactPath = resource_path('views/'.str_replace('.', '/', $artifactName).'.blade.php');
+            if (is_file($artifactPath) && hash_equals($expected, hash_file('sha256', $artifactPath))) {
+                return $artifactName;
+            }
+        }
+
+        $currentPath = resource_path('views/'.str_replace('.', '/', (string) $template->view_name).'.blade.php');
+        if (is_file($currentPath) && hash_equals($expected, hash_file('sha256', $currentPath))) {
+            return (string) $template->view_name;
+        }
+
+        return null;
+    }
+
     public function integrityValid(EmptyLegContractTemplate $template): bool
     {
-        $viewPath = resource_path('views/'.str_replace('.', '/', $template->view_name).'.blade.php');
-        if (! is_file($viewPath) || ! $template->view_sha256 || ! hash_equals($template->view_sha256, hash_file('sha256', $viewPath))) {
+        if ($this->viewNameFor($template) === null) {
             return false;
         }
         if (! is_array($template->legal_sections) || $template->legal_sections === [] || ! $template->legal_content_sha256) {

@@ -37,7 +37,15 @@ class ContratoPdfServicio
         if (! in_array($scope, ['test', 'live'], true)) {
             throw new \InvalidArgumentException('Invalid Empty Legs financial scope.');
         }
-        abort_unless(in_array($viewName, ['pdf.empty_leg_contract', 'pdf.empty_leg_contract_sky_group_draft'], true), 409, 'empty_leg_contract_view_not_allowed');
+        $artifactHash = null;
+        if (preg_match('/^pdf\.empty_leg_contract_artifacts\.(?:default|sky_group_executive)\.([a-f0-9]{64})$/D', $viewName, $match)) {
+            $artifactHash = $match[1];
+            $artifactPath = resource_path('views/'.str_replace('.', '/', $viewName).'.blade.php');
+            if (! is_file($artifactPath) || ! hash_equals($artifactHash, hash_file('sha256', $artifactPath))) {
+                throw new \RuntimeException('Empty Legs immutable PDF artifact integrity check failed.');
+            }
+        }
+        abort_unless($artifactHash !== null || in_array($viewName, ['pdf.empty_leg_contract', 'pdf.empty_leg_contract_sky_group_draft'], true), 409, 'empty_leg_contract_view_not_allowed');
         $pdf = Pdf::setOption([
             'isRemoteEnabled' => false,
             'isHtml5ParserEnabled' => true,
