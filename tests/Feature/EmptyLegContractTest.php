@@ -104,6 +104,19 @@ class EmptyLegContractTest extends TestCase
         $this->assertSame('template_pending', $state['status']);
     }
 
+    public function test_test_booking_without_explicit_authorization_has_no_fallback_template(): void
+    {
+        [$booking] = $this->heldBooking();
+        $booking->forceFill(['is_test' => true])->save();
+
+        $state = app(EmptyLegContractService::class)->state($booking->fresh());
+
+        $this->assertContains('test_booking_contracts_disabled', $state['reasons']);
+        $this->assertContains('approved_template_unavailable', $state['reasons']);
+        $this->assertNull($state['template']['version']);
+        $this->assertFalse($state['actions']['generate']);
+    }
+
     public function test_cancelled_and_refunded_bookings_are_never_contract_eligible(): void
     {
         [$booking] = $this->heldBooking();
@@ -136,6 +149,11 @@ class EmptyLegContractTest extends TestCase
         $this->assertTrue((bool) $response->json('contract_state.document_available'), json_encode($response->json()));
         $response->assertJsonPath('contract_state.status', 'document_available')
             ->assertJsonPath('contract_state.template.version', $template->version);
+        $response->assertJsonPath('contract_state.document_snapshot.booking.folio', $booking->folio)
+            ->assertJsonPath('contract_state.document_snapshot.economics.currency', $booking->currency)
+            ->assertJsonPath('contract_state.document_snapshot.economics.deposit_percent', $booking->deposit_percent)
+            ->assertJsonPath('contract_state.document_snapshot.route.duration_minutes', 120)
+            ->assertJsonPath('contract_state.document_snapshot.document.environment', 'live');
         $document = EmptyLegContractDocument::query()->whereHas('contract', fn ($query) => $query->where('empty_leg_booking_id', $booking->id))->firstOrFail();
         $this->assertSame(1, (int) $document->version);
         $this->assertTrue((bool) $response->json('contract_state.snapshot_integrity'));

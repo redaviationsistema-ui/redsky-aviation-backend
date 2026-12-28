@@ -192,6 +192,7 @@ Route::prefix('admin/empty-leg-cancellations')->middleware(['auth.token', 'role:
 
 Route::prefix('admin/empty-leg-contracts')->middleware(['auth.token', 'role:admin'])->group(function () {
     Route::get('/summary', [EmptyLegContractAdminControlador::class, 'summary']);
+    Route::get('/test-bookings', [EmptyLegContractAdminControlador::class, 'testBookings'])->middleware('empty-leg.financial-admin:empty_legs.test_contracts.read');
     Route::get('/', [EmptyLegContractAdminControlador::class, 'contracts']);
     Route::get('/{contract}/events', [EmptyLegContractAdminControlador::class, 'contractEvents'])->whereNumber('contract');
     Route::get('/{contract}/pdf', [EmptyLegContractAdminControlador::class, 'pdf'])->whereNumber('contract');

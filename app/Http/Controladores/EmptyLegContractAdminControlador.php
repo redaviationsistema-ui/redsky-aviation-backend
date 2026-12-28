@@ -56,29 +56,23 @@ class EmptyLegContractAdminControlador extends ControladorBase
         abort_unless(in_array($record->status, ['draft', 'pending_approval'], true), 404);
         abort_unless($record->view_name === 'pdf.empty_leg_contract_sky_group_draft', 404);
         $snapshot = [
-            'document' => ['contract_code' => 'REVISION-SKY-GROUP', 'template_version' => $record->version, 'review' => true],
+            'document' => ['template_version' => $record->version, 'review' => true, 'environment' => 'test'],
             'company' => $record->company_snapshot + [
                 'signer_name' => $record->company_snapshot['authorized_representative_name'] ?? optional(\App\Modelos\Usuario::query()->find(data_get($record->company_snapshot, 'authorized_representative_user_id')))->name,
                 'signature_order' => data_get($record->company_snapshot, 'signature_order'),
                 'authority_reference' => data_get($record->company_snapshot, 'authorized_representative_authority_reference'),
             ],
             'legal_sections' => array_values($record->legal_sections ?? []),
-            'client' => ['name' => 'Cliente TEST de demostración', 'email' => 'demo@example.test', 'phone' => 'No aplica'],
-            'provider' => ['legal_name' => 'Operador de demostración', 'permit' => 'Dato TEST no vinculante', 'address' => 'Domicilio de ejemplo'],
-            'booking' => ['folio' => 'DEMO-EMPTY-LEG', 'quantity' => 2],
-            'route' => [
-                'origin' => ['city' => 'Toluca', 'code' => 'MMTO'],
-                'destination' => ['city' => 'Cancún', 'code' => 'MMUN'],
-                'departure' => ['local' => '23 ene 2027 · 16:09 GMT-6', 'timezone' => 'America/Mexico_City'],
-                'arrival' => ['local' => '23 ene 2027 · 18:09 GMT-5', 'timezone' => 'America/Cancun'],
-                'duration' => '2 horas', 'modality' => 'Solo ida',
-            ],
-            'aircraft' => ['model' => 'Learjet 31A', 'registration' => 'Matrícula TEST'],
-            'economics' => [
-                'unit_price_display' => 'USD 8,500.00', 'total_display' => 'USD 17,000.00',
-                'deposit_percentage' => 50, 'remaining_percentage' => 50,
-                'paid_display' => 'USD 8,500.00', 'balance_display' => 'USD 8,500.00',
-                'balance_due_at' => 'Fecha de ejemplo',
+            'client' => [],
+            'provider' => [],
+            'booking' => [],
+            'route' => ['origin' => [], 'destination' => [], 'departure' => [], 'arrival' => []],
+            'aircraft' => [],
+            'economics' => [],
+            'cancellation' => [],
+            'signature' => [
+                'required_roles' => data_get($record->company_snapshot, 'signature_order') === 'client_first'
+                    ? ['client', 'representative'] : ['representative', 'client'],
             ],
         ];
         $pdf = Pdf::loadView('pdf.empty_leg_contract_sky_group_draft', [
@@ -161,6 +155,51 @@ class EmptyLegContractAdminControlador extends ControladorBase
         $records->through(fn (EmptyLegContract $contract) => $this->contractSummary($contract, $actorId));
 
         return $this->ok(['contracts' => $records, 'filters' => $filters]);
+    }
+
+    public function testBookings(Request $request): JsonResponse
+    {
+        $filters = $request->validate([
+            'folio' => ['sometimes', 'string', 'max:80'],
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
+        $bookings = EmptyLegBooking::query()->where('is_test', true)
+            ->with([
+                'publication.emptyLeg.provider:id,company_name,commercial_name,legal_name',
+                'publication.emptyLeg.aircraft:id,model,registration',
+                'publication.emptyLeg.originAirport:id,name,city,iata,icao',
+                'publication.emptyLeg.destinationAirport:id,name,city,iata,icao',
+                'contract.documents',
+            ])
+            ->when(isset($filters['folio']), fn (Builder $query) => $query->where('folio', 'like', '%'.$filters['folio'].'%'))
+            ->latest('id')->paginate((int) ($filters['per_page'] ?? 20))->withQueryString();
+        $bookings->through(function (EmptyLegBooking $booking): array {
+            $leg = $booking->publication?->emptyLeg;
+            $state = $this->contracts->adminState($booking);
+            return [
+                'id' => (int) $booking->id,
+                'folio' => (string) $booking->folio,
+                'status' => $booking->status?->value ?? (string) $booking->status,
+                'financial_status' => $booking->financial_status?->value ?? (string) $booking->financial_status,
+                'route' => [
+                    'origin' => ['city' => $leg?->originAirport?->city, 'code' => $leg?->originAirport?->iata ?: $leg?->originAirport?->icao],
+                    'destination' => ['city' => $leg?->destinationAirport?->city, 'code' => $leg?->destinationAirport?->iata ?: $leg?->destinationAirport?->icao],
+                ],
+                'departure_at' => $leg?->departure_at?->toIso8601String(),
+                'aircraft' => $leg?->aircraft?->model,
+                'operator' => $leg?->provider?->commercial_name ?: $leg?->provider?->legal_name ?: $leg?->provider?->company_name,
+                'total_minor' => (int) $booking->total_minor,
+                'paid_minor' => (int) $booking->paid_minor,
+                'balance_minor' => (int) $booking->balance_minor,
+                'currency' => (string) $booking->currency,
+                'contract_status' => $state['status'],
+                'contract_exists' => (bool) $booking->contract,
+                'eligible' => (bool) $state['eligible'],
+                'reasons' => array_values($state['reasons']),
+            ];
+        });
+
+        return $this->ok(['test_bookings' => $bookings, 'filters' => $filters]);
     }
 
     public function contract(Request $request, int $contract): JsonResponse

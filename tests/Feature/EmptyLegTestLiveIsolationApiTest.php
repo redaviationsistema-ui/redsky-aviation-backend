@@ -146,7 +146,7 @@ class EmptyLegTestLiveIsolationApiTest extends TestCase
     public function test_verified_demo_client_can_book_and_pay_test_without_account_authorization_but_provider_requires_explicit_test_grant(): void
     {
         $leg = $this->publishedDemo();
-        self::assertSame('demo-synthetic-v1', app(EmptyLegContractService::class)->approvedTemplateVersion());
+        self::assertNull(app(EmptyLegContractService::class)->approvedTemplateVersion());
         $client = $this->client();
         $client->forceFill(['status' => 'active'])->save();
         $this->assertDatabaseMissing('empty_leg_test_accounts', ['user_id' => $client->id]);

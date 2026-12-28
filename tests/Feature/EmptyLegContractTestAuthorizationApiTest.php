@@ -123,6 +123,28 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         self::assertFalse(app(EmptyLegContractTestAuthorizationService::class)->active($booking->fresh()));
     }
 
+    public function test_test_booking_queue_requires_read_permission_and_returns_dynamic_non_pii_reservation_data(): void
+    {
+        $booking = $this->syntheticBooking();
+        $booking->load('publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport');
+        $adminWithoutPermission = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $path = '/api/v1/admin/empty-leg-contracts/test-bookings';
+        $this->withToken(TokenApi::issue($adminWithoutPermission))->getJson($path)->assertForbidden();
+
+        $reader = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
+        $this->grantFinancialPermissions($reader, ['empty_legs.test_contracts.read']);
+        $response = $this->withToken(TokenApi::issue($reader))->getJson($path.'?folio='.urlencode((string) $booking->folio).'&per_page=20')->assertOk()
+            ->assertJsonPath('test_bookings.data.0.id', (int) $booking->id)
+            ->assertJsonPath('test_bookings.data.0.folio', (string) $booking->folio)
+            ->assertJsonPath('test_bookings.data.0.currency', (string) $booking->currency)
+            ->assertJsonPath('test_bookings.data.0.total_minor', (int) $booking->total_minor)
+            ->assertJsonStructure(['test_bookings' => ['data' => [[
+                'route' => ['origin' => ['city', 'code'], 'destination' => ['city', 'code']],
+                'reasons', 'eligible', 'contract_status', 'balance_minor',
+            ]]]]);
+        self::assertArrayNotHasKey('passengers', $response->json('test_bookings.data.0'));
+    }
+
     public function test_authorization_requires_explicit_financial_permission_and_cannot_target_live_booking(): void
     {
         $this->activeTestTemplate();

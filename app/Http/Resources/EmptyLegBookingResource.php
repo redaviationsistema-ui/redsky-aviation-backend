@@ -12,6 +12,7 @@ class EmptyLegBookingResource
 {
     public static function make(EmptyLegBooking $booking, DateTimeInterface $now, bool $owner = false): array
     {
+        $booking->loadMissing(['publication.emptyLeg.provider']);
         $leg = $booking->publication->emptyLeg;
         $status = $booking->effectiveStatus($now);
 
@@ -48,7 +49,10 @@ class EmptyLegBookingResource
             'empty_leg' => [
                 'id' => $leg->id,
                 ...($owner ? [] : ['provider_id' => $leg->provider_id]),
-                'aircraft' => $leg->aircraft->only(['id', 'model', 'category', 'capacity']),
+                'aircraft' => $leg->aircraft->only(['id', 'model', 'registration', 'category', 'capacity']),
+                'provider' => [
+                    'name' => $leg->provider?->legal_name ?: $leg->provider?->commercial_name ?: $leg->provider?->company_name,
+                ],
                 'origin_airport' => self::airport($leg->originAirport, EmptyLegTimezone::effective(
                     $leg->origin_timezone, $leg->originAirport->timezone,
                 )),
@@ -59,6 +63,12 @@ class EmptyLegBookingResource
                 'destination_timezone' => EmptyLegTimezone::effective($leg->destination_timezone, $leg->destinationAirport->timezone),
                 'departure_at' => $leg->departure_at->toISOString(),
                 'arrival_at' => $leg->arrival_at->toISOString(),
+                'departure_local' => self::localTime($leg->departure_at, EmptyLegTimezone::effective(
+                    $leg->origin_timezone, $leg->originAirport->timezone,
+                )),
+                'arrival_local' => self::localTime($leg->arrival_at, EmptyLegTimezone::effective(
+                    $leg->destination_timezone, $leg->destinationAirport->timezone,
+                )),
             ],
         ];
     }
@@ -71,5 +81,16 @@ class EmptyLegBookingResource
             'catalog_timezone' => $airport->timezone,
             'timezone' => $effectiveTimezone ?? EmptyLegTimezone::effective(null, $airport->timezone),
         ]);
+    }
+
+    private static function localTime(DateTimeInterface $time, ?string $timezone): string
+    {
+        try {
+            $zone = new \DateTimeZone($timezone ?: 'UTC');
+
+            return \Carbon\CarbonImmutable::instance($time)->setTimezone($zone)->format('Y-m-d\\TH:i:sP');
+        } catch (\Throwable) {
+            return \Carbon\CarbonImmutable::instance($time)->utc()->format('Y-m-d\\TH:i:sP');
+        }
     }
 }

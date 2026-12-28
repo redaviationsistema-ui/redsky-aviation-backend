@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="utf-8">
-    <title>{{ data_get($snapshot, 'document.contract_code', 'Empty Legs') }}</title>
+    <title>{{ data_get($snapshot, 'document.contract_code', 'Contrato Empty Legs') }}</title>
     <style>
         @page { margin: 22px 26px 38px; }
         * { box-sizing: border-box; }
@@ -37,31 +37,32 @@
     </style>
 </head>
 <body>
-    @if($demo)<div class="watermark">BORRADOR — NO VÁLIDO PARA FIRMA</div>@endif
+    @if($demo)<div class="watermark">DOCUMENTO DE DEMOSTRACIÓN · SIN VALIDEZ COMERCIAL</div>@endif
     <div class="page">
         <table class="header"><tr>
-            <td><div class="brand">{{ data_get($snapshot, 'company.legal_name', 'Empresa pendiente de configurar') }}</div><div class="brand-sub">Aviación privada · Empty Legs</div></td>
+            <td><div class="brand">{{ data_get($snapshot, 'company.legal_name', 'Identidad corporativa pendiente') }}</div><div class="brand-sub">Empty Legs</div></td>
             <td class="contract-meta">Folio: {{ data_get($snapshot, 'document.contract_code', 'Pendiente') }}<br>Reserva: {{ data_get($snapshot, 'booking.folio', 'Pendiente') }}<br>Plantilla: {{ data_get($snapshot, 'document.template_version', 'Pendiente') }} · Documento v{{ $documentVersion }}<br>Generado: {{ data_get($snapshot, 'document.generated_at', 'Pendiente') }}</td>
         </tr></table>
-        @if($demo)<div class="notice">BORRADOR — NO VÁLIDO PARA FIRMA · DEMOSTRACIÓN CON DATOS SINTÉTICOS</div>@endif
+        @if($demo)<div class="notice">DOCUMENTO DE DEMOSTRACIÓN · RESERVA SINTÉTICA · SIN VALIDEZ COMERCIAL</div>@endif
         <h1>Servicio de vuelo Empty Legs por asiento</h1>
         <div class="small">Este documento refleja los datos del snapshot autorizado de la reservación.</div>
 
         <div class="route">
-            <div class="route-title">{{ data_get($snapshot, 'route.origin.city', 'Origen pendiente') }} ({{ data_get($snapshot, 'route.origin.code', '—') }}) → {{ data_get($snapshot, 'route.destination.city', 'Destino pendiente') }} ({{ data_get($snapshot, 'route.destination.code', '—') }})</div>
+            <div class="route-title">{{ data_get($snapshot, 'route.origin.city', 'Origen pendiente') }} (IATA {{ data_get($snapshot, 'route.origin.iata', '—') }} · ICAO {{ data_get($snapshot, 'route.origin.icao', '—') }}) → {{ data_get($snapshot, 'route.destination.city', 'Destino pendiente') }} (IATA {{ data_get($snapshot, 'route.destination.iata', '—') }} · ICAO {{ data_get($snapshot, 'route.destination.icao', '—') }})</div>
             <div class="small">Salida: {{ data_get($snapshot, 'route.departure.local', 'Pendiente') }} · {{ data_get($snapshot, 'route.departure.timezone', 'Zona horaria pendiente') }} | Llegada: {{ data_get($snapshot, 'route.arrival.local', 'Pendiente') }} · {{ data_get($snapshot, 'route.arrival.timezone', 'Zona horaria pendiente') }}</div>
         </div>
+        <div class="small">Duración registrada: {{ data_get($snapshot, 'route.duration_minutes', 'Pendiente') }} min</div>
 
         <h2>Partes y reservación</h2>
         <table class="grid"><tr>
-            <td><div class="label">Prestador del servicio</div><div class="value">{{ data_get($snapshot, 'company.legal_name', 'Pendiente') }}</div><div>{{ data_get($snapshot, 'company.identification', 'Identificación pendiente') }}</div><div>{{ data_get($snapshot, 'company.contact', 'Contacto pendiente') }}</div></td>
-            <td><div class="label">Cliente / firmante</div><div class="value">{{ data_get($snapshot, 'client.name', 'Pendiente') }}</div><div>{{ data_get($snapshot, 'client.email', 'Correo no registrado') }}</div><div>{{ data_get($snapshot, 'client.phone', 'Teléfono no registrado') }}</div></td>
+            <td><div class="label">Prestador del servicio</div><div class="value">{{ data_get($snapshot, 'company.legal_name', 'Identidad pendiente') }}</div><div>{{ data_get($snapshot, 'company.identification', 'Identificación pendiente') }}</div><div>{{ data_get($snapshot, 'company.contact', 'Contacto pendiente') }}</div></td>
+            <td><div class="label">Cliente / firmante</div><div class="value">{{ data_get($snapshot, 'client.name', 'Cliente pendiente') }}</div><div>{{ data_get($snapshot, 'client.email', 'Correo pendiente') }}</div><div>{{ data_get($snapshot, 'client.phone', 'Teléfono pendiente') }}</div></td>
         </tr></table>
 
         <h2>Servicio y pasajeros</h2>
         <table><thead><tr><th>Tipo de servicio</th><th>Vuelo</th><th>Aeronave</th><th>Lugares</th></tr></thead><tbody><tr>
             <td>Empty Legs por asiento</td><td>{{ data_get($snapshot, 'booking.folio', 'Pendiente') }}</td>
-            <td>{{ data_get($snapshot, 'aircraft.model', 'Aeronave pendiente') }} · {{ data_get($snapshot, 'aircraft.registration', 'Matrícula pendiente') }}</td>
+            <td>{{ data_get($snapshot, 'aircraft.model', 'Aeronave pendiente') }} · {{ data_get($snapshot, 'aircraft.registration', 'Matrícula no registrada') }} · {{ data_get($snapshot, 'provider.name', 'Operador pendiente') }}</td>
             <td>{{ data_get($snapshot, 'booking.quantity', 0) }}</td>
         </tr></tbody></table>
         <table style="margin-top:6px"><thead><tr><th>#</th><th>Pasajero registrado</th></tr></thead><tbody>
@@ -76,8 +77,12 @@
             <tr><td>Lugares contratados</td><td class="numeric">{{ data_get($snapshot, 'booking.quantity', 0) }}</td><td>Snapshot de reserva</td></tr>
             <tr><td><strong>Total contractual</strong></td><td class="numeric gold"><strong>{{ data_get($snapshot, 'economics.total_display', '—') }}</strong></td><td>{{ data_get($snapshot, 'economics.financial_status', 'Pendiente') }}</td></tr>
             <tr><td>Anticipo requerido</td><td class="numeric">{{ data_get($snapshot, 'economics.deposit_display', '—') }}</td><td>Definido por Laravel</td></tr>
+            <tr><td>Anticipo configurado</td><td class="numeric">{{ data_get($snapshot, 'economics.deposit_percent', '—') }}%</td><td>Snapshot de reservación</td></tr>
             <tr><td>Pagos confirmados</td><td class="numeric">{{ data_get($snapshot, 'economics.paid_display', '—') }}</td><td>Eventos de pago confirmados</td></tr>
+            <tr><td>Porcentaje pagado</td><td class="numeric">{{ data_get($snapshot, 'economics.paid_percent', '—') }}%</td><td>Estado financiero persistido</td></tr>
             <tr><td>Saldo pendiente</td><td class="numeric">{{ data_get($snapshot, 'economics.balance_display', '—') }}</td><td>{{ data_get($snapshot, 'economics.balance_status', 'Pendiente') }}</td></tr>
+            <tr><td>Porcentaje pendiente</td><td class="numeric">{{ data_get($snapshot, 'economics.remaining_percent', '—') }}%</td><td>Estado financiero persistido</td></tr>
+            <tr><td>Vence liquidación</td><td>{{ data_get($snapshot, 'economics.balance_due_at', 'No configurada') }}</td><td>{{ data_get($snapshot, 'economics.financial_status', 'Estado no disponible') }}</td></tr>
         </tbody></table>
 
         <h2>Condiciones aplicables · versión {{ data_get($snapshot, 'document.template_version', 'Pendiente') }}</h2>
@@ -87,12 +92,19 @@
             @empty <div class="notice">No se han incorporado condiciones aprobadas. No es contrato válido para firma.</div> @endforelse
         </div>
 
-        <h2>Firmas</h2>
+        <h2>Cancelación y devolución</h2>
+        @if(data_get($snapshot, 'cancellation.policy_status') === 'active')
+            <p>Política aprobada {{ data_get($snapshot, 'cancellation.refund_policy_version') }} · devolución autorizable: {{ data_get($snapshot, 'cancellation.refund_percent') }}% · supuesto: {{ data_get($snapshot, 'cancellation.refund_policy_trigger') }}. Toda devolución requiere la autorización financiera aplicable.</p>
+        @else
+            <p>No hay una política de devolución activa aprobada registrada para este supuesto.</p>
+        @endif
+
+        <h2>Firmas · orden {{ implode(' → ', (array) data_get($snapshot, 'signature.required_roles', [])) }}</h2>
         <table class="signatures"><tr>
             <td><div class="signature-rule">Cliente / firmante autorizado<br>{{ data_get($snapshot, 'client.name', 'Pendiente') }}<br><span class="signature-anchor">{{ data_get($snapshot, 'document.signature_anchor', '/sig_empty_leg_client/') }}</span></div></td>
             <td><div class="signature-rule">Representante autorizado del prestador<br>{{ data_get($snapshot, 'company.signer_name', 'Representante pendiente de designar') }}</div></td>
         </tr></table>
     </div>
-    <div class="footer">{{ data_get($snapshot, 'company.contact', '') }} · Folio {{ data_get($snapshot, 'document.contract_code', '') }} · Documento generado desde snapshot contractual</div>
+    <div class="footer">{{ data_get($snapshot, 'company.contact', '') }} · Folio {{ data_get($snapshot, 'document.contract_code', '') }} · Entorno {{ strtoupper(data_get($snapshot, 'document.environment', 'no configurado')) }} · Documento generado desde snapshot contractual</div>
 </body>
 </html>

@@ -7,6 +7,7 @@ use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractDocument;
 use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
+use App\Modelos\EmptyLegRefundPolicy;
 use App\Servicios\Contratos\ContratoPdfServicio;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Carbon\CarbonImmutable;
@@ -27,14 +28,7 @@ class EmptyLegContractService
 
     public function approvedTemplateVersion(?EmptyLegBooking $booking = null): ?string
     {
-        if ($booking && (bool) $booking->is_test && $this->demoIdentityVerified()
-            && $this->testContractAuthorizations->active($booking)) {
-            return $this->templates->active('test')?->version;
-        }
-
-        return config('financial_environment.environment') === 'demo'
-            ? ($this->demoIdentityVerified() ? 'demo-synthetic-v1' : null)
-            : ($booking ? $this->templates->active((bool) $booking->is_test ? 'test' : 'live')?->version : null);
+        return $booking ? $this->templateFor($booking)?->version : null;
     }
 
     public function allowsRealContract(EmptyLegBooking $booking): bool
@@ -159,6 +153,7 @@ class EmptyLegContractService
             'document_available' => $documentAvailable,
             'signed_document_available' => $signedDocumentAvailable,
             'snapshot_integrity' => $document ? $this->snapshotIntegrity($document) : null,
+            'document_snapshot' => $documentAvailable ? $document->snapshot : null,
             'generated_at' => $contract?->generated_at?->toIso8601String(),
             'signed_at' => $contract?->signed_at?->toIso8601String(),
         ];
@@ -222,7 +217,10 @@ class EmptyLegContractService
         }
 
         try {
-            $stored = $this->pdf->guardarEmptyLegContract($claim['contract_uuid'], $claim['version'], $claim['snapshot'], false, $claim['view_name'], $claim['scope']);
+            $stored = $this->pdf->guardarEmptyLegContract(
+                $claim['contract_uuid'], $claim['version'], $claim['snapshot'],
+                $claim['scope'] === 'test', $claim['view_name'], $claim['scope'],
+            );
             DB::transaction(function () use ($claim, $stored, $actorId, $idempotencyKey): void {
                 $document = EmptyLegContractDocument::query()->lockForUpdate()->findOrFail($claim['document_id']);
                 $contract = EmptyLegContract::query()->lockForUpdate()->findOrFail($claim['contract_id']);
@@ -284,6 +282,7 @@ class EmptyLegContractService
             unset($state['contract']['uuid'], $state['contract']['id']);
         }
         $state['contract_id'] = null;
+        $state['document_snapshot'] = null;
         $state['actions'] = [
             'view' => true,
             'view_document' => false,
@@ -364,7 +363,7 @@ class EmptyLegContractService
 
     private function buildSnapshot(EmptyLegBooking $booking, EmptyLegContractTemplate $template, string $contractUuid): array
     {
-        $booking->loadMissing(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'client', 'passengers', 'paymentAttempts']);
+        $booking->loadMissing(['publication.emptyLeg.aircraft', 'publication.emptyLeg.originAirport', 'publication.emptyLeg.destinationAirport', 'publication.emptyLeg.provider', 'client', 'passengers', 'paymentAttempts']);
         $leg = $booking->publication?->emptyLeg;
         $currency = strtoupper((string) $booking->currency);
         $succeeded = $booking->paymentAttempts->filter(function ($attempt) use ($currency): bool {
@@ -372,11 +371,35 @@ class EmptyLegContractService
 
             return $status === 'succeeded' && strtoupper((string) $attempt->amount_received_currency) === $currency;
         });
-        $sum = (int) $succeeded->sum('amount_received_minor');
-        $balance = max(0, (int) $booking->total_minor - $sum);
+        $paid = max(0, (int) $booking->paid_minor);
+        $balance = max(0, (int) $booking->balance_minor);
+        $depositPercent = (int) $booking->deposit_percent;
+        $paidPercent = (int) $booking->total_minor > 0
+            ? round(min(100, $paid / (int) $booking->total_minor * 100), 2)
+            : 0;
+        $remainingPercent = max(0, round(100 - $paidPercent, 2));
         $generatedAt = now('UTC');
         $signature = $this->signatories->forBooking($booking, $template);
         $company = (array) $template->company_snapshot;
+        $provider = $leg?->provider;
+        $durationMinutes = $leg?->departure_at && $leg?->arrival_at && $leg->arrival_at->greaterThan($leg->departure_at)
+            ? $leg->departure_at->diffInMinutes($leg->arrival_at)
+            : null;
+        $refundPolicy = EmptyLegRefundPolicy::query()
+            ->where('trigger', EmptyLegRefundPolicyRegistry::TRIGGER)
+            ->where('status', 'active')
+            ->whereNotNull('approved_at')
+            ->whereNotNull('approval_reference')
+            ->whereNotNull('activated_at')
+            ->latest('activated_at')
+            ->first();
+        $termsRequired = ! (bool) $booking->is_test;
+        $activeTerms = ! $termsRequired ? null : \App\Modelos\EmptyLegTermsVersion::query()
+            ->where('status', 'active')->whereNotNull('approved_at')->whereNotNull('approval_reference')->whereNotNull('activated_at')
+            ->latest('activated_at')->first();
+        $termsAcceptance = $activeTerms
+            ? $booking->termsAcceptances()->where('terms_version_id', $activeTerms->id)->first()
+            : null;
         $representative = collect($signature['signers'])->firstWhere('role', 'representative');
         if ($representative) {
             $company['signer_name'] = $representative['name'];
@@ -389,6 +412,7 @@ class EmptyLegContractService
                 'contract_code' => 'EL-'.strtoupper(substr(str_replace('-', '', $contractUuid), 0, 12)),
                 'template_version' => $template->version,
                 'generated_at' => $generatedAt->toIso8601String(),
+                'environment' => (bool) $booking->is_test ? 'test' : 'live',
                 'signature_anchor' => '/sig_empty_leg_client/',
                 'financial_scope' => (bool) $booking->is_test ? 'test' : 'live',
             ],
@@ -402,34 +426,73 @@ class EmptyLegContractService
                 'email' => (string) ($booking->client?->email ?? ''),
                 'phone' => (string) ($booking->client?->phone ?? ''),
             ],
-            'booking' => ['id' => (int) $booking->id, 'folio' => (string) $booking->folio, 'quantity' => (int) $booking->quantity, 'status' => $booking->status?->value ?? (string) $booking->status],
+            'booking' => [
+                'id' => (int) $booking->id,
+                'folio' => (string) $booking->folio,
+                'quantity' => (int) $booking->quantity,
+                'status' => $booking->status?->value ?? (string) $booking->status,
+                'synthetic' => (bool) $booking->is_test,
+                'commercially_valid' => ! (bool) $booking->is_test,
+            ],
             'route' => [
-                'origin' => ['city' => (string) ($leg?->originAirport?->city ?: $leg?->originAirport?->name ?: ''), 'name' => (string) ($leg?->originAirport?->name ?? ''), 'code' => (string) ($leg?->originAirport?->iata ?: $leg?->originAirport?->icao ?: '')],
-                'destination' => ['city' => (string) ($leg?->destinationAirport?->city ?: $leg?->destinationAirport?->name ?: ''), 'name' => (string) ($leg?->destinationAirport?->name ?? ''), 'code' => (string) ($leg?->destinationAirport?->iata ?: $leg?->destinationAirport?->icao ?: '')],
+                'origin' => [
+                    'city' => (string) ($leg?->originAirport?->city ?: $leg?->originAirport?->name ?: ''),
+                    'name' => (string) ($leg?->originAirport?->name ?? ''),
+                    'iata' => (string) ($leg?->originAirport?->iata ?? ''),
+                    'icao' => (string) ($leg?->originAirport?->icao ?? ''),
+                    'code' => (string) ($leg?->originAirport?->iata ?: $leg?->originAirport?->icao ?: ''),
+                ],
+                'destination' => [
+                    'city' => (string) ($leg?->destinationAirport?->city ?: $leg?->destinationAirport?->name ?: ''),
+                    'name' => (string) ($leg?->destinationAirport?->name ?? ''),
+                    'iata' => (string) ($leg?->destinationAirport?->iata ?? ''),
+                    'icao' => (string) ($leg?->destinationAirport?->icao ?? ''),
+                    'code' => (string) ($leg?->destinationAirport?->iata ?: $leg?->destinationAirport?->icao ?: ''),
+                ],
                 'departure' => $this->localFlightTime($leg?->departure_at, (string) ($leg?->origin_timezone ?: $leg?->originAirport?->timezone ?: 'UTC')),
                 'arrival' => $this->localFlightTime($leg?->arrival_at, (string) ($leg?->destination_timezone ?: $leg?->destinationAirport?->timezone ?: 'UTC')),
+                'duration_minutes' => $durationMinutes,
             ],
             'aircraft' => ['model' => trim(implode(' ', array_filter([$leg?->aircraft?->manufacturer, $leg?->aircraft?->model]))), 'registration' => (string) ($leg?->aircraft?->registration ?? ''), 'category' => (string) ($leg?->aircraft?->category ?? '')],
+            'provider' => [
+                'name' => (string) ($provider?->legal_name ?: $provider?->commercial_name ?: $provider?->company_name ?: ''),
+                'legal_name' => (string) ($provider?->legal_name ?: $provider?->company_name ?: ''),
+            ],
             'passengers' => $booking->passengers->map(fn ($passenger) => ['position' => (int) $passenger->position, 'name' => (string) $passenger->full_name])->values()->all(),
             'economics' => [
                 'currency' => $currency,
                 'unit_price_minor' => (int) $booking->unit_price_minor,
                 'total_minor' => (int) $booking->total_minor,
+                'deposit_percent' => $depositPercent,
                 'deposit_minor' => (int) $booking->deposit_minor,
-                'paid_minor' => $sum,
+                'paid_minor' => $paid,
                 'balance_minor' => $balance,
+                'paid_percent' => $paidPercent,
+                'remaining_percent' => $remainingPercent,
+                'balance_due_at' => $booking->balance_due_at?->toIso8601String(),
                 'financial_status' => $booking->financial_status?->value ?? (string) $booking->financial_status,
                 'unit_price_display' => $this->money((int) $booking->unit_price_minor, $currency),
                 'total_display' => $this->money((int) $booking->total_minor, $currency),
                 'deposit_display' => $this->money((int) $booking->deposit_minor, $currency),
-                'paid_display' => $this->money($sum, $currency),
+                'paid_display' => $this->money($paid, $currency),
                 'balance_display' => $this->money($balance, $currency),
                 'balance_status' => $balance === 0 ? 'Liquidado' : 'Pendiente',
                 'payments' => $succeeded->map(fn ($attempt) => ['purpose' => $attempt->purpose?->value ?? (string) $attempt->purpose, 'amount_minor' => (int) $attempt->amount_received_minor, 'currency' => $currency, 'confirmed_at' => $attempt->paid_at?->toIso8601String()])->values()->all(),
             ],
-            'legal_sections' => (bool) $booking->is_test && ! $this->testContractAuthorizations->active($booking)
-                ? ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.']
-                : array_values($template->legal_sections),
+            'terms' => [
+                'required_before_deposit' => $termsRequired,
+                'available' => $activeTerms !== null,
+                'accepted' => $termsAcceptance !== null,
+                'version' => $activeTerms?->version,
+                'content_sha256' => $termsAcceptance?->terms_sha256,
+            ],
+            'cancellation' => [
+                'refund_policy_version' => $refundPolicy?->version,
+                'refund_policy_trigger' => $refundPolicy?->trigger,
+                'refund_percent' => $refundPolicy?->refund_percent,
+                'policy_status' => $refundPolicy?->status ?? 'not_configured',
+            ],
+            'legal_sections' => array_values($template->legal_sections),
             'demo_scope' => (bool) $booking->is_test
                 ? ['synthetic' => true, 'commercially_valid' => false,
                     'signature_provider' => $this->testContractAuthorizations->active($booking) ? 'docusign_demo' : 'none'] : null,
@@ -447,13 +510,9 @@ class EmptyLegContractService
         if (! (bool) $booking->is_test) return $this->templates->active('live');
         if (! $this->demoIdentityVerified()) return null;
 
-        if ($this->testContractAuthorizations->active($booking)) return $this->templates->active('test');
+        if (! $this->testContractAuthorizations->active($booking)) return null;
 
-        // Keep synthetic TEST documents outside the real template and signature pipeline.
-        return new EmptyLegContractTemplate([
-            'version' => 'demo-synthetic-v1', 'status' => 'active',
-            'legal_sections' => ['ENTORNO DEMO: documento sintético de prueba, sin validez comercial ni contractual.'],
-        ]);
+        return $this->templates->active('test');
     }
 
     private function localFlightTime(?CarbonImmutable $time, string $timezone): array
