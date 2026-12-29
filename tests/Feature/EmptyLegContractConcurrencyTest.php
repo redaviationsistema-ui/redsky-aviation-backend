@@ -181,6 +181,7 @@ class EmptyLegContractConcurrencyTest extends TestCase
             'amount_received_currency' => $booking->currency, 'idempotency_key_hash' => hash('sha256', 'contract-race-attempt-'.$booking->id),
             'request_fingerprint' => hash('sha256', 'contract-race-fingerprint-'.$booking->id),
             'stripe_idempotency_key' => 'contract-race-'.Str::random(24), 'stripe_status' => 'succeeded', 'paid_at' => now(),
+            'financial_scope' => 'live', 'stripe_mode' => 'live', 'livemode' => true,
         ]);
         $registry = app(EmptyLegContractTemplateRegistry::class);
         $templateCountBefore = EmptyLegContractTemplate::query()->count();

@@ -3,7 +3,7 @@
 return [
     // This selects the intended financial context; APP_ENV is deliberately not used.
     'environment' => strtolower(trim((string) env('FINANCIAL_ENVIRONMENT', 'live'))),
-    // DEMO is a separate Laravel service whose dedicated PostgreSQL is its default DB.
+    // Legacy isolated DEMO database identity settings; Empty Legs uses persisted row scope.
     'demo_database_name' => env('FINANCIAL_DEMO_DB_NAME'),
     'demo_database_host' => env('FINANCIAL_DEMO_DB_HOST'),
     'demo_database_server_address' => env('FINANCIAL_DEMO_DB_SERVER_ADDRESS'),
@@ -17,4 +17,6 @@ return [
     'empty_legs_enabled' => (bool) env('FINANCIAL_EMPTY_LEGS_ENABLED', true),
     // The LIVE automation gate stays off unless an explicitly reviewed deployment enables it.
     'empty_leg_contract_auto_live_allowed' => (bool) env('FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_LIVE_ALLOWED', false),
+    // TEST auto-contracting remains opt-in at both deployment and admin policy levels.
+    'empty_leg_contract_auto_test_allowed' => (bool) env('FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_TEST_ALLOWED', false),
 ];

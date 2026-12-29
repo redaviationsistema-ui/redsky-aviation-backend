@@ -1775,7 +1775,7 @@ class PlataformaVuelosApiTest extends TestCase
         }
     }
 
-    public function test_multi_leg_preview_can_close_route_back_to_origin(): void
+    public function test_multi_leg_preview_close_route_does_not_add_a_commercial_leg(): void
     {
         $this->seed();
 
@@ -1796,14 +1796,14 @@ class PlataformaVuelosApiTest extends TestCase
             ],
         ])->assertOk();
 
-        $response->assertJsonPath('segment_count', 3);
-        $response->assertJsonPath('legs.2.origin', 'MMSD');
-        $response->assertJsonPath('legs.2.destination', 'MMMX');
+        $response->assertJsonPath('segment_count', 2);
+        $response->assertJsonPath('legs.1.origin', 'MMTO');
+        $response->assertJsonPath('legs.1.destination', 'MMSD');
 
         $quote = collect($response->json('matches'))->first();
 
         $this->assertNotNull($quote);
-        $this->assertCount(3, $quote['pricing_breakdown']['client_leg_pricing']);
+        $this->assertCount(2, $quote['pricing_breakdown']['client_leg_pricing']);
     }
 
     public function test_red_aviation_chat_blocks_contact_leaks(): void

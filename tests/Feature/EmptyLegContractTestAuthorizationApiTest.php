@@ -3,7 +3,9 @@
 namespace Tests\Feature;
 
 use App\Enumeraciones\EmptyLegPublicationStatus;
+use App\Jobs\EmptyLegs\GenerateEligibleEmptyLegContract;
 use App\Modelos\EmptyLegTestProvider;
+use App\Modelos\EmptyLegTestAccount;
 use App\Modelos\ConfiguracionSistema;
 use App\Modelos\EmptyLegContract;
 use App\Modelos\EmptyLegContractTestAuthorization;
@@ -15,12 +17,12 @@ use App\Servicios\EmptyLegs\EmptyLegDocuSignProfileResolver;
 use App\Servicios\EmptyLegs\EmptyLegContractService;
 use App\Servicios\EmptyLegs\EmptyLegContractAutomationPolicy;
 use App\Servicios\EmptyLegs\EmptyLegService;
-use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Tests\Support\EmptyLegBookingFixtures;
 use Tests\Support\FinancialPermissionTestSupport;
@@ -38,10 +40,8 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         if (DB::getDriverName() !== 'pgsql' || ! Schema::hasTable('empty_leg_contract_test_authorizations')) {
             $this->markTestSkipped('Requires the isolated PostgreSQL schema with TEST contract authorization migration.');
         }
-        config(['financial_environment.environment' => 'demo', 'empty_legs.bookings_enabled' => true]);
-        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
-        $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
-        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
+        config(['financial_environment.environment' => 'live', 'financial_environment.empty_legs_enabled' => true,
+            'financial_environment.empty_leg_contract_auto_test_allowed' => true, 'empty_legs.bookings_enabled' => true]);
         $profiles = $this->createMock(EmptyLegDocuSignProfileResolver::class);
         $profiles->method('unavailableReason')->willReturn(null);
         $this->app->instance(EmptyLegDocuSignProfileResolver::class, $profiles);
@@ -104,6 +104,10 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
             (int) $provider->id, (int) $leg->id, EmptyLegPublicationStatus::Published, 'Isolated TEST contract authorization fixture',
         );
         $client = $this->client();
+        EmptyLegTestAccount::query()->create([
+            'user_id' => $client->id, 'authorized_by' => Usuario::factory()->create(['role' => 'admin'])->id,
+            'active' => true, 'reason' => 'Synthetic test account used by the isolated contract suite.',
+        ]);
 
         return app(\App\Servicios\EmptyLegs\EmptyLegBookingService::class)
             ->create((int) $client->id, (int) $published->id, 1)['booking'];
@@ -188,22 +192,46 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
         self::assertFalse($state['actions']['generate']);
     }
 
-    public function test_test_template_visibility_is_separate_from_demo_database_and_booking_authorization(): void
+    public function test_test_template_visibility_is_independent_of_global_database_environment(): void
     {
         $template = $this->activeTestTemplate();
         $booking = $this->syntheticBooking();
-        $identity = $this->createMock(FinancialEnvironmentIdentityResolver::class);
-        $identity->method('demoIdentity')->willReturn(['verified' => false, 'reasons' => ['demo_database_identity_unverified']]);
-        $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
-
         $state = app(EmptyLegContractService::class)->state($booking);
 
         self::assertSame($template->version, $state['template']['version']);
         self::assertSame('active', $state['template']['status']);
-        self::assertContains('demo_database_identity_unverified', $state['reasons']);
+        self::assertNotContains('test_financial_scope_unverified', $state['reasons']);
         self::assertContains('test_booking_contracts_disabled', $state['reasons']);
         self::assertNotContains('approved_template_unavailable', $state['reasons']);
         self::assertFalse($state['eligible']);
+        self::assertFalse($state['actions']['generate']);
+    }
+
+    public function test_a_confirmed_payment_from_another_financial_scope_cannot_unlock_contract_generation(): void
+    {
+        $this->activeTestTemplate();
+        $booking = $this->syntheticBooking();
+        $booking->passengers()->create(['position' => 1, 'full_name' => 'Pasajero TEST aislado']);
+        $deposit = (int) $booking->deposit_minor;
+        $booking->forceFill([
+            'status' => 'confirmed', 'financial_status' => 'partially_paid',
+            'paid_minor' => $deposit, 'balance_minor' => (int) $booking->total_minor - $deposit,
+        ])->save();
+        $booking->paymentAttempts()->create([
+            'uuid' => (string) Str::uuid(), 'purpose' => 'deposit', 'status' => 'succeeded',
+            'currency' => $booking->currency, 'amount_requested_minor' => $deposit,
+            'amount_received_minor' => $deposit, 'amount_received_currency' => $booking->currency,
+            'idempotency_key_hash' => hash('sha256', 'wrong-scope-test-'.$booking->id),
+            'request_fingerprint' => hash('sha256', 'wrong-scope-request-'.$booking->id),
+            'stripe_idempotency_key' => 'empty-leg-wrong-scope-'.Str::random(20),
+            'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            'financial_scope' => 'live', 'stripe_mode' => 'test',
+        ]);
+
+        $state = app(EmptyLegContractService::class)->state($booking->fresh());
+
+        self::assertContains('payment_scope_mismatch', $state['reasons']);
+        self::assertContains('deposit_not_confirmed', $state['reasons']);
         self::assertFalse($state['actions']['generate']);
     }
 
@@ -279,6 +307,7 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
             'request_fingerprint' => hash('sha256', 'isolated-test-contract-request-'.$booking->id),
             'stripe_idempotency_key' => 'empty-leg-isolated-test-'.Str::random(20),
             'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            'financial_scope' => 'test', 'stripe_mode' => 'test',
         ]);
         Storage::fake('charter_private');
 
@@ -328,10 +357,19 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
                 'request_fingerprint' => hash('sha256', 'auto-test-contract-request-'.$booking->id),
                 'stripe_idempotency_key' => 'empty-leg-auto-test-'.Str::random(20),
                 'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+                'financial_scope' => 'test', 'stripe_mode' => 'test',
             ]);
         }
+        Queue::fake();
         Artisan::call('skygroup:process-empty-leg-auto-contracts', ['--execute' => true, '--limit' => 10]);
         self::assertStringContainsString('2 eligible synthetic TEST booking(s) found', Artisan::output());
+        Queue::assertPushed(GenerateEligibleEmptyLegContract::class, 2);
+        foreach ($bookings as $booking) {
+            (new GenerateEligibleEmptyLegContract(
+                (int) $booking->id,
+                'backfill:'.$booking->id.':'.$template->version,
+            ))->handle(app(EmptyLegContractAutomationPolicy::class), app(EmptyLegContractService::class));
+        }
 
         $contracts = EmptyLegContract::query()->whereIn('empty_leg_booking_id', array_map(fn ($booking) => $booking->id, $bookings))->get();
         self::assertCount(2, $contracts);
@@ -379,5 +417,17 @@ class EmptyLegContractTestAuthorizationApiTest extends TestCase
 
         self::assertSame(1, DB::table('audit_logs')->where('action', 'empty_leg_contract_automation_policy_updated')->count());
         self::assertFalse((bool) ConfiguracionSistema::query()->where('key', 'empty_legs.contract_automation.live')->first()?->value);
+    }
+
+    public function test_test_automation_requires_the_deployment_gate_even_when_admin_requests_it(): void
+    {
+        config(['financial_environment.empty_leg_contract_auto_test_allowed' => false]);
+        ConfiguracionSistema::query()->updateOrCreate(
+            ['key' => 'empty_legs.contract_automation.test'],
+            ['group' => 'empty_legs_contracts', 'value' => true],
+        );
+
+        self::assertFalse(app(EmptyLegContractAutomationPolicy::class)->enabled('test'));
+        self::assertFalse(app(EmptyLegContractAutomationPolicy::class)->status()['test']['deployment_gate']);
     }
 }

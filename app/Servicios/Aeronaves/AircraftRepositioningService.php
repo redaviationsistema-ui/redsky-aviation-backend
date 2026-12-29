@@ -52,25 +52,58 @@ final class AircraftRepositioningService
         return max(1, $configured);
     }
 
-    public function exactMatchContext(Aeronave $aircraft, Aeropuerto $originAirport): array
+    public function exactMatchContext(
+        Aeronave $aircraft,
+        Aeropuerto $originAirport,
+        array $canonicalRoute = [],
+    ): array
     {
         $baseAirport = $this->resolveAircraftOperationalAirport($aircraft);
+        $clientLegs = array_values($canonicalRoute['legs'] ?? []);
+        $lastLeg = $clientLegs === [] ? null : $clientLegs[count($clientLegs) - 1];
+        $lastDestination = is_array($lastLeg)
+            ? new Aeropuerto($lastLeg['destination_airport'] ?? [])
+            : null;
+        $returnToBase = $baseAirport && $lastDestination
+            ? $this->segmentPayload($aircraft, $lastDestination, $baseAirport)
+            : $this->emptySegmentPayload();
+        $returnToBaseRequired = (float) ($returnToBase['distance_nm'] ?? 0.0) > 0;
 
         return [
             'based_at_origin' => true,
             'requires_repositioning' => false,
-            'apply_repositioning_pricing' => false,
+            'apply_repositioning_pricing' => $returnToBaseRequired,
             'selected_radius_nm' => null,
             'aircraft_base_airport' => $baseAirport ? $this->airportPayload($baseAirport) : null,
             'base_airport_code' => $aircraft->resolvedBaseAirportCode() ?? $aircraft->base_airport,
             'origin_airport' => $this->airportPayload($originAirport),
             'repositioning_distance_km' => 0.0,
             'repositioning_distance_nm' => 0.0,
-            'return_to_base_distance_km' => 0.0,
-            'return_to_base_distance_nm' => 0.0,
+            'return_to_base_distance_km' => (float) ($returnToBase['distance_km'] ?? 0.0),
+            'return_to_base_distance_nm' => (float) ($returnToBase['distance_nm'] ?? 0.0),
             'repositioning' => $this->emptySegmentPayload(),
-            'return_to_base' => $this->emptySegmentPayload(['required' => false]),
+            'return_to_base' => [...$returnToBase, 'required' => $returnToBaseRequired],
         ];
+    }
+
+    public function contextForSelectedAircraft(
+        Aeronave $aircraft,
+        Aeropuerto $originAirport,
+        array $canonicalRoute,
+    ): array {
+        $baseAirport = $this->resolveAircraftOperationalAirport($aircraft);
+        if (
+            $baseAirport &&
+            $this->flightRouteService->referencesMatch(
+                (string) ($baseAirport->icao ?: $baseAirport->iata),
+                (string) ($originAirport->icao ?: $originAirport->iata),
+            )
+        ) {
+            return $this->exactMatchContext($aircraft, $originAirport, $canonicalRoute);
+        }
+
+        return $this->buildNearbyContext($aircraft, $originAirport, $canonicalRoute)
+            ?? $this->exactMatchContext($aircraft, $originAirport, $canonicalRoute);
     }
 
     public function nearbyCandidateContexts(

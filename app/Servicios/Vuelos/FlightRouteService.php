@@ -88,26 +88,21 @@ final class FlightRouteService
             );
         }
 
-        if (
-            $tripType === 'multi_leg'
-            && $this->shouldReturnToOrigin($payload)
-            && is_array($firstOrigin)
+        // For multi-leg requests, `legs` is always the itinerary explicitly
+        // requested by the client. Route closure is operational metadata and
+        // must never synthesize a passenger leg here. Aircraft repositioning
+        // is priced separately by AircraftRepositioningService.
+        $routeClosed = is_array($firstOrigin)
             && is_array($lastDestination)
-            && ! $this->airportPayloadsMatch($firstOrigin, $lastDestination)
-        ) {
-            $legs[] = $this->buildLeg(
-                count($legs) + 1,
-                new Aeropuerto($lastDestination),
-                new Aeropuerto($firstOrigin),
-                $payload['return_datetime'] ?? $payload['return_date'] ?? null,
-            );
-        }
+            && $this->airportPayloadsMatch($firstOrigin, $lastDestination);
 
         return [
             'trip_type' => $tripType,
             'origin' => $legs[0]['origin'] ?? null,
             'destination' => $legs[0]['destination'] ?? null,
             'legs' => $legs,
+            'client_legs' => $legs,
+            'route_closed' => $routeClosed,
             'distance_km' => (float) collect($legs)->sum('distance_km'),
             'distance_nm' => (float) collect($legs)->sum('distance_nm'),
             'max_leg_distance_km' => (float) collect($legs)->max('distance_km'),
@@ -607,17 +602,6 @@ final class FlightRouteService
             'name' => $object['name'] ?? $payload["{$side}_airport_name"] ?? null,
             'legacy_label' => ! $legacyIsCode ? $legacyCode : null,
         ], fn ($value) => $value !== null && $value !== '');
-    }
-
-    private function shouldReturnToOrigin(array $payload): bool
-    {
-        foreach (['return_to_origin', 'return_to_start', 'close_route'] as $key) {
-            if (array_key_exists($key, $payload)) {
-                return filter_var($payload[$key], FILTER_VALIDATE_BOOL);
-            }
-        }
-
-        return ! filter_var($payload['open_route'] ?? false, FILTER_VALIDATE_BOOL);
     }
 
     private function airportsMatch(Aeropuerto $left, Aeropuerto $right): bool

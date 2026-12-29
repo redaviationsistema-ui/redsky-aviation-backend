@@ -6,7 +6,6 @@ use App\Modelos\EmptyLegBooking;
 use App\Modelos\EmptyLegContractTestAuthorization;
 use App\Modelos\RegistroAuditoria;
 use App\Modelos\Usuario;
-use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -20,7 +19,7 @@ class EmptyLegContractTestAuthorizationService
 
     public function active(EmptyLegBooking $booking): bool
     {
-        if (! (bool) $booking->is_test || ! $this->demoIdentityVerified() || ! $this->testAccess->bookingIsSynthetic($booking)) {
+        if (! (bool) $booking->is_test || ! app(EmptyLegFinancialIsolation::class)->status()['verified'] || ! $this->testAccess->bookingIsSynthetic($booking)) {
             return false;
         }
         if (! Schema::hasTable('empty_leg_contract_test_authorizations')) return false;
@@ -61,7 +60,7 @@ class EmptyLegContractTestAuthorizationService
         ?string $agent,
     ): EmptyLegContractTestAuthorization {
         abort_unless((bool) $booking->is_test, 409, 'test_booking_required');
-        abort_unless($this->demoIdentityVerified(), 409, 'financial_demo_identity_unverified');
+        abort_unless(app(EmptyLegFinancialIsolation::class)->status()['verified'], 409, 'test_financial_scope_unverified');
         abort_unless($this->testAccess->bookingIsSynthetic($booking), 409, 'test_booking_not_authorized_or_synthetic');
         $template = $this->templates->active('test');
         abort_unless($template !== null, 409, 'approved_test_contract_template_unavailable');
@@ -108,13 +107,6 @@ class EmptyLegContractTestAuthorizationService
 
             return $row->load(['authorizedBy:id,name', 'revokedBy:id,name']);
         }, 3);
-    }
-
-    private function demoIdentityVerified(): bool
-    {
-        if (config('financial_environment.environment') !== 'demo') return false;
-
-        return app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'] === true;
     }
 
     private function audit(Usuario $actor, string $action, EmptyLegContractTestAuthorization $row, string $reason, ?string $ip, ?string $agent, ?array $before): void

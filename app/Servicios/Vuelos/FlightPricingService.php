@@ -514,7 +514,12 @@ final class FlightPricingService
             'quote_strategy' => self::FORMULA_VERSION,
             'pricing_formula_version' => self::FORMULA_VERSION,
             'calculated_at' => now()->toISOString(),
-            'requires_repositioning' => $applyRepositioningPricing,
+            'requires_repositioning' => filter_var(
+                $operationalContext['requires_repositioning'] ?? $applyRepositioningPricing,
+                FILTER_VALIDATE_BOOL,
+            ),
+            'requires_return_to_base' => $applyRepositioningPricing
+                && (float) ($returnToBase['distance_nm'] ?? 0) > 0,
             'aircraft_base_airport' => $aircraftBaseAirport,
             'repositioning' => [
                 ...$repositioning,

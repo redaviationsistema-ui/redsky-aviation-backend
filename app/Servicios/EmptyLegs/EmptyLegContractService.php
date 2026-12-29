@@ -9,7 +9,6 @@ use App\Modelos\EmptyLegContractEvent;
 use App\Modelos\EmptyLegContractTemplate;
 use App\Modelos\EmptyLegRefundPolicy;
 use App\Servicios\Contratos\ContratoPdfServicio;
-use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -37,7 +36,7 @@ class EmptyLegContractService
         if (! (bool) ($booking->is_test ?? false)) {
             return true;
         }
-        if (! $this->demoIdentityVerified() || ! app(EmptyLegTestAuthorization::class)->bookingIsSynthetic($booking)) {
+        if (! app(EmptyLegFinancialIsolation::class)->status()['verified'] || ! app(EmptyLegTestAuthorization::class)->bookingIsSynthetic($booking)) {
             return false;
         }
 
@@ -57,8 +56,8 @@ class EmptyLegContractService
                 ? 'test_contract_exception_revoked'
                 : 'test_booking_contracts_disabled';
         }
-        if ((bool) $booking->is_test && ! $this->demoIdentityVerified()) {
-            $reasons[] = 'demo_database_identity_unverified';
+        if ((bool) $booking->is_test && ! app(EmptyLegFinancialIsolation::class)->status()['verified']) {
+            $reasons[] = 'test_financial_scope_unverified';
         }
         $status = $booking->effectiveStatus(now('UTC'))->value;
         $financial = $booking->financial_status?->value ?? (string) $booking->financial_status;
@@ -71,12 +70,25 @@ class EmptyLegContractService
 
         $total = (int) $booking->total_minor;
         $paid = (int) $booking->paid_minor;
-        $succeeded = (int) $booking->paymentAttempts->filter(function ($attempt): bool {
+        $expectedPaymentScope = (bool) $booking->is_test ? 'test' : 'live';
+        $successfulAttempts = $booking->paymentAttempts->filter(function ($attempt): bool {
             $value = $attempt->status?->value ?? (string) $attempt->status;
 
-            return $value === 'succeeded' && (int) $attempt->amount_received_minor > 0
-                && strtoupper((string) $attempt->amount_received_currency) === strtoupper((string) $attempt->currency);
-        })->sum('amount_received_minor');
+            return $value === 'succeeded';
+        });
+        $paymentScopeMismatch = $successfulAttempts->contains(fn ($attempt): bool =>
+            (string) $attempt->financial_scope !== $expectedPaymentScope
+            || (string) $attempt->stripe_mode !== $expectedPaymentScope
+            || $attempt->livemode !== ($expectedPaymentScope === 'live')
+        );
+        $succeeded = (int) $successfulAttempts->filter(fn ($attempt): bool =>
+            (string) $attempt->financial_scope === $expectedPaymentScope
+            && (string) $attempt->stripe_mode === $expectedPaymentScope
+            && $attempt->livemode === ($expectedPaymentScope === 'live')
+            && (int) $attempt->amount_received_minor > 0
+            && strtoupper((string) $attempt->amount_received_currency) === strtoupper((string) $attempt->currency)
+        )->sum('amount_received_minor');
+        if ($paymentScopeMismatch) $reasons[] = 'payment_scope_mismatch';
         $successfulRefunds = (int) $booking->refunds->filter(function ($refund): bool {
             $status = $refund->status?->value ?? (string) $refund->status;
 
@@ -514,12 +526,6 @@ class EmptyLegContractService
                 ? ['synthetic' => true, 'commercially_valid' => false,
                     'signature_provider' => $this->testContractAuthorizations->active($booking) ? 'docusign_demo' : 'none'] : null,
         ];
-    }
-
-    private function demoIdentityVerified(): bool
-    {
-        if (config('financial_environment.environment') !== 'demo') return false;
-        return app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'];
     }
 
     private function automationEnabled(string $scope): bool

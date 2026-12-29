@@ -137,6 +137,41 @@ class AircraftRepositioningServiceTest extends TestCase
         $this->assertTrue((bool) data_get($context, 'return_to_base.required'));
     }
 
+    public function test_exact_match_context_prices_operational_return_to_base_without_initial_repositioning(): void
+    {
+        $base = $this->airport('MMMX', 'MEX', 19.4361, -99.0719, city: 'Ciudad de Mexico');
+        $destination = $this->airport('MMSD', 'SJD', 23.1518, -109.7215, city: 'San Jose del Cabo');
+        $canonicalRoute = app(FlightRouteService::class)->buildCanonicalRoute([
+            'origin' => $base->icao,
+            'destination' => $destination->icao,
+            'departure_datetime' => '2026-08-05T10:00:00Z',
+            'trip_type' => 'one_way',
+        ]);
+        $aircraft = new Aeronave([
+            'id' => 9003,
+            'model' => 'Exact Base Charter Jet',
+            'category' => 'Light Jet',
+            'base_airport' => $base->icao,
+            'base_airport_id' => $base->id,
+            'speed_kmh' => 700,
+            'hourly_rate' => 5000,
+            'minimum_hours' => 0,
+            'currency' => 'USD',
+        ]);
+
+        $context = app(AircraftRepositioningService::class)->exactMatchContext(
+            $aircraft,
+            $base,
+            $canonicalRoute,
+        );
+
+        $this->assertFalse((bool) data_get($context, 'requires_repositioning'));
+        $this->assertSame(0.0, (float) data_get($context, 'repositioning.distance_nm'));
+        $this->assertTrue((bool) data_get($context, 'apply_repositioning_pricing'));
+        $this->assertTrue((bool) data_get($context, 'return_to_base.required'));
+        $this->assertGreaterThan(0.0, (float) data_get($context, 'return_to_base.distance_nm'));
+    }
+
     private function airport(
         string $icao,
         string $iata,

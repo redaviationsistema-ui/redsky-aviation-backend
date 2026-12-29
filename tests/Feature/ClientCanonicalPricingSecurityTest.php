@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Modelos\Aeronave;
 use App\Modelos\Aeropuerto;
+use App\Modelos\SolicitudVuelo;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -237,7 +238,7 @@ class ClientCanonicalPricingSecurityTest extends TestCase
         );
     }
 
-    public function test_one_way_round_trip_and_multi_leg_use_canonical_backend_legs(): void
+    public function test_one_way_round_trip_and_multi_leg_keep_only_requested_client_legs(): void
     {
         $this->seed();
 
@@ -263,9 +264,104 @@ class ClientCanonicalPricingSecurityTest extends TestCase
 
         $this->assertSame(1, $oneWay['segment_count']);
         $this->assertSame(2, $roundTrip['segment_count']);
-        $this->assertSame(3, $multiLeg['segment_count']);
+        $this->assertSame(2, $multiLeg['segment_count']);
         $this->assertSame('MMMX', data_get($roundTrip, 'legs.1.destination'));
-        $this->assertSame('MMMX', data_get($multiLeg, 'legs.2.destination'));
+        $this->assertSame('MMSD', data_get($multiLeg, 'legs.1.destination'));
+        $this->assertCount(2, data_get($multiLeg, 'legs'));
+        $multiLegQuote = collect($multiLeg['matches'])->first();
+        $this->assertCount(2, data_get($multiLegQuote, 'client_legs'));
+    }
+
+    public function test_multi_leg_operational_return_is_not_persisted_as_a_client_leg(): void
+    {
+        $this->seed();
+
+        $token = $this->registerTrialClient();
+        $departure = now()->addDays(5)->setTime(10, 0)->toISOString();
+        $secondDeparture = now()->addDays(5)->setTime(15, 0)->toISOString();
+        $stored = $this->withToken($token)
+            ->postJson('/api/v1/client/flight-requests', [
+                'origin' => 'MMMX',
+                'destination' => 'MMTO',
+                'departure_datetime' => $departure,
+                'passengers' => 2,
+                'trip_type' => 'multi_leg',
+                'close_route' => true,
+                'return_to_origin' => true,
+                'legs' => [
+                    [
+                        'origin' => 'MMMX',
+                        'destination' => 'MMTO',
+                        'departure_datetime' => $departure,
+                    ],
+                    [
+                        'origin' => 'MMTO',
+                        'destination' => 'MMSD',
+                        'departure_datetime' => $secondDeparture,
+                    ],
+                ],
+            ])
+            ->assertCreated()
+            ->json();
+
+        $requestId = (int) data_get($stored, 'flight_request.id');
+        $flightRequest = SolicitudVuelo::query()->with('legs')->findOrFail($requestId);
+
+        $this->assertCount(2, $flightRequest->legs);
+        $this->assertSame('MMMX', $flightRequest->legs[0]->origin);
+        $this->assertSame('MMTO', $flightRequest->legs[1]->origin);
+        $this->assertSame('MMSD', $flightRequest->legs[1]->destination);
+    }
+
+    public function test_exact_base_one_way_prices_return_to_base_once_and_round_trip_does_not_duplicate_it(): void
+    {
+        $this->seed();
+        $departure = now()->addDays(5)->setTime(10, 0);
+        $return = now()->addDays(6)->setTime(10, 0);
+        $oneWayPayload = [
+            'origin' => 'MMMX',
+            'destination' => 'MMSD',
+            'departure_datetime' => $departure->toISOString(),
+            'passengers' => 2,
+            'trip_type' => 'one_way',
+            'legs' => [[
+                'origin' => 'MMMX',
+                'destination' => 'MMSD',
+                'departure_datetime' => $departure->toISOString(),
+            ]],
+        ];
+        $oneWay = $this->preview($oneWayPayload);
+        $oneWayQuote = collect($oneWay['matches'])->firstWhere('base_airport_code', 'MMMX');
+
+        $this->assertNotNull($oneWayQuote);
+        $this->assertCount(1, $oneWayQuote['client_legs']);
+        $this->assertFalse((bool) $oneWayQuote['requires_repositioning']);
+        $this->assertTrue((bool) data_get($oneWayQuote, 'return_to_base.required'));
+        $this->assertGreaterThan(0.0, (float) $oneWayQuote['return_to_base_cost']);
+        $this->assertSame(
+            (float) data_get($oneWayQuote, 'pricing_breakdown.return_to_base_cost'),
+            (float) $oneWayQuote['return_to_base_cost'],
+        );
+
+        $roundTrip = $this->preview([
+            ...$oneWayPayload,
+            'trip_type' => 'round_trip',
+            'return_datetime' => $return->toISOString(),
+            'legs' => [
+                $oneWayPayload['legs'][0],
+                [
+                    'origin' => 'MMSD',
+                    'destination' => 'MMMX',
+                    'departure_datetime' => $return->toISOString(),
+                ],
+            ],
+        ]);
+        $roundTripQuote = collect($roundTrip['matches'])->firstWhere('base_airport_code', 'MMMX');
+
+        $this->assertNotNull($roundTripQuote);
+        $this->assertCount(2, $roundTripQuote['client_legs']);
+        $this->assertFalse((bool) data_get($roundTripQuote, 'return_to_base.required'));
+        $this->assertSame(0.0, (float) $roundTripQuote['return_to_base_cost']);
     }
 
     public function test_preview_excludes_aircraft_that_would_require_repositioning(): void

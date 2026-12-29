@@ -9,7 +9,6 @@ use App\Modelos\EmptyLegPublication;
 use App\Modelos\Proveedor;
 use App\Modelos\Usuario;
 use App\Servicios\Proveedores\ProveedorServicio;
-use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -17,18 +16,6 @@ use Illuminate\Http\Exceptions\HttpResponseException;
 /** Resolves test scope from persisted Laravel-owned records; request flags are ignored. */
 class EmptyLegTestAuthorization
 {
-    private ?bool $verifiedDemo = null;
-
-    private function inVerifiedDemo(): bool
-    {
-        if (config('financial_environment.environment') !== 'demo') return false;
-        if ($this->verifiedDemo === null) {
-            $this->verifiedDemo = app(FinancialEnvironmentIdentityResolver::class)->demoIdentity()['verified'];
-        }
-
-        return $this->verifiedDemo;
-    }
-
     public function schemaReady(): bool
     {
         return Schema::hasTable('empty_leg_test_accounts') && Schema::hasTable('empty_leg_test_providers')
@@ -65,9 +52,6 @@ class EmptyLegTestAuthorization
     public function userAuthorized(int|Usuario $user): bool
     {
         $id = $user instanceof Usuario ? (int) $user->id : $user;
-        if ($this->inVerifiedDemo()) {
-            return Usuario::query()->whereKey($id)->where('role', Usuario::ROLE_CLIENT)->where('status', 'active')->exists();
-        }
         return Schema::hasTable('empty_leg_test_accounts')
             && (bool) \App\Modelos\EmptyLegTestAccount::query()->where('user_id', $id)->where('active', true)->exists();
     }
@@ -76,7 +60,6 @@ class EmptyLegTestAuthorization
     public function userHasTestClassification(int|Usuario $user): bool
     {
         $id = $user instanceof Usuario ? (int) $user->id : $user;
-        if ($this->inVerifiedDemo()) return Usuario::query()->whereKey($id)->exists();
         return Schema::hasTable('empty_leg_test_accounts')
             && (bool) \App\Modelos\EmptyLegTestAccount::query()->where('user_id', $id)->exists();
     }
@@ -97,8 +80,6 @@ class EmptyLegTestAuthorization
             ->whereHas('publication', fn (Builder $publication) => $publication
                 ->where('is_test', true)->whereColumn('is_test', 'empty_legs.is_test'))
             ->whereHas('aircraft', fn (Builder $aircraft) => $aircraft->where('is_empty_leg_test', true));
-        if ($this->inVerifiedDemo()) return $query;
-
         return $query->whereHas('aircraft.provider.testAuthorization', fn (Builder $provider) => $provider->where('active', true));
     }
 
@@ -170,7 +151,8 @@ class EmptyLegTestAuthorization
     public function bookingIsSynthetic(EmptyLegBooking $booking): bool
     {
         $booking->loadMissing('publication.emptyLeg.aircraft');
-        return (bool) ($booking->is_test ?? false)
+        return $booking->publication instanceof EmptyLegPublication
+            && (bool) ($booking->is_test ?? false)
             && $this->publicationIsSynthetic($booking->publication)
             && $this->userAuthorized((int) $booking->client_id);
     }

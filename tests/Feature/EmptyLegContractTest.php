@@ -95,7 +95,8 @@ class EmptyLegContractTest extends TestCase
             'idempotency_key_hash' => hash('sha256', 'contract-synthetic-payment'),
             'request_fingerprint' => hash('sha256', 'contract-synthetic-payment-request'),
             'stripe_idempotency_key' => 'empty-leg-contract-test-'.Str::random(20),
-            'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            'stripe_status' => 'succeeded', 'livemode' => true, 'paid_at' => now(),
+            'financial_scope' => 'live', 'stripe_mode' => 'live',
         ]);
 
         $state = app(EmptyLegContractService::class)->state($booking);
@@ -424,7 +425,8 @@ class EmptyLegContractTest extends TestCase
             'idempotency_key_hash' => hash('sha256', 'contract-synthetic-'.$booking->id),
             'request_fingerprint' => hash('sha256', 'contract-synthetic-request-'.$booking->id),
             'stripe_idempotency_key' => 'empty-leg-contract-test-'.Str::random(20),
-            'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            'stripe_status' => 'succeeded', 'livemode' => true, 'paid_at' => now(),
+            'financial_scope' => 'live', 'stripe_mode' => 'live',
         ]);
     }
 

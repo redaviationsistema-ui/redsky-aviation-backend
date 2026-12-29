@@ -227,7 +227,8 @@ class EmptyLegPaymentWebhookService
             ProcessEmptyLegRefund::dispatch($refundId)->afterCommit();
         }
         if ($contractBookingId !== null) {
-            GenerateEligibleEmptyLegContract::dispatch($contractBookingId, (string) ($eventId ?: $intentId))->afterCommit();
+            GenerateEligibleEmptyLegContract::dispatch($contractBookingId, (string) ($eventId ?: $intentId))
+                ->onConnection('database')->onQueue('empty-legs-contracts')->afterCommit();
         }
     }
 

@@ -542,6 +542,7 @@ class ClienteControlador extends ControladorBase
                 $originAirport,
                 true,
                 null,
+                $canonicalRoute,
                 $data,
             );
             $availabilityQueryCount += (int) ($nearbyPreparedCandidates->first()['availability_query_count'] ?? 0);
@@ -1542,10 +1543,22 @@ class ClienteControlador extends ControladorBase
             'requirements' => is_array($solicitud->requirements) ? $solicitud->requirements : [],
         ];
         $route = $this->flightRouteService->buildCanonicalRoute($pricingRequestData);
-        [$start, $end] = $this->resolveAvailabilityWindowOrAbort([
+        [$requestedStart, $requestedEnd] = $this->resolveAvailabilityWindowOrAbort([
             ...$pricingRequestData,
             'legs' => $route['legs'],
         ]);
+        $originAirport = $this->findActiveAirport((string) $solicitud->origin);
+        abort_if(! $originAirport, 422, 'No encontramos el aeropuerto de origen activo.');
+        $operationalContext = $this->aircraftRepositioningService->contextForSelectedAircraft(
+            $aircraft,
+            $originAirport,
+            $route,
+        );
+        [$start, $end] = $this->aircraftRepositioningService->adjustedWindow(
+            $requestedStart,
+            $requestedEnd,
+            $operationalContext,
+        );
         $eligibility = $this->aircraftEligibilityService->evaluate($aircraft, [
             'route' => $route,
             'passengers' => (int) $solicitud->passengers,
@@ -2345,6 +2358,7 @@ class ClienteControlador extends ControladorBase
             $originAirport,
             $allowRepositioning,
             $selectedRadiusNm,
+            $canonicalRoute,
             $requestData,
         );
 
@@ -2434,6 +2448,7 @@ class ClienteControlador extends ControladorBase
         Aeropuerto $originAirport,
         bool $allowRepositioning,
         ?int $selectedRadiusNm,
+        array $canonicalRoute,
         array $requestData,
     ): Collection {
         $prepared = $candidates
@@ -2443,6 +2458,7 @@ class ClienteControlador extends ControladorBase
                 $originAirport,
                 $allowRepositioning,
                 $selectedRadiusNm,
+                $canonicalRoute,
             ): ?array {
                 $aircraft = $candidate instanceof Aeronave ? $candidate : ($candidate['aircraft'] ?? null);
                 if (! $aircraft instanceof Aeronave) {
@@ -2451,15 +2467,21 @@ class ClienteControlador extends ControladorBase
 
                 $operationalContext = $allowRepositioning
                     ? (array) ($candidate['operational_context'] ?? [])
-                    : $this->aircraftRepositioningService->exactMatchContext($aircraft, $originAirport);
+                    : $this->aircraftRepositioningService->exactMatchContext(
+                        $aircraft,
+                        $originAirport,
+                        $canonicalRoute,
+                    );
 
                 if ($selectedRadiusNm !== null) {
                     $operationalContext['selected_radius_nm'] = $selectedRadiusNm;
                 }
 
-                [$candidateStart, $candidateEnd] = $allowRepositioning
-                    ? $this->aircraftRepositioningService->adjustedWindow($requestedStart, $requestedEnd, $operationalContext)
-                    : [$requestedStart, $requestedEnd];
+                [$candidateStart, $candidateEnd] = $this->aircraftRepositioningService->adjustedWindow(
+                    $requestedStart,
+                    $requestedEnd,
+                    $operationalContext,
+                );
 
                 return [
                     'aircraft' => $aircraft,
@@ -3679,36 +3701,31 @@ class ClienteControlador extends ControladorBase
             'trip_type' => $solicitud->trip_type,
             'requirements' => is_array($solicitud->requirements) ? $solicitud->requirements : [],
         ]);
-        $legs = $this->quoteLegs($pricingRequestData, $originAirport, $destinationAirport);
+        $canonicalRoute = $this->flightRouteService->buildCanonicalRoute($pricingRequestData);
+        $legs = $canonicalRoute['legs'];
         $tripType = $this->resolveQuoteTripType($pricingRequestData);
+        $operationalContext = $this->aircraftRepositioningService->contextForSelectedAircraft(
+            $aircraft,
+            $originAirport,
+            $canonicalRoute,
+        );
 
-        return $this->previewPricingForAircraft($aircraft, $tripType, $legs, $pricingRequestData);
+        return $this->previewPricingForAircraft(
+            $aircraft,
+            $tripType,
+            $legs,
+            [...$pricingRequestData, 'operational_context' => $operationalContext],
+            $canonicalRoute,
+        );
     }
 
     private function storeFlightRequestLegs(SolicitudVuelo $solicitud, array $data): void
     {
+        // Persist only explicit client legs. Operational repositioning and
+        // return-to-base are pricing/availability context, never reservation legs.
         $allLegs = array_map(fn (array $leg) => $leg + [
             'passengers' => $data['passengers'] ?? 1,
         ], $this->normalizeRouteLegDefinitions($data));
-
-        if (
-            $this->resolveQuoteTripType($data) === 'multi_leg' &&
-            $this->shouldReturnToOrigin($data) &&
-            $allLegs !== []
-        ) {
-            $lastLeg = $allLegs[count($allLegs) - 1];
-            $lastDestination = strtoupper(trim((string) ($lastLeg['destination'] ?? '')));
-            $origin = strtoupper(trim((string) ($data['origin'] ?? '')));
-
-            if ($lastDestination !== '' && $origin !== '' && $lastDestination !== $origin) {
-                $allLegs[] = [
-                    'origin' => $lastDestination,
-                    'destination' => $origin,
-                    'departure_datetime' => $data['return_datetime'] ?? $lastLeg['departure_datetime'] ?? $data['departure_datetime'],
-                    'passengers' => $data['passengers'] ?? 1,
-                ];
-            }
-        }
 
         foreach ($allLegs as $index => $leg) {
             $origin = strtoupper(trim((string) ($leg['origin'] ?? '')));

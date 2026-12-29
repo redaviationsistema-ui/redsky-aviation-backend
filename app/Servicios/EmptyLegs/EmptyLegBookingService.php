@@ -41,10 +41,6 @@ class EmptyLegBookingService
             ->whereHas('publication', fn (Builder $publication) => $publication->where('is_test', true)
                 ->whereColumn('empty_leg_publications.is_test', 'empty_leg_bookings.is_test')
                 ->whereHas('emptyLeg.aircraft', fn (Builder $aircraft) => $aircraft->where('is_empty_leg_test', true)));
-        if (config('financial_environment.environment') === 'demo') {
-            return $query;
-        }
-
         return $query->whereHas('publication.emptyLeg.aircraft.provider.testAuthorization', fn (Builder $provider) => $provider->where('active', true));
     }
 

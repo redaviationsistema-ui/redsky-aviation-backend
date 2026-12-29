@@ -17,7 +17,7 @@ final class ProcesarContratosAutomaticosEmptyLegComando extends Command
     public function handle(EmptyLegContractAutomationPolicy $policy, EmptyLegContractService $contracts): int
     {
         if (! $policy->enabled('test')) {
-            $this->error('TEST automatic generation is disabled or DEMO database identity is not verified.');
+            $this->error('TEST automatic generation is disabled or persisted financial-scope isolation is not verified.');
 
             return self::FAILURE;
         }
@@ -45,7 +45,7 @@ final class ProcesarContratosAutomaticosEmptyLegComando extends Command
             GenerateEligibleEmptyLegContract::dispatch(
                 (int) $booking->id,
                 'backfill:'.$booking->id.':'.($contracts->approvedTemplateVersion($booking) ?? 'unavailable'),
-            )->onQueue('default');
+            )->onConnection('database')->onQueue('empty-legs-contracts');
         }
 
         $this->info(count($eligible).' PDF generation job(s) queued. Existing contracts and documents are reused by the generation service.');

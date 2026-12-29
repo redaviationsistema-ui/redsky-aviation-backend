@@ -14,6 +14,10 @@ services:
         value: production
       - key: APP_DEBUG
         value: false
+      - key: FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_TEST_ALLOWED
+        value: false
+      - key: FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_LIVE_ALLOWED
+        value: false
       - key: APP_URL
         value: https://uber-aviones.onrender.com
       - key: OCR_TESSERACT_PATH
@@ -70,8 +74,8 @@ services:
         value: false
       - key: AWS_EC2_METADATA_DISABLED
         value: true
-  # Dedicated, one-shot Empty Legs outbox runner. It invokes only the
-  # notification/outbox command; it does not run schedule:run or financial jobs.
+  # Dedicated, one-shot Empty Legs runner for the notification outbox and
+  # explicitly scoped contract-generation jobs. It does not run schedule:run.
   # Secrets and database identity are referenced from the API service so they
   # are not duplicated in this Blueprint.
   - type: cron
@@ -79,7 +83,7 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    dockerCommand: php artisan skygroup:process-empty-leg-notifications --limit=100
+    dockerCommand: sh -lc 'php artisan skygroup:process-empty-leg-notifications --limit=100 && php artisan queue:work database --queue=empty-legs-contracts --stop-when-empty --max-jobs=100 --max-time=50 --tries=5 --timeout=60'
     schedule: "* * * * *"
     envVars:
       - key: APP_ENV

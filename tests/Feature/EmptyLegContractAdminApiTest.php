@@ -564,7 +564,8 @@ class EmptyLegContractAdminApiTest extends TestCase
             'idempotency_key_hash' => hash('sha256', 'admin-contract-payment-'.$booking->id),
             'request_fingerprint' => hash('sha256', 'admin-contract-request-'.$booking->id),
             'stripe_idempotency_key' => 'empty-leg-admin-contract-'.Str::random(20),
-            'stripe_status' => 'succeeded', 'livemode' => false, 'paid_at' => now(),
+            'stripe_status' => 'succeeded', 'livemode' => true, 'paid_at' => now(),
+            'financial_scope' => 'live', 'stripe_mode' => 'live',
         ]);
     }
 }
