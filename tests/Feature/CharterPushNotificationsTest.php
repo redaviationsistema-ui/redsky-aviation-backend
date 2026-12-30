@@ -75,6 +75,7 @@ class CharterPushNotificationsTest extends TestCase
         $this->postJson('/api/v1/proveedor/solicitudes/'.$flight->id.'/aceptar')->assertOk();
 
         $this->assertSame('accepted', $flight->matches()->value('status'));
+        $this->assertNotNull($flight->matches()->value('accepted_at'));
         $this->assertSame('aceptada', $flight->fresh()->workflow_status);
         $this->assertDatabaseCount('charter_notification_outbox', 1);
         $event = CharterNotificationOutboxEvent::query()->sole();

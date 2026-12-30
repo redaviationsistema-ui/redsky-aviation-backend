@@ -598,7 +598,29 @@ class PlataformaVuelosApiTest extends TestCase
                 ->count()
         );
 
-        Queue::assertPushed(DispatchProviderFlightRequestNotificationsJob::class, 1);
+        // A fresh submission after explicit provider acceptance must not be
+        // deduplicated into the accepted request from the earlier selection.
+        app(\App\Servicios\Reservas\ProviderAcceptanceService::class)
+            ->accept($flightRequestId, $provider->id, 0, false);
+
+        $thirdResponse = $this->withToken($sessionToken)
+            ->withHeader('Idempotency-Key', '44444444-1111-4111-8111-111111111111')
+            ->postJson('/api/v1/client/flight-requests', $payload)
+            ->assertCreated()
+            ->assertJsonPath('already_exists', false)
+            ->assertJsonPath('flight_request.workflow_status', 'provider_pending');
+
+        $this->assertNotSame($flightRequestId, (int) $thirdResponse->json('flight_request.id'));
+        $this->assertSame('aceptada', SolicitudVuelo::query()->findOrFail($flightRequestId)->workflow_status);
+        $this->assertSame(
+            2,
+            SolicitudVuelo::query()
+                ->where('client_id', $register->json('user.id'))
+                ->where('assigned_aircraft_id', $aircraft->id)
+                ->count()
+        );
+
+        Queue::assertPushed(DispatchProviderFlightRequestNotificationsJob::class, 2);
     }
 
     public function test_admin_can_grant_trial_to_client_and_unlock_flight_requests(): void
@@ -833,7 +855,9 @@ class PlataformaVuelosApiTest extends TestCase
                 'requirements' => ['wifi' => true],
             ])
             ->assertCreated()
-            ->assertJsonPath('success', true);
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('accepted_quote.status', 'accepted')
+            ->assertJsonPath('flight_request.workflow_status', 'provider_pending');
 
         $flightRequestId = $requestResponse->json('flight_request.id');
         $resolvedFinalPrice = (float) $requestResponse->json('flight_request.final_price');
@@ -871,6 +895,32 @@ class PlataformaVuelosApiTest extends TestCase
             ->assertJsonPath('requests.0.payment_status', null)
             ->assertJsonPath('requests.0.reservation', null)
             ->assertJsonPath('requests.0.operation', null);
+
+        $providerMatch = SolicitudVuelo::query()->findOrFail($flightRequestId)
+            ->matches()->where('provider_id', $aircraft->provider_id)->firstOrFail();
+        $this->assertSame('sent_to_provider', $providerMatch->status);
+        $this->assertNull($providerMatch->accepted_at);
+
+        $this->withToken($providerToken)
+            ->postJson('/api/v1/proveedor/solicitudes/'.$flightRequestId.'/aceptar')
+            ->assertOk();
+
+        $this->assertDatabaseHas('request_matches', [
+            'flight_request_id' => $flightRequestId,
+            'provider_id' => $aircraft->provider_id,
+            'status' => 'accepted',
+        ]);
+        $this->assertNotNull($providerMatch->fresh()->accepted_at);
+        $this->assertSame('aceptada', SolicitudVuelo::query()->findOrFail($flightRequestId)->workflow_status);
+        $this->assertDatabaseHas('charter_notification_outbox', [
+            'flight_request_id' => $flightRequestId,
+            'event_type' => 'charter.provider_accepted',
+        ]);
+        $this->withToken($clientToken)
+            ->getJson('/api/v1/client/flight-requests')
+            ->assertOk()
+            ->assertJsonPath('flight_requests.0.id', $flightRequestId)
+            ->assertJsonPath('flight_requests.0.workflow_status', 'aceptada');
     }
 
     public function test_admin_can_list_requests_queue(): void

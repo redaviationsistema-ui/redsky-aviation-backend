@@ -1126,6 +1126,16 @@ class ClienteControlador extends ControladorBase
             ->whereNotIn(DB::raw('lower(coalesce(status, \'\'))'), self::DUPLICATE_FLIGHT_REQUEST_TERMINAL_STATUSES)
             ->whereNotIn(DB::raw('lower(coalesce(workflow_status, \'\'))'), self::DUPLICATE_FLIGHT_REQUEST_TERMINAL_WORKFLOWS)
             ->when($providerId > 0, fn ($builder) => $builder->where('assigned_provider_id', $providerId))
+            // A matching itinerary is reusable only while the provider has
+            // not made an explicit decision. Client selection creates an
+            // accepted quote, but only an accepted request_match represents
+            // provider acceptance.
+            ->whereDoesntHave('matches', fn ($matches) => $matches->whereIn('status', [
+                'accepted',
+                'approved',
+                'aceptada',
+                'aceptado',
+            ]))
             ->latest('id');
 
         if ($lockForUpdate) {
