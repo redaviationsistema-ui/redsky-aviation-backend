@@ -44,9 +44,26 @@ class FirebaseCloudMessagingGateway
                     ],
                     'data' => array_map(static fn ($value) => (string) $value, $data),
                     'android' => $isCharter
-                        ? ['notification' => ['tag' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]]
+                        ? [
+                            'priority' => 'HIGH',
+                            'notification' => [
+                                'tag' => substr((string) ($data['event_uuid'] ?? ''), 0, 64),
+                                'channel_id' => 'redsky_general_notifications',
+                                'priority' => 'PRIORITY_HIGH',
+                            ],
+                        ]
                         : ['collapse_key' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)],
-                    'apns' => ['headers' => ['apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]],
+                    'apns' => $isCharter
+                        ? [
+                            'headers' => [
+                                'apns-push-type' => 'alert',
+                                'apns-priority' => '10',
+                                'apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64),
+                            ],
+                            // FCM's notification block supplies aps.alert.
+                            'payload' => ['aps' => ['sound' => 'default']],
+                        ]
+                        : ['headers' => ['apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]],
                 ],
             ]);
 

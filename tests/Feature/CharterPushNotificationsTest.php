@@ -81,12 +81,12 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame($client->id, $event->recipient_user_id);
         $this->assertSame($flight->id, $event->flight_request_id);
         $this->assertSame('charter.provider_accepted', $event->event_type);
-        $this->assertSame('El proveedor ha confirmado la disponibilidad de tu vuelo. Ingresa a la aplicación para continuar con el contrato.', $event->payload['body']);
+        $this->assertSame('Proveedor confirmó disponibilidad', $event->payload['title']);
+        $this->assertSame('Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.', $event->payload['body']);
         $this->assertSame((string) $flight->id, $event->payload['flight_request_id']);
         Log::shouldHaveReceived('info')->with(
             'charter.provider_accepted.transition_committed',
-            Mockery::on(fn (array $context): bool =>
-                $context['flight_request_id'] === $flight->id
+            Mockery::on(fn (array $context): bool => $context['flight_request_id'] === $flight->id
                 && $context['provider_match_status_before'] === 'pending'
                 && $context['provider_match_status_after'] === 'accepted'
                 && $context['outbox_created'] === true
@@ -166,15 +166,13 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertDatabaseCount('charter_notification_deliveries', 2);
         Log::shouldHaveReceived('info')->with(
             'charter.push.dispatch_started',
-            Mockery::on(fn (array $context): bool =>
-                $context['flight_request_id'] === $flight->id
+            Mockery::on(fn (array $context): bool => $context['flight_request_id'] === $flight->id
                 && $context['eligible_device_count'] === 2
             ),
         )->once();
         Log::shouldHaveReceived('info')->with(
             'charter.push.delivery_sent',
-            Mockery::on(fn (array $context): bool =>
-                $context['flight_request_id'] === $flight->id
+            Mockery::on(fn (array $context): bool => $context['flight_request_id'] === $flight->id
                 && $context['result'] === 'accepted_by_fcm'
                 && ! array_key_exists('push_token', $context)
             ),
@@ -235,8 +233,7 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertStringNotContainsString('fake-retry-token', json_encode($delivery->toArray()));
         Log::shouldHaveReceived('warning')->with(
             'charter.push.delivery_failed',
-            Mockery::on(fn (array $context): bool =>
-                $context['flight_request_id'] === $flight->id
+            Mockery::on(fn (array $context): bool => $context['flight_request_id'] === $flight->id
                 && $context['error_code'] === 'firebase_oauth_failed'
                 && $context['result'] === 'retry_scheduled'
                 && ! array_key_exists('push_token', $context)

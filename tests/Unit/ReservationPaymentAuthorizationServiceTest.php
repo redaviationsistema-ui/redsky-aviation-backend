@@ -191,6 +191,14 @@ class ReservationPaymentAuthorizationServiceTest extends TestCase
         self::assertContains('AIRCRAFT_HOLD_INVALID', $invalidHold['blocking_reasons']);
     }
 
+    public function test_new_payment_is_blocked_after_flight_departure(): void
+    {
+        $result = $this->evaluate([], departureAt: now()->subMinute()->toDateTimeString());
+
+        self::assertFalse($result['authorized']);
+        self::assertContains('FLIGHT_DEPARTURE_PASSED', $result['blocking_reasons']);
+    }
+
     private function evaluate(
         array $payments,
         string $currency = 'MXN',
@@ -202,6 +210,7 @@ class ReservationPaymentAuthorizationServiceTest extends TestCase
         string $aircraftStatus = 'active',
         bool $holdValid = true,
         ?string $snapshotCurrency = null,
+        ?string $departureAt = null,
     ): array
     {
         $reservation = new Reserva;
@@ -216,7 +225,10 @@ class ReservationPaymentAuthorizationServiceTest extends TestCase
         $reservation->forceFill(['commercial_snapshot' => $snapshot]);
         $snapshotHash = hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
         $reservation->forceFill(['commercial_snapshot_hash' => $snapshotHash]);
-        $reservation->setRelation('flightRequest', (new SolicitudVuelo)->forceFill(['status' => $requestStatus]));
+        $reservation->setRelation('flightRequest', (new SolicitudVuelo)->forceFill([
+            'status' => $requestStatus,
+            'departure_datetime' => $departureAt,
+        ]));
         $reservation->setRelation('aircraft', (new Aeronave)->forceFill(['status' => $aircraftStatus]));
         $reservation->setRelation('contract', $contractExists
             ? (new ContratoReserva)->forceFill([

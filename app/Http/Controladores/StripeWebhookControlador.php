@@ -327,31 +327,7 @@ class StripeWebhookControlador extends ControladorBase
     /** @return list<array{secret:string,mode:string}> */
     private function configuredWebhookSecrets(): array
     {
-        $candidates = [];
-        $standardSecret = (string) config('services.stripe.webhook_secret');
-        $standardMode = strtolower(trim((string) config('services.stripe.webhook_secret_mode')));
-        $standardKeyMode = $this->stripeKeyMode((string) config('services.stripe.secret'));
-        if ($standardSecret !== '' && in_array($standardMode, ['test', 'live'], true)
-            && $standardKeyMode === $standardMode) {
-            $candidates[] = ['secret' => $standardSecret, 'mode' => $standardMode];
-        }
-
-        $testSecret = (string) config('services.stripe.test_webhook_secret');
-        $testMode = strtolower(trim((string) config('services.stripe.test_webhook_secret_mode')));
-        if ($testSecret !== '' && $testMode === 'test') {
-            $candidates[] = ['secret' => $testSecret, 'mode' => 'test'];
-        }
-
-        return $candidates;
-    }
-
-    private function stripeKeyMode(string $key): ?string
-    {
-        if (preg_match('/^(?:sk|rk)_(test|live)_[A-Za-z0-9_]+$/', $key, $matches) !== 1) {
-            return null;
-        }
-
-        return $matches[1];
+        return app(\App\Servicios\Pagos\StripePaymentGateway::class)->configuredWebhookSecrets();
     }
 
     private function recordUnclassifiedWebhook(string $eventType, mixed $object): void

@@ -391,10 +391,14 @@ class StripeWebhookClientAuditTest extends TestCase
             'metadata' => ['payment_mode' => 'test'],
         ]])->save();
         config([
-            'services.stripe.secret' => 'sk_test_charter_webhook_fakeonly',
-            'services.stripe.publishable' => 'pk_test_charter_webhook_fakeonly',
-            'services.stripe.webhook_secret' => 'whsec_charter_test_endpoint_fakeonly',
-            'services.stripe.webhook_secret_mode' => 'test',
+            'services.stripe.secret' => 'sk_live_webhookfakeonly',
+            'services.stripe.publishable' => 'pk_live_webhookfakeonly',
+            'services.stripe.webhook_secret' => '',
+            'services.stripe.webhook_secret_mode' => '',
+            'services.stripe.test_secret' => 'sk_test_charter_webhook_fakeonly',
+            'services.stripe.test_publishable' => 'pk_test_charter_webhook_fakeonly',
+            'services.stripe.test_webhook_secret' => 'whsec_charter_test_endpoint_fakeonly',
+            'services.stripe.test_webhook_secret_mode' => 'test',
         ]);
         $intent = (object) ['id' => 'pi_charter_test_mode', 'status' => 'succeeded', 'amount' => 1599000,
             'amount_received' => 1599000, 'currency' => 'usd', 'livemode' => false, 'metadata' => (object) [
@@ -489,10 +493,12 @@ class StripeWebhookClientAuditTest extends TestCase
         [$flight, $reservation, $payment] = $this->createPendingReservationContext('pi_charter_test_unscoped', 'cs_charter_test_unscoped');
         $operation = $this->createCharterOperation($reservation, $flight, $payment, 'payment_intent', 1, 'pending');
         config([
-            'services.stripe.secret' => 'sk_test_charter_unscoped_fakeonly',
-            'services.stripe.publishable' => 'pk_test_charter_unscoped_fakeonly',
-            'services.stripe.webhook_secret' => 'whsec_charter_test_unscoped_fakeonly',
-            'services.stripe.webhook_secret_mode' => 'test',
+            'services.stripe.test_secret' => 'sk_test_charter_unscoped_fakeonly',
+            'services.stripe.test_publishable' => 'pk_test_charter_unscoped_fakeonly',
+            'services.stripe.test_webhook_secret' => 'whsec_charter_test_unscoped_fakeonly',
+            'services.stripe.test_webhook_secret_mode' => 'test',
+            'services.stripe.webhook_secret' => '',
+            'services.stripe.webhook_secret_mode' => '',
         ]);
         $intent = (object) ['id' => 'pi_charter_test_unscoped', 'status' => 'succeeded', 'amount' => 1599000,
             'amount_received' => 1599000, 'currency' => 'usd', 'livemode' => false, 'metadata' => (object) [

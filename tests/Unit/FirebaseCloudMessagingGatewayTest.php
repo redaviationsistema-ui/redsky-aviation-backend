@@ -92,11 +92,19 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
             ],
         );
 
-        Http::assertSent(fn (Request $request): bool =>
-            str_contains($request->url(), '/projects/sky-group-aviation-d8324/messages:send')
+        Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/projects/sky-group-aviation-d8324/messages:send')
             && data_get($request->data(), 'message.android.notification.tag') === 'charter-event-uuid'
+            && data_get($request->data(), 'message.android.priority') === 'HIGH'
+            && data_get($request->data(), 'message.android.notification.channel_id') === 'redsky_general_notifications'
+            && data_get($request->data(), 'message.android.notification.priority') === 'PRIORITY_HIGH'
+            && data_get($request->data(), 'message.notification.title') === 'Test Charter'
+            && data_get($request->data(), 'message.notification.body') === 'Solicitud aceptada'
             && data_get($request->data(), 'message.android.collapse_key') === null
             && data_get($request->data(), 'message.apns.headers.apns-collapse-id') === 'charter-event-uuid'
+            && data_get($request->data(), 'message.apns.headers.apns-push-type') === 'alert'
+            && data_get($request->data(), 'message.apns.headers.apns-priority') === '10'
+            && data_get($request->data(), 'message.apns.payload.aps.sound') === 'default'
+            && data_get($request->data(), 'message.apns.payload.aps.alert') === null
             && data_get($request->data(), 'message.data.flight_request_id') === '42'
         );
     }
@@ -126,10 +134,11 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
             ['domain' => 'empty_legs', 'event_uuid' => 'empty-legs-event-uuid'],
         );
 
-        Http::assertSent(fn (Request $request): bool =>
-            str_contains($request->url(), '/messages:send')
+        Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/messages:send')
             && data_get($request->data(), 'message.android.collapse_key') === 'empty-legs-event-uuid'
             && data_get($request->data(), 'message.android.notification.tag') === null
+            && data_get($request->data(), 'message.android.priority') === null
+            && data_get($request->data(), 'message.apns.headers.apns-push-type') === null
         );
     }
 

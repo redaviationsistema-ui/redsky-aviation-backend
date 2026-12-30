@@ -5,6 +5,7 @@ namespace App\Servicios\Pagos;
 use App\Modelos\Reserva;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Reservas\CommercialSnapshotService;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 class ReservationPaymentAuthorizationService
@@ -27,6 +28,9 @@ class ReservationPaymentAuthorizationService
             $blockingReasons[] = 'REQUEST_NOT_FOUND';
         } elseif (in_array((string) $reservation->flightRequest->status, ['cancelled', 'canceled', 'expired'], true)) {
             $blockingReasons[] = 'REQUEST_NOT_ACTIVE';
+        }
+        if ($this->flightDepartureHasPassed($reservation)) {
+            $blockingReasons[] = 'FLIGHT_DEPARTURE_PASSED';
         }
 
         $contractCompleted = $reservation->contract
@@ -236,5 +240,29 @@ class ReservationPaymentAuthorizationService
     private function rawAmount($payment): mixed
     {
         return $payment->getRawOriginal('amount') ?? $payment->getAttributes()['amount'] ?? null;
+    }
+
+    private function flightDepartureHasPassed(Reserva $reservation): bool
+    {
+        $flightRequest = $reservation->flightRequest;
+        if ($reservation->exists && ! $reservation->relationLoaded('legs')) {
+            $reservation->load('legs');
+        }
+        if ($flightRequest?->exists && ! $flightRequest->relationLoaded('legs')) {
+            $flightRequest->load('legs');
+        }
+        $departures = collect([$flightRequest?->departure_datetime])
+            ->merge($flightRequest?->relationLoaded('legs') ? $flightRequest->legs->pluck('departure_datetime') : [])
+            ->merge($reservation->relationLoaded('legs') ? $reservation->legs->pluck('departure_datetime') : [])
+            ->filter(fn ($value): bool => filled($value))
+            ->map(fn ($value): Carbon => Carbon::parse($value));
+
+        if ($departures->isEmpty() && $flightRequest?->departure_date && $flightRequest?->departure_time) {
+            $departures->push(Carbon::parse($flightRequest->departure_date.' '.$flightRequest->departure_time));
+        }
+
+        $firstDeparture = $departures->sort()->first();
+
+        return $firstDeparture instanceof Carbon && $firstDeparture->lte(now());
     }
 }

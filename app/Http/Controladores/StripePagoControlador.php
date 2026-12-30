@@ -14,6 +14,7 @@ use App\Servicios\Pagos\PaymentFeeCalculationServicio;
 use App\Servicios\Pagos\CharterPaymentOperationService;
 use App\Servicios\Pagos\ReservationPaymentAuthorizationService;
 use App\Servicios\Pagos\CharterStripeModeResolver;
+use App\Servicios\Pagos\StripePaymentGateway;
 use App\Servicios\Reservas\CommercialSnapshotService;
 use App\Servicios\Vuelos\FlightRouteService;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -26,7 +27,6 @@ use Illuminate\Support\Str;
 use RuntimeException;
 use Stripe\Checkout\Session;
 use Stripe\PaymentIntent;
-use Stripe\Stripe;
 use Throwable;
 
 class StripePagoControlador extends ControladorBase
@@ -40,6 +40,7 @@ class StripePagoControlador extends ControladorBase
         private readonly CommercialSnapshotService $commercialSnapshotService,
         private readonly CharterPaymentOperationService $charterPaymentOperationService,
         private readonly CharterStripeModeResolver $charterStripeModeResolver,
+        private readonly StripePaymentGateway $stripePaymentGateway,
     ) {}
 
     public function confirmFlightRequestPayment(Request $request)
@@ -251,7 +252,24 @@ class StripePagoControlador extends ControladorBase
         }
 
         $reservation = $this->authorizeReservationPayment($request, $flightRequest);
-        $stripeScope = $this->configureStripeForReservation($reservation, (int) $request->user()->id);
+        try {
+            $stripeScope = $this->configureStripeForReservation($reservation, (int) $request->user()->id);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            // Keep financial setup failures actionable for the client without exposing
+            // credential values or allowing the app to try a different payment route.
+            Log::warning('Charter Checkout preflight rejected by financial configuration.', [
+                'flight_request_id' => $flightRequest->id,
+                'reservation_id' => $reservation->id,
+                'user_id' => $request->user()->id,
+                'code' => $exception->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'code' => $exception->getMessage(),
+                'message' => 'Stripe no está disponible para esta reserva. Contacta a soporte con el código de error.',
+            ], $exception->getStatusCode() >= 500 ? $exception->getStatusCode() : 503);
+        }
         $snapshot = $reservation->commercial_snapshot ?? [];
         $amount = (float) ($snapshot['total_amount'] ?? 0);
         abort_if($amount <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
@@ -361,8 +379,6 @@ class StripePagoControlador extends ControladorBase
             }
         }
 
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($stripeScope['mode']));
-
         $successUrl = $data['success_url'] ?? rtrim((string) config('services.stripe.frontend_url'), '/')."/cliente/reserva-confirmada/{$flightRequest->id}?checkout=success&session_id={CHECKOUT_SESSION_ID}";
         $cancelUrl = $data['cancel_url'] ?? rtrim((string) config('services.stripe.frontend_url'), '/')."/cliente/pago/{$flightRequest->id}?checkout=cancelled&session_id={CHECKOUT_SESSION_ID}";
         $validatedSuccessUrl = str_replace('{CHECKOUT_SESSION_ID}', 'checkout_session_id', (string) $successUrl);
@@ -422,23 +438,33 @@ class StripePagoControlador extends ControladorBase
             ]);
         }
 
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($operation->stripe_mode));
         try {
-            $session = Session::create($operation->request_payload, [
-                'idempotency_key' => $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
-            ]);
+            $session = $this->stripePaymentGateway->createCheckoutSession(
+                $operation->request_payload,
+                $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
+                (string) $operation->stripe_mode,
+            );
             if (! filled($session->id) || ! filled($session->url)) {
                 throw new RuntimeException('Stripe returned an incomplete Checkout Session response.');
             }
             $this->assertStripeObjectMatchesOperation($session, $operation, false);
         } catch (Throwable $exception) {
             $this->charterPaymentOperationService->markUncertain($operation, $exception->getMessage());
+            Log::warning('Charter Checkout Stripe create returned an uncertain result.', [
+                'operation_id' => $operation->id,
+                'flight_request_id' => $flightRequest->id,
+                'reservation_id' => $reservation->id,
+                'stripe_mode' => $operation->stripe_mode,
+                'exception_class' => $exception::class,
+                'stripe_error_code' => method_exists($exception, 'getStripeCode') ? $exception->getStripeCode() : null,
+                'stripe_request_id' => method_exists($exception, 'getRequestId') ? $exception->getRequestId() : null,
+            ]);
 
             return response()->json([
                 'success' => false,
                 'code' => 'PAYMENT_OPERATION_UNCERTAIN',
                 'operation_id' => $operation->id,
-                'message' => 'No fue posible confirmar el resultado con Stripe. Reintenta la misma operación para recuperarla.',
+                'message' => 'Stripe no confirmó el resultado. No se iniciará otro cobro; vuelve a intentar la misma operación o contacta a soporte.',
             ], 503);
         }
 
@@ -658,11 +684,12 @@ class StripePagoControlador extends ControladorBase
             return $this->ok($replayResponse);
         }
 
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($operation->stripe_mode));
         try {
-            $paymentIntent = PaymentIntent::create($operation->request_payload, [
-                'idempotency_key' => $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
-            ]);
+            $paymentIntent = $this->stripePaymentGateway->createPaymentIntent(
+                $operation->request_payload,
+                $this->charterPaymentOperationService->stripeIdempotencyKey($operation),
+                (string) $operation->stripe_mode,
+            );
             if (! filled($paymentIntent->id) || ! filled($paymentIntent->client_secret)) {
                 throw new RuntimeException('Stripe returned an incomplete PaymentIntent response.');
             }
@@ -1220,9 +1247,7 @@ class StripePagoControlador extends ControladorBase
         $operation = CharterPaymentOperation::query()->where('stripe_payment_intent_id', $paymentIntentId)->first();
         abort_unless($operation, 409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
         $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
-
-        $intent = PaymentIntent::retrieve($paymentIntentId);
+        $intent = $this->stripePaymentGateway->retrievePaymentIntent($paymentIntentId, $scope['mode']);
         $this->assertStripeObjectMatchesOperation($intent, $operation, true);
         return $intent;
     }
@@ -1351,7 +1376,6 @@ class StripePagoControlador extends ControladorBase
         $scope = $operation
             ? $this->charterStripeModeResolver->forStoredOperation($operation)
             : $this->charterStripeModeResolver->forNewOperation($reservation, $userId);
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
 
         return $scope;
     }
@@ -1363,7 +1387,6 @@ class StripePagoControlador extends ControladorBase
         $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
         abort_unless($payment->stripe_mode === $scope['mode'] && $payment->livemode === $scope['livemode'],
             409, 'CHARTER_PAYMENT_MODE_MISMATCH');
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
     }
 
     private function assertStripeObjectMatchesOperation(object $stripeObject, CharterPaymentOperation $operation, bool $requireClientSecret): void
@@ -1566,8 +1589,7 @@ class StripePagoControlador extends ControladorBase
             $operation = CharterPaymentOperation::query()->where('stripe_payment_intent_id', $paymentIntentId)->first();
             abort_unless($operation, 409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
             $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
-            Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
-            $paymentIntent = PaymentIntent::retrieve($paymentIntentId);
+            $paymentIntent = $this->stripePaymentGateway->retrievePaymentIntent($paymentIntentId, $scope['mode']);
         }
 
         $operationId = (int) ($paymentIntent->metadata->charter_payment_operation_id ?? 0);
@@ -1985,7 +2007,6 @@ class StripePagoControlador extends ControladorBase
         $operation = CharterPaymentOperation::query()->where('stripe_checkout_session_id', $sessionId)->first();
         abort_unless($operation, 409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
         $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
         $session = $this->retrieveCheckoutSession($sessionId);
 
         abort_if(! $session, 404, 'Stripe no devolvio informacion de la sesion de Checkout.');
@@ -2103,17 +2124,20 @@ class StripePagoControlador extends ControladorBase
         $operation = CharterPaymentOperation::query()->where('stripe_checkout_session_id', $sessionId)->first();
         abort_unless($operation, 409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
         $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
-        Stripe::setApiKey($this->charterStripeModeResolver->secretKey($scope['mode']));
-        $session = Session::retrieve([
-            'id' => $sessionId,
-            'expand' => ['payment_intent'],
-        ]);
+        $session = $this->stripePaymentGateway->retrieveCheckoutSession(
+            $sessionId,
+            $scope['mode'],
+            ['expand' => ['payment_intent']],
+        );
         $this->assertStripeObjectMatchesOperation($session, $operation, false);
         return $session;
     }
 
     private function resolvePaymentIntentFromCheckoutSession(Session $session): ?PaymentIntent
     {
+        $operation = CharterPaymentOperation::query()->where('stripe_checkout_session_id', $session->id)->first();
+        abort_unless($operation, 409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
+        $scope = $this->charterStripeModeResolver->forStoredOperation($operation);
         $paymentIntent = $session->payment_intent ?? null;
 
         if ($paymentIntent instanceof PaymentIntent) {
@@ -2121,11 +2145,11 @@ class StripePagoControlador extends ControladorBase
         }
 
         if (is_string($paymentIntent) && trim($paymentIntent) !== '') {
-            return PaymentIntent::retrieve(trim($paymentIntent));
+            return $this->stripePaymentGateway->retrievePaymentIntent(trim($paymentIntent), $scope['mode']);
         }
 
         if (is_object($paymentIntent) && isset($paymentIntent->id)) {
-            return PaymentIntent::retrieve((string) $paymentIntent->id);
+            return $this->stripePaymentGateway->retrievePaymentIntent((string) $paymentIntent->id, $scope['mode']);
         }
 
         return null;

@@ -9,6 +9,8 @@ use App\Modelos\Reserva;
 /** Server-only resolver: clients never supply the Stripe mode. */
 class CharterStripeModeResolver
 {
+    public function __construct(private readonly StripePaymentGateway $stripe) {}
+
     /** @return array{mode:string, livemode:bool, authorization_id:?int} */
     public function forNewOperation(Reserva $reservation, int $userId): array
     {
@@ -85,39 +87,17 @@ class CharterStripeModeResolver
 
     public function secretKey(string $mode): string
     {
-        abort_unless(in_array($mode, ['test', 'live'], true), 503, 'CHARTER_PAYMENT_MODE_INVALID');
-        $key = (string) config($mode === 'test' ? 'services.stripe.test_secret' : 'services.stripe.secret');
-        $this->assertKeyMode($key, $mode);
-
-        return $key;
+        return $this->stripe->secretKey($mode);
     }
 
     public function publishableKey(string $mode): string
     {
-        abort_unless(in_array($mode, ['test', 'live'], true), 503, 'CHARTER_PAYMENT_MODE_INVALID');
-        $key = (string) config($mode === 'test' ? 'services.stripe.test_publishable' : 'services.stripe.publishable');
-        abort_unless(preg_match('/^pk_'.preg_quote($mode, '/').'_[A-Za-z0-9]+$/', $key) === 1,
-            503, 'CHARTER_STRIPE_PUBLISHABLE_KEY_MODE_MISMATCH');
-
-        return $key;
+        return $this->stripe->publishableKey($mode);
     }
 
     private function assertCredentials(string $mode): void
     {
-        $this->secretKey($mode);
-        $this->publishableKey($mode);
-        $webhook = trim((string) config($mode === 'test' ? 'services.stripe.test_webhook_secret' : 'services.stripe.webhook_secret'));
-        $webhookMode = strtolower(trim((string) config($mode === 'test'
-            ? 'services.stripe.test_webhook_secret_mode' : 'services.stripe.webhook_secret_mode')));
-        abort_unless($webhook !== '' && $webhookMode === $mode, 503, 'CHARTER_STRIPE_WEBHOOK_MODE_MISMATCH');
-    }
-
-    private function assertKeyMode(string $key, string $mode): void
-    {
-        $prefixes = $mode === 'test' ? ['sk'] : ['sk', 'rk'];
-        $prefixPattern = implode('|', array_map(static fn (string $prefix): string => preg_quote($prefix, '/'), $prefixes));
-        abort_unless(preg_match('/^(?:'.$prefixPattern.')_'.preg_quote($mode, '/').'_[A-Za-z0-9_]+$/', $key) === 1,
-            503, 'CHARTER_STRIPE_SECRET_KEY_MODE_MISMATCH');
+        $this->stripe->assertReady($mode);
     }
 
     private function assertSyntheticReservation(Reserva $reservation): void

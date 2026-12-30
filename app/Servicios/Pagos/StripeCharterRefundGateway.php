@@ -2,21 +2,17 @@
 
 namespace App\Servicios\Pagos;
 
-use Stripe\StripeClient;
-
 class StripeCharterRefundGateway implements CharterStripeRefundGateway
 {
-    public function __construct(private readonly CharterStripeModeResolver $modeResolver) {}
+    public function __construct(private readonly StripePaymentGateway $stripe) {}
 
     public function createRefund(array $parameters, string $idempotencyKey, string $mode): object
     {
-        $client = new StripeClient($this->modeResolver->secretKey($mode));
-        return $client->refunds->create($parameters, ['idempotency_key' => $idempotencyKey]);
+        return $this->stripe->createRefund($parameters, $idempotencyKey, $mode);
     }
 
     public function retrievePaymentIntent(string $id, string $mode): object
     {
-        $client = new StripeClient($this->modeResolver->secretKey($mode));
-        return $client->paymentIntents->retrieve($id, []);
+        return $this->stripe->retrievePaymentIntent($id, $mode);
     }
 }

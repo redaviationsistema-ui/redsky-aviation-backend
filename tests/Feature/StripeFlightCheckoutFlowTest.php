@@ -114,10 +114,9 @@ class StripeFlightCheckoutFlowTest extends TestCase
             }), Mockery::on(function (array $options): bool {
                 return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
             }))
-            ->andReturn((object) [
-                'id' => 'cs_test_reservation_create',
-                'url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_create',
-            ]);
+            ->andReturnUsing(fn (array $parameters): object => $this->makeCreatedCheckoutResponse(
+                'cs_test_reservation_create', $parameters,
+            ));
 
         $response = $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
@@ -165,6 +164,47 @@ class StripeFlightCheckoutFlowTest extends TestCase
         ]);
     }
 
+    public function test_checkout_preflight_returns_safe_configuration_code_before_creating_an_operation(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['services.stripe.test_webhook_secret_mode' => 'live']);
+
+        $this->withToken($context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', [
+                'flight_request_id' => $context['flightRequest']->id,
+                'success_url' => 'https://example.com/success',
+                'cancel_url' => 'https://example.com/cancel',
+            ])
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'STRIPE_WEBHOOK_SECRET_MODE_MISMATCH')
+            ->assertJsonPath('message', 'Stripe no está disponible para esta reserva. Contacta a soporte con el código de error.');
+
+        $this->assertDatabaseMissing('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+        ]);
+    }
+
+    public function test_checkout_preflight_identifies_disabled_test_scope_without_creating_an_operation(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['charter_payments.test_payments_enabled' => false]);
+
+        $this->withToken($context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', [
+                'flight_request_id' => $context['flightRequest']->id,
+                'success_url' => 'https://example.com/success',
+                'cancel_url' => 'https://example.com/cancel',
+            ])
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'CHARTER_TEST_PAYMENTS_DISABLED');
+
+        $this->assertDatabaseMissing('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+        ]);
+    }
+
     #[RunInSeparateProcess]
     public function test_uncertain_checkout_recovers_with_same_server_key_and_single_payment_row(): void
     {
@@ -181,16 +221,13 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 $keys[] = $options['idempotency_key'] ?? null;
                 return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
             }))
-            ->andReturnUsing(function () use (&$attempt) {
+            ->andReturnUsing(function (array $parameters) use (&$attempt) {
                 $attempt++;
                 if ($attempt === 1) {
                     throw new \RuntimeException('Simulated timeout after request dispatch.');
                 }
 
-                return (object) [
-                    'id' => 'cs_test_recovered_operation',
-                    'url' => 'https://checkout.stripe.com/c/pay/cs_test_recovered_operation',
-                ];
+                return $this->makeCreatedCheckoutResponse('cs_test_recovered_operation', $parameters);
             });
 
         $payload = [
@@ -287,24 +324,32 @@ class StripeFlightCheckoutFlowTest extends TestCase
     #[RunInSeparateProcess]
     public function test_checkout_retry_rotates_key_only_after_stripe_confirms_session_expired(): void
     {
-        config()->set('logging.default', 'null');
         $this->seed();
         $this->configureStripe();
         $context = $this->createFlightPaymentContext();
         $idempotencyKeys = [];
+        $checkoutCreateCount = 0;
         $checkoutAlias = Mockery::mock('alias:Stripe\\Checkout\\Session');
         $checkoutAlias->shouldReceive('create')->twice()
             ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$idempotencyKeys): bool {
                 $idempotencyKeys[] = $options['idempotency_key'] ?? null;
                 return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
             }))
-            ->andReturn(
-                (object) ['id' => 'cs_test_expiring_a2', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_expiring_a2'],
-                (object) ['id' => 'cs_test_retried_a2', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_retried_a2'],
-            );
+            ->andReturnUsing(function (array $parameters) use (&$checkoutCreateCount): object {
+                $checkoutCreateCount++;
+                return $this->makeCreatedCheckoutResponse(
+                    $checkoutCreateCount === 1 ? 'cs_test_expiring_a2' : 'cs_test_retried_a2',
+                    $parameters,
+                );
+            });
         $checkoutAlias->shouldReceive('retrieve')->once()
             ->with(Mockery::on(fn (array $parameters): bool => ($parameters['id'] ?? null) === 'cs_test_expiring_a2'))
-            ->andReturn($this->makeExpiredCheckoutSession('cs_test_expiring_a2', (string) $context['flightRequest']->id));
+            ->andReturnUsing(function () use ($context): StripeCheckoutSession {
+                $operation = CharterPaymentOperation::query()
+                    ->where('reservation_id', $context['reservation']->id)
+                    ->where('stripe_checkout_session_id', 'cs_test_expiring_a2')->firstOrFail();
+                return $this->makeVerifiedCheckoutSession('cs_test_expiring_a2', $operation, 'expired');
+            });
 
         $payload = [
             'flight_request_id' => $context['flightRequest']->id,
@@ -313,8 +358,9 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $this->withHeader('Authorization', 'Bearer '.$context['token'])
             ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
             ->assertOk()->assertJsonPath('checkout_session_id', 'cs_test_expiring_a2');
-        $this->withHeader('Authorization', 'Bearer '.$context['token'])
-            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload)
+        $retryResponse = $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', $payload);
+        $retryResponse
             ->assertOk()->assertJsonPath('checkout_session_id', 'cs_test_retried_a2');
 
         self::assertCount(2, $idempotencyKeys);
@@ -336,11 +382,6 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $this->seed();
         $this->configureStripe();
         $context = $this->createFlightPaymentContext();
-        $intent = (object) [
-            'id' => 'pi_test_server_owned_a2',
-            'client_secret' => 'pi_test_server_owned_a2_secret_test',
-            'status' => 'requires_payment_method',
-        ];
         $intentKeys = [];
         $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
         $intentAlias->shouldReceive('create')->once()
@@ -348,7 +389,14 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 $intentKeys[] = $options['idempotency_key'] ?? null;
                 return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
             }))
-            ->andReturn($intent);
+            ->andReturnUsing(fn (array $parameters): object => $this->makeCreatedPaymentIntentResponse(
+                'pi_test_server_owned_a2', $parameters,
+            ));
+        $intent = $this->makeCreatedPaymentIntentResponse('pi_test_server_owned_a2', [
+            'amount' => (int) round((float) $context['reservation']->commercial_snapshot['total_amount'] * 100),
+            'currency' => strtolower((string) $context['reservation']->commercial_snapshot['currency']),
+            'metadata' => ['payment_mode' => 'test', 'financial_product' => 'charter_reservation'],
+        ]);
         $intentAlias->shouldReceive('retrieve')->twice()
             ->with('pi_test_server_owned_a2')
             ->andReturn($intent);
@@ -446,25 +494,34 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $context = $this->createFlightPaymentContext();
         $keys = [];
         $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
+        $attempt = 0;
         $intentAlias->shouldReceive('create')->twice()
             ->with(Mockery::type('array'), Mockery::on(function (array $options) use (&$keys): bool {
                 $keys[] = $options['idempotency_key'] ?? null;
                 return str_starts_with((string) ($options['idempotency_key'] ?? ''), 'charter-reservation-');
             }))
-            ->andReturn(
-                (object) ['id' => 'pi_test_cancelled_a2', 'client_secret' => 'pi_test_cancelled_a2_secret'],
-                (object) ['id' => 'pi_test_retried_a2', 'client_secret' => 'pi_test_retried_a2_secret'],
-            );
-        $intentAlias->shouldReceive('retrieve')->once()->with('pi_test_cancelled_a2')->andReturn((object) [
-            'id' => 'pi_test_cancelled_a2', 'status' => 'canceled',
-        ]);
+            ->andReturnUsing(function (array $parameters) use (&$attempt): object {
+                $attempt++;
+                return $this->makeCreatedPaymentIntentResponse(
+                    $attempt === 1 ? 'pi_test_cancelled_a2' : 'pi_test_retried_a2', $parameters,
+                );
+            });
+        $intentAlias->shouldReceive('retrieve')->once()->with('pi_test_cancelled_a2')
+            ->andReturnUsing(function () use ($context): object {
+                $operation = CharterPaymentOperation::query()
+                    ->where('reservation_id', $context['reservation']->id)
+                    ->where('stripe_payment_intent_id', 'pi_test_cancelled_a2')->firstOrFail();
+                return $this->makeVerifiedPaymentIntent('pi_test_cancelled_a2', $operation, 'canceled');
+            });
 
         $payload = ['flight_request_id' => $context['flightRequest']->id];
         $this->withHeader('Authorization', 'Bearer '.$context['token'])
             ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
             ->assertOk()->assertJsonPath('payment_intent_id', 'pi_test_cancelled_a2');
-        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+        $retryResponse = $this->withHeader('Authorization', 'Bearer '.$context['token'])
             ->postJson('/api/v1/cliente/stripe/payment-intent', $payload)
+            ;
+        $retryResponse
             ->assertOk()->assertJsonPath('payment_intent_id', 'pi_test_retried_a2');
 
         self::assertCount(2, $keys);
@@ -673,21 +730,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             checkoutSessionId: 'cs_test_reservation_reused',
         );
 
-        Pago::query()->create([
-            'user_id' => $context['user']->id,
-            'reservation_id' => $context['reservation']->id,
-            'flight_request_id' => $context['flightRequest']->id,
-            'payment_type' => 'reservation',
-            'amount' => 15990,
-            'currency' => 'USD',
-            'provider' => 'stripe',
-            'transaction_reference' => 'cs_test_reservation_reused',
-            'stripe_checkout_session_id' => 'cs_test_reservation_reused',
-            'status' => 'pending',
-            'gateway_response' => [
-                'checkout_url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_reused',
-            ],
-        ]);
+        $operation = $this->createPendingCheckoutOperation($context, 'cs_test_reservation_reused');
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
         $sessionAlias
@@ -697,10 +740,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'id' => 'cs_test_reservation_reused',
                 'expand' => ['payment_intent'],
             ])
-            ->andReturn($this->makeOpenCheckoutSession(
-                'cs_test_reservation_reused',
-                (string) $context['flightRequest']->id,
-            ));
+            ->andReturn($this->makeVerifiedCheckoutSession('cs_test_reservation_reused', $operation, 'open'));
         $sessionAlias->shouldReceive('create')->never();
 
         $response = $this
@@ -731,21 +771,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             checkoutSessionId: 'cs_test_reservation_expired',
         );
 
-        Pago::query()->create([
-            'user_id' => $context['user']->id,
-            'reservation_id' => $context['reservation']->id,
-            'flight_request_id' => $context['flightRequest']->id,
-            'payment_type' => 'reservation',
-            'amount' => 15990,
-            'currency' => 'USD',
-            'provider' => 'stripe',
-            'transaction_reference' => 'cs_test_reservation_expired',
-            'stripe_checkout_session_id' => 'cs_test_reservation_expired',
-            'status' => 'pending',
-            'gateway_response' => [
-                'checkout_url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_expired',
-            ],
-        ]);
+        $this->createPendingCheckoutOperation($context, 'cs_test_reservation_expired');
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
         $sessionAlias
@@ -755,17 +781,17 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'id' => 'cs_test_reservation_expired',
                 'expand' => ['payment_intent'],
             ])
-            ->andReturn($this->makeExpiredCheckoutSession(
-                'cs_test_reservation_expired',
-                (string) $context['flightRequest']->id,
-            ));
+            ->andReturnUsing(function () use ($context): StripeCheckoutSession {
+                $operation = CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)
+                    ->where('stripe_checkout_session_id', 'cs_test_reservation_expired')->firstOrFail();
+                return $this->makeVerifiedCheckoutSession('cs_test_reservation_expired', $operation, 'expired');
+            });
         $sessionAlias
             ->shouldReceive('create')
             ->once()
-            ->andReturn((object) [
-                'id' => 'cs_test_reservation_regenerated',
-                'url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_regenerated',
-            ]);
+            ->andReturnUsing(fn (array $parameters): object => $this->makeCreatedCheckoutResponse(
+                'cs_test_reservation_regenerated', $parameters,
+            ));
 
         $response = $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
@@ -812,10 +838,9 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $sessionAlias
             ->shouldReceive('create')
             ->once()
-            ->andReturn((object) [
-                'id' => 'cs_test_reservation_own_hold',
-                'url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_own_hold',
-            ]);
+            ->andReturnUsing(fn (array $parameters): object => $this->makeCreatedCheckoutResponse(
+                'cs_test_reservation_own_hold', $parameters,
+            ));
 
         $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
@@ -838,21 +863,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             checkoutSessionId: 'cs_test_reservation_pending',
         );
 
-        Pago::query()->create([
-            'user_id' => $context['user']->id,
-            'reservation_id' => $context['reservation']->id,
-            'flight_request_id' => $context['flightRequest']->id,
-            'payment_type' => 'reservation',
-            'amount' => 15990,
-            'currency' => 'USD',
-            'provider' => 'stripe',
-            'transaction_reference' => 'cs_test_reservation_pending',
-            'stripe_checkout_session_id' => 'cs_test_reservation_pending',
-            'status' => 'pending',
-            'gateway_response' => [
-                'checkout_url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_pending',
-            ],
-        ]);
+        $operation = $this->createPendingCheckoutOperation($context, 'cs_test_reservation_pending');
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
         $sessionAlias
@@ -862,10 +873,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'id' => 'cs_test_reservation_pending',
                 'expand' => ['payment_intent'],
             ])
-            ->andReturn($this->makeOpenCheckoutSession(
-                'cs_test_reservation_pending',
-                (string) $context['flightRequest']->id,
-            ));
+            ->andReturn($this->makeVerifiedCheckoutSession('cs_test_reservation_pending', $operation, 'open'));
 
         $response = $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
@@ -896,21 +904,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             checkoutSessionId: 'cs_test_reservation_expired_after_return',
         );
 
-        Pago::query()->create([
-            'user_id' => $context['user']->id,
-            'reservation_id' => $context['reservation']->id,
-            'flight_request_id' => $context['flightRequest']->id,
-            'payment_type' => 'reservation',
-            'amount' => 15990,
-            'currency' => 'USD',
-            'provider' => 'stripe',
-            'transaction_reference' => 'cs_test_reservation_expired_after_return',
-            'stripe_checkout_session_id' => 'cs_test_reservation_expired_after_return',
-            'status' => 'pending',
-            'gateway_response' => [
-                'checkout_url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_expired_after_return',
-            ],
-        ]);
+        $operation = $this->createPendingCheckoutOperation($context, 'cs_test_reservation_expired_after_return');
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
         $sessionAlias
@@ -920,9 +914,8 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'id' => 'cs_test_reservation_expired_after_return',
                 'expand' => ['payment_intent'],
             ])
-            ->andReturn($this->makeExpiredCheckoutSession(
-                'cs_test_reservation_expired_after_return',
-                (string) $context['flightRequest']->id,
+            ->andReturn($this->makeVerifiedCheckoutSession(
+                'cs_test_reservation_expired_after_return', $operation, 'expired',
             ));
 
         $response = $this
@@ -948,26 +941,14 @@ class StripeFlightCheckoutFlowTest extends TestCase
             checkoutSessionId: 'cs_test_reservation_paid',
         );
 
-        Pago::query()->create([
-            'user_id' => $context['user']->id,
-            'reservation_id' => $context['reservation']->id,
-            'flight_request_id' => $context['flightRequest']->id,
-            'payment_type' => 'reservation',
-            'amount' => 15990,
-            'currency' => 'USD',
-            'provider' => 'stripe',
-            'transaction_reference' => 'cs_test_reservation_paid',
-            'stripe_checkout_session_id' => 'cs_test_reservation_paid',
-            'stripe_payment_intent_id' => 'pi_test_reservation_paid',
-            'status' => 'pending',
-            'gateway_response' => [
-                'checkout_url' => 'https://checkout.stripe.com/c/pay/cs_test_reservation_paid',
-            ],
-        ]);
+        $operation = $this->createPendingCheckoutOperation(
+            $context, 'cs_test_reservation_paid', 'pi_test_reservation_paid',
+        );
 
         $succeededPaymentIntent = $this->makeSucceededPaymentIntent(
             'pi_test_reservation_paid',
             (string) $context['flightRequest']->id,
+            $operation,
         );
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
@@ -979,9 +960,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'expand' => ['payment_intent'],
             ])
             ->andReturn($this->makePaidCheckoutSession(
-                'cs_test_reservation_paid',
-                (string) $context['flightRequest']->id,
-                $succeededPaymentIntent,
+                'cs_test_reservation_paid', $operation, $succeededPaymentIntent,
             ));
 
         $response = $this
@@ -1025,46 +1004,84 @@ class StripeFlightCheckoutFlowTest extends TestCase
         config()->set('services.stripe.test_webhook_secret_mode', 'test');
     }
 
-    private function makeOpenCheckoutSession(string $sessionId, string $flightRequestId): StripeCheckoutSession
+    private function makeCreatedCheckoutResponse(string $sessionId, array $parameters): object
     {
-        $session = new StripeCheckoutSession($sessionId);
-        $session->payment_status = 'unpaid';
-        $session->status = 'open';
-        $session->url = 'https://checkout.stripe.com/c/pay/'.$sessionId;
-        $session->payment_intent = null;
-        $session->metadata = (object) [
-            'flight_request_id' => $flightRequestId,
+        return (object) [
+            'id' => $sessionId,
+            'url' => 'https://checkout.stripe.com/c/pay/'.$sessionId,
+            'amount_total' => (int) data_get($parameters, 'line_items.0.price_data.unit_amount', 0),
+            'currency' => (string) data_get($parameters, 'line_items.0.price_data.currency', ''),
+            'livemode' => (string) data_get($parameters, 'metadata.payment_mode', '') === 'live',
+            'metadata' => (object) (array) ($parameters['metadata'] ?? []),
         ];
+    }
 
+    private function makeCreatedPaymentIntentResponse(string $intentId, array $parameters): object
+    {
+        return (object) [
+            'id' => $intentId,
+            'client_secret' => $intentId.'_secret_test',
+            'status' => 'requires_payment_method',
+            'amount' => (int) ($parameters['amount'] ?? 0),
+            'currency' => (string) ($parameters['currency'] ?? ''),
+            'livemode' => (string) data_get($parameters, 'metadata.payment_mode', '') === 'live',
+            'metadata' => (object) (array) ($parameters['metadata'] ?? []),
+        ];
+    }
+
+    private function makeVerifiedPaymentIntent(string $intentId, CharterPaymentOperation $operation, string $status): object
+    {
+        return (object) [
+            'id' => $intentId,
+            'client_secret' => $intentId.'_secret_test',
+            'status' => $status,
+            'amount' => (int) $operation->amount_minor,
+            'currency' => strtolower((string) $operation->currency),
+            'livemode' => (bool) $operation->livemode,
+            'metadata' => (object) [
+                'payment_mode' => $operation->stripe_mode,
+                'financial_product' => 'charter_reservation',
+            ],
+        ];
+    }
+
+    private function makeVerifiedCheckoutSession(
+        string $sessionId,
+        CharterPaymentOperation $operation,
+        string $status,
+    ): StripeCheckoutSession {
+        $session = new StripeCheckoutSession($sessionId);
+        $session->id = $sessionId;
+        $session->payment_status = 'unpaid';
+        $session->status = $status;
+        $session->url = 'https://checkout.stripe.com/c/pay/'.$sessionId;
+        $session->amount_total = (int) $operation->amount_minor;
+        $session->currency = strtolower((string) $operation->currency);
+        $session->livemode = (bool) $operation->livemode;
+        $session->metadata = (object) [
+            'payment_mode' => $operation->stripe_mode,
+            'financial_product' => 'charter_reservation',
+        ];
         return $session;
     }
 
     private function makePaidCheckoutSession(
         string $sessionId,
-        string $flightRequestId,
+        CharterPaymentOperation $operation,
         StripePaymentIntent $paymentIntent,
     ): StripeCheckoutSession {
         $session = new StripeCheckoutSession($sessionId);
+        $session->id = $sessionId;
         $session->payment_status = 'paid';
         $session->status = 'complete';
         $session->url = 'https://checkout.stripe.com/c/pay/'.$sessionId;
+        $session->amount_total = (int) $operation->amount_minor;
+        $session->currency = strtolower((string) $operation->currency);
+        $session->livemode = (bool) $operation->livemode;
         $session->payment_intent = $paymentIntent;
         $session->metadata = (object) [
-            'flight_request_id' => $flightRequestId,
-        ];
-
-        return $session;
-    }
-
-    private function makeExpiredCheckoutSession(string $sessionId, string $flightRequestId): StripeCheckoutSession
-    {
-        $session = new StripeCheckoutSession($sessionId);
-        $session->payment_status = 'unpaid';
-        $session->status = 'expired';
-        $session->url = 'https://checkout.stripe.com/c/pay/'.$sessionId;
-        $session->payment_intent = null;
-        $session->metadata = (object) [
-            'flight_request_id' => $flightRequestId,
+            'payment_mode' => $operation->stripe_mode,
+            'financial_product' => 'charter_reservation',
         ];
 
         return $session;
@@ -1073,6 +1090,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
     private function makeSucceededPaymentIntent(
         string $paymentIntentId,
         string $flightRequestId,
+        CharterPaymentOperation $operation,
     ): StripePaymentIntent {
         $paymentIntent = new StripePaymentIntent($paymentIntentId);
         $values = new ReflectionProperty(\Stripe\StripeObject::class, '_values');
@@ -1082,8 +1100,13 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'status' => 'succeeded',
             'currency' => 'usd',
             'amount' => 1599000,
+            'client_secret' => $paymentIntentId.'_secret_test',
+            'livemode' => (bool) $operation->livemode,
             'metadata' => (object) [
                 'flight_request_id' => $flightRequestId,
+                'payment_mode' => $operation->stripe_mode,
+                'financial_product' => 'charter_reservation',
+                'charter_payment_operation_id' => (string) $operation->id,
             ],
             'payment_method_details' => (object) [
                 'card' => (object) ['brand' => 'visa'],
@@ -1091,6 +1114,48 @@ class StripeFlightCheckoutFlowTest extends TestCase
         ]);
 
         return $paymentIntent;
+    }
+
+    private function createPendingCheckoutOperation(
+        array $context,
+        string $sessionId,
+        ?string $paymentIntentId = null,
+    ): CharterPaymentOperation {
+        $snapshot = (array) $context['reservation']->commercial_snapshot;
+        $amountMinor = (int) round(((float) $snapshot['total_amount']) * 100);
+        $service = app(\App\Servicios\Pagos\CharterPaymentOperationService::class);
+        $acquired = $service->acquire(
+            $context['reservation'],
+            $context['flightRequest'],
+            (int) $context['user']->id,
+            'checkout',
+            $amountMinor,
+            (string) $snapshot['currency'],
+            [
+                'mode' => 'payment',
+                'line_items' => [[
+                    'price_data' => [
+                        'currency' => strtolower((string) $snapshot['currency']),
+                        'unit_amount' => $amountMinor,
+                    ],
+                    'quantity' => 1,
+                ]],
+            ],
+        );
+        self::assertArrayNotHasKey('conflict', $acquired);
+        $operation = $acquired['operation'];
+        $url = 'https://checkout.stripe.com/c/pay/'.$sessionId;
+        $service->complete($operation, $sessionId, [
+            'checkout_url' => $url,
+            'checkout_session_id' => $sessionId,
+            'payment_status' => 'pending',
+        ]);
+        if ($paymentIntentId !== null) {
+            $operation->forceFill(['stripe_payment_intent_id' => $paymentIntentId])->save();
+            Pago::query()->whereKey($operation->payment_id)->update(['stripe_payment_intent_id' => $paymentIntentId]);
+        }
+
+        return $operation->fresh();
     }
 
     /**

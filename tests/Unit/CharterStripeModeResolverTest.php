@@ -21,7 +21,7 @@ class CharterStripeModeResolverTest extends TestCase
             $resolver->secretKey('test');
             self::fail('A LIVE secret must not be accepted for TEST.');
         } catch (HttpException $exception) {
-            self::assertSame('CHARTER_STRIPE_SECRET_KEY_MODE_MISMATCH', $exception->getMessage());
+            self::assertSame('STRIPE_SECRET_KEY_MODE_MISMATCH', $exception->getMessage());
         }
     }
 
