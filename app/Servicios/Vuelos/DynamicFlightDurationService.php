@@ -242,6 +242,30 @@ final class DynamicFlightDurationService
             'arrival_datetime' => $arrivalDateTime?->toIso8601String(),
         ];
 
+        Log::info('[FlightDuration][Airport Adjustment Policy]', [
+            'calculation_id' => $context['calculation_id'] ?? null,
+            'aircraft_id' => $aircraft->id,
+            'aircraft_model' => $aircraft->model,
+            'leg_number' => $context['leg_number'] ?? null,
+            'origin' => $leg['origin'],
+            'destination' => $leg['destination'],
+            'unverified_policy' => $unverifiedAdjustmentPolicy,
+            'origin_adjustment_status' => $originAdjustmentClassification['status'],
+            'origin_adjustment_source' => $originAdjustmentClassification['source'],
+            'origin_adjustment_nominal_minutes' => $originAirportAdjustmentMinutes,
+            'origin_adjustment_applied_minutes' => $appliedOriginAirportAdjustmentMinutes,
+            'destination_adjustment_status' => $destinationAdjustmentClassification['status'],
+            'destination_adjustment_source' => $destinationAdjustmentClassification['source'],
+            'destination_adjustment_nominal_minutes' => $destinationAirportAdjustmentMinutes,
+            'destination_adjustment_applied_minutes' => $appliedDestinationAirportAdjustmentMinutes,
+            'airport_adjustment_excluded_minutes' => $airportAdjustmentMinutes - $appliedAirportAdjustmentMinutes,
+            'flight_phase_minutes' => $flightPhaseMinutes,
+            'additional_operational_minutes' => $additionalOperationalMinutes,
+            'operational_minutes' => $operationalMinutesRaw,
+            'billable_minutes' => $billableMinutes,
+            'pending_validation' => $leg['airport_adjustment_classification']['pending_validation'],
+        ]);
+
         if (config('vuelos.pricing_debug')) {
             Log::debug('[FlightDuration][Leg Audit]', [
                 'pricing_calculation_id' => $context['calculation_id'] ?? null,
@@ -271,6 +295,12 @@ final class DynamicFlightDurationService
                 'landing_minutes' => $leg['landing_minutes'],
                 'taxi_in_minutes' => $leg['taxi_in_minutes'],
                 'airport_adjustment_minutes' => $leg['airport_adjustment_minutes'],
+                'airport_adjustment_classification' => $leg['airport_adjustment_classification'],
+                'origin_airport_adjustment_minutes_applied' => $leg['origin_airport_adjustment_minutes_applied'],
+                'destination_airport_adjustment_minutes_applied' => $leg['destination_airport_adjustment_minutes_applied'],
+                'airport_adjustment_excluded_minutes' => $airportAdjustmentMinutes - $appliedAirportAdjustmentMinutes,
+                'flight_phase_minutes' => $leg['flight_phase_minutes'],
+                'additional_operational_minutes' => $leg['additional_operational_minutes'],
                 'origin_airport_adjustment_minutes' => $originAirportAdjustmentMinutes,
                 'destination_airport_adjustment_minutes' => $destinationAirportAdjustmentMinutes,
                 'applied_climb_minutes' => $leg['applied_climb_minutes'],

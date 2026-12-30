@@ -104,7 +104,7 @@ return [
      * adjustments. The default keeps existing production results unchanged.
      */
     'airport_adjustment_classification' => [
-        'unverified_policy' => 'preserve_legacy',
+        'unverified_policy' => 'exclude',
         'aircraft_ids' => [],
         'performance_profile_ids' => [],
         'models' => [],

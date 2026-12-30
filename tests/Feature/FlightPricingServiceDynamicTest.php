@@ -134,6 +134,96 @@ class FlightPricingServiceDynamicTest extends TestCase
         );
     }
 
+    public function test_unverified_policies_compare_dynamically_across_categories_and_route_shapes(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        $cases = [
+            ['category' => 'Piston', 'speed_kmh' => 250.0],
+            ['category' => 'Helicoptero', 'speed_kmh' => 200.0],
+            ['category' => 'Turboprop', 'speed_kmh' => 482.0],
+            ['category' => 'Light Jet', 'speed_kmh' => 700.0],
+            ['category' => 'Mid Jet', 'speed_kmh' => 800.0],
+            ['category' => 'Heavy Jet', 'speed_kmh' => 850.0],
+        ];
+        $routes = [
+            'short_one_way' => [30.0],
+            'medium_round_trip' => [147.0, 147.0],
+            'long_multi_destination' => [600.0, 350.0, 500.0],
+        ];
+
+        foreach ($cases as $caseIndex => $case) {
+            $aircraft = $this->makeAircraft([
+                'id' => 9300 + $caseIndex,
+                'model' => 'Policy comparison '.$case['category'],
+                'category' => $case['category'],
+                'hourly_rate' => 1500,
+                'speed_kmh' => $case['speed_kmh'],
+                'climb_descent_minutes' => 0,
+            ]);
+
+            foreach ($routes as $routeName => $distancesNm) {
+                $route = $this->multiLegCanonicalRoute($distancesNm);
+                $route['trip_type'] = match (count($distancesNm)) {
+                    1 => 'one_way',
+                    2 => 'round_trip',
+                    default => 'multi_leg',
+                };
+                foreach ($route['legs'] as &$leg) {
+                    $leg['origin_airport']['climb_descent_adjustment_minutes'] = 5.0;
+                    $leg['destination_airport']['climb_descent_adjustment_minutes'] = 5.0;
+                }
+                unset($leg);
+
+                config()->set('vuelos.airport_adjustment_classification', [
+                    'unverified_policy' => 'preserve_legacy',
+                    'aircraft_ids' => [],
+                    'performance_profile_ids' => [],
+                    'models' => [],
+                    'categories' => [],
+                    'airports' => [],
+                ]);
+                $legacyPricing = app(FlightPricingService::class)->calculateForAircraft(
+                    $aircraft,
+                    $route,
+                    self::DEFAULT_PRICING_OPTIONS,
+                );
+
+                config()->set('vuelos.airport_adjustment_classification.unverified_policy', 'exclude');
+                $excludedPricing = app(FlightPricingService::class)->calculateForAircraft(
+                    $aircraft,
+                    $route,
+                    self::DEFAULT_PRICING_OPTIONS,
+                );
+
+                $nominalAdjustmentMinutes = array_sum(array_map(
+                    static fn (array $leg): float => (float) $leg['airport_adjustment_minutes'],
+                    $legacyPricing['legs'],
+                ));
+                $legacyMinutes = (float) $legacyPricing['route_operational_hours'] * 60;
+                $excludedMinutes = (float) $excludedPricing['route_operational_hours'] * 60;
+
+                $this->assertEqualsWithDelta(
+                    $nominalAdjustmentMinutes,
+                    $legacyMinutes - $excludedMinutes,
+                    0.0000001,
+                    $case['category'].' '.$routeName,
+                );
+                $this->assertEqualsWithDelta(
+                    $nominalAdjustmentMinutes / 60,
+                    (float) $legacyPricing['final_billable_hours'] - (float) $excludedPricing['final_billable_hours'],
+                    0.0000001,
+                    $case['category'].' '.$routeName,
+                );
+                $this->assertEqualsWithDelta(
+                    $nominalAdjustmentMinutes / 60 * (float) $aircraft->hourly_rate,
+                    (float) $legacyPricing['client_flight_cost'] - (float) $excludedPricing['client_flight_cost'],
+                    0.01,
+                    $case['category'].' '.$routeName,
+                );
+            }
+        }
+    }
+
     public function test_airport_adjustment_classification_precedence_uses_most_specific_aircraft_scope(): void
     {
         $this->setFlightTimeConfig(true, 'operational');
@@ -318,6 +408,7 @@ class FlightPricingServiceDynamicTest extends TestCase
     public function test_route_billable_hours_preserves_exact_decimal_hours_without_rounding_per_leg(): void
     {
         $this->setFlightTimeConfig(false, 'direct');
+        config()->set('vuelos.airport_adjustment_classification.unverified_policy', 'preserve_legacy');
 
         $aircraft = $this->makeAircraft([
             'id' => 12,
@@ -926,6 +1017,7 @@ class FlightPricingServiceDynamicTest extends TestCase
         $this->seed();
         config()->set('vuelos.dynamic_flight_time_enabled', true);
         config()->set('vuelos.flight_time_model', 'operational');
+        config()->set('vuelos.airport_adjustment_classification.unverified_policy', 'preserve_legacy');
 
         $cases = [
             ['speed_kmh' => 448.0, 'climb_descent_minutes' => 35.0, 'minimum_hours' => 2.0, 'distances_nm' => [223.0126, 223.0126]],
@@ -1006,6 +1098,7 @@ class FlightPricingServiceDynamicTest extends TestCase
         $this->seed();
         config()->set('vuelos.dynamic_flight_time_enabled', true);
         config()->set('vuelos.flight_time_model', 'operational');
+        config()->set('vuelos.airport_adjustment_classification.unverified_policy', 'preserve_legacy');
 
         $aircraft = new Aeronave([
             'id' => 945,
