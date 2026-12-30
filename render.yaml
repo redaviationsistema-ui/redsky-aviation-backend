@@ -18,6 +18,20 @@ services:
         value: false
       - key: FINANCIAL_EMPTY_LEG_CONTRACT_AUTO_LIVE_ALLOWED
         value: false
+      - key: CHARTER_NOTIFICATIONS_ENABLED
+        value: false
+      - key: CHARTER_PUSH_ENABLED
+        value: false
+      - key: CHARTER_NOTIFICATION_MAX_ATTEMPTS
+        value: 6
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_CREDENTIALS
+        sync: false
+      - key: FIREBASE_CONNECT_TIMEOUT
+        value: 4
+      - key: FIREBASE_TIMEOUT
+        value: 8
       - key: APP_URL
         value: https://uber-aviones.onrender.com
       - key: OCR_TESSERACT_PATH
@@ -74,8 +88,9 @@ services:
         value: false
       - key: AWS_EC2_METADATA_DISABLED
         value: true
-  # Dedicated, one-shot Empty Legs runner for the notification outbox and
-  # explicitly scoped contract-generation jobs. It does not run schedule:run.
+  # Dedicated, one-shot runner for the independent Empty Legs and Charter
+  # notification outboxes plus explicitly scoped contract-generation jobs.
+  # It does not run schedule:run.
   # Secrets and database identity are referenced from the API service so they
   # are not duplicated in this Blueprint.
   - type: cron
@@ -83,7 +98,7 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    dockerCommand: sh -lc 'php artisan skygroup:process-empty-leg-notifications --limit=100 && php artisan queue:work database --queue=empty-legs-contracts --stop-when-empty --max-jobs=100 --max-time=50 --tries=5 --timeout=60'
+    dockerCommand: sh -lc 'php artisan skygroup:process-empty-leg-notifications --limit=100; empty_status=$?; php artisan skygroup:process-charter-notifications --limit=100; charter_status=$?; php artisan queue:work database --queue=empty-legs-contracts --stop-when-empty --max-jobs=100 --max-time=50 --tries=5 --timeout=60; queue_status=$?; test "$empty_status" -eq 0 -a "$charter_status" -eq 0 -a "$queue_status" -eq 0'
     schedule: "* * * * *"
     envVars:
       - key: APP_ENV
@@ -116,5 +131,19 @@ services:
         fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_NOTIFICATIONS_ENABLED }
       - key: EMPTY_LEG_PUSH_ENABLED
         fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_PUSH_ENABLED }
+      - key: CHARTER_NOTIFICATIONS_ENABLED
+        fromService: { name: laravel-api, type: web, envVarKey: CHARTER_NOTIFICATIONS_ENABLED }
+      - key: CHARTER_PUSH_ENABLED
+        fromService: { name: laravel-api, type: web, envVarKey: CHARTER_PUSH_ENABLED }
+      - key: CHARTER_NOTIFICATION_MAX_ATTEMPTS
+        fromService: { name: laravel-api, type: web, envVarKey: CHARTER_NOTIFICATION_MAX_ATTEMPTS }
+      - key: FIREBASE_PROJECT_ID
+        fromService: { name: laravel-api, type: web, envVarKey: FIREBASE_PROJECT_ID }
+      - key: FIREBASE_CREDENTIALS
+        fromService: { name: laravel-api, type: web, envVarKey: FIREBASE_CREDENTIALS }
+      - key: FIREBASE_CONNECT_TIMEOUT
+        fromService: { name: laravel-api, type: web, envVarKey: FIREBASE_CONNECT_TIMEOUT }
+      - key: FIREBASE_TIMEOUT
+        fromService: { name: laravel-api, type: web, envVarKey: FIREBASE_TIMEOUT }
       - key: EMPTY_LEG_EMAIL_ENABLED
         fromService: { name: laravel-api, type: web, envVarKey: EMPTY_LEG_EMAIL_ENABLED }

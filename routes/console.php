@@ -16,6 +16,7 @@ Schedule::command('skygroup:expire-aircraft-holds')->everyFiveMinutes()->without
 Schedule::command('skygroup:expire-empty-leg-bookings')->everyMinute()->withoutOverlapping();
 Schedule::command('skygroup:retry-empty-leg-refunds')->everyMinute()->withoutOverlapping();
 Schedule::command('skygroup:process-empty-leg-notifications --limit=100')->everyMinute()->withoutOverlapping();
+Schedule::command('skygroup:process-charter-notifications --limit=100')->everyMinute()->withoutOverlapping();
 Schedule::command('skygroup:scan-empty-leg-reminders --limit=500')->everyMinute()->withoutOverlapping();
 Schedule::command('skygroup:send-access-renewal-reminders')->dailyAt('09:00');
 Schedule::command('skygroup:expire-quotes')->everyFifteenMinutes();

@@ -15,11 +15,23 @@ class FirebaseCloudMessagingGateway
             throw new RuntimeException('firebase_delivery_disabled_in_financial_demo');
         }
         $projectId = (string) config('services.firebase.project_id');
+        $expectedProjectId = (string) config('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        $isCharter = ($data['domain'] ?? null) === 'charter';
         if ($projectId === '') {
             throw new RuntimeException('firebase_not_configured');
         }
+        if ($isCharter && $projectId !== $expectedProjectId) {
+            throw new RuntimeException('firebase_project_mismatch');
+        }
 
-        $response = Http::withToken($this->accessToken())
+        $credentials = $this->serviceAccountCredentials();
+        if (($credentials['project_id'] ?? null) !== $projectId) {
+            throw new RuntimeException('firebase_credentials_project_mismatch');
+        }
+
+        $cacheKey = 'firebase_fcm_access_token:'.hash('sha256', $projectId.'|'.$credentials['client_email']);
+
+        $response = Http::withToken($this->accessToken($credentials, $cacheKey))
             ->asJson()
             ->connectTimeout((int) config('services.firebase.connect_timeout', 4))
             ->timeout((int) config('services.firebase.timeout', 8))
@@ -31,7 +43,9 @@ class FirebaseCloudMessagingGateway
                         'body' => (string) ($notification['message'] ?? ''),
                     ],
                     'data' => array_map(static fn ($value) => (string) $value, $data),
-                    'android' => ['collapse_key' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)],
+                    'android' => $isCharter
+                        ? ['notification' => ['tag' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]]
+                        : ['collapse_key' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)],
                     'apns' => ['headers' => ['apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]],
                 ],
             ]);
@@ -48,18 +62,27 @@ class FirebaseCloudMessagingGateway
         throw new RuntimeException('fcm_delivery_failed_'.$response->status());
     }
 
-    private function accessToken(): string
+    private function serviceAccountCredentials(): array
     {
-        $cached = Cache::get('empty_legs_fcm_access_token');
-        if (is_string($cached) && $cached !== '') {
-            return $cached;
+        $location = (string) config('services.firebase.credentials');
+        $json = $location !== '' && is_file($location) ? @file_get_contents($location) : $location;
+        $credentials = is_string($json) ? json_decode($json, true) : null;
+        if (! is_array($credentials)
+            || ($credentials['type'] ?? null) !== 'service_account'
+            || empty($credentials['client_email'])
+            || empty($credentials['private_key'])
+            || empty($credentials['project_id'])) {
+            throw new RuntimeException('firebase_credentials_unavailable');
         }
 
-        $location = (string) config('services.firebase.credentials');
-        $json = $location !== '' && is_file($location) ? file_get_contents($location) : $location;
-        $credentials = is_string($json) ? json_decode($json, true) : null;
-        if (! is_array($credentials) || empty($credentials['client_email']) || empty($credentials['private_key'])) {
-            throw new RuntimeException('firebase_credentials_unavailable');
+        return $credentials;
+    }
+
+    private function accessToken(array $credentials, string $cacheKey): string
+    {
+        $cached = Cache::get($cacheKey);
+        if (is_string($cached) && $cached !== '') {
+            return $cached;
         }
 
         $now = time();
@@ -89,7 +112,7 @@ class FirebaseCloudMessagingGateway
         }
 
         $token = (string) $response->json('access_token');
-        Cache::put('empty_legs_fcm_access_token', $token, now()->addSeconds(max(60, (int) $response->json('expires_in', 3600) - 60)));
+        Cache::put($cacheKey, $token, now()->addSeconds(max(60, (int) $response->json('expires_in', 3600) - 60)));
 
         return $token;
     }

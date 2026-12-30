@@ -1,0 +1,144 @@
+<?php
+
+namespace Tests\Unit;
+
+use App\Modelos\DispositivoUsuario;
+use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use RuntimeException;
+use Tests\TestCase;
+
+class FirebaseCloudMessagingGatewayTest extends TestCase
+{
+    public function test_charter_uses_only_the_configured_firebase_project(): void
+    {
+        config()->set('services.firebase.project_id', 'other-project');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        Http::preventStrayRequests();
+
+        try {
+            app(FirebaseCloudMessagingGateway::class)->send(
+                new DispositivoUsuario(['push_token' => 'never-log-this-token']),
+                ['title' => 'Test', 'message' => 'Test'],
+                ['domain' => 'charter'],
+            );
+            self::fail('Expected the Charter project id to be enforced.');
+        } catch (RuntimeException $error) {
+            self::assertSame('firebase_project_mismatch', $error->getMessage());
+        }
+
+        Http::assertNothingSent();
+    }
+
+    public function test_credentials_for_a_different_project_are_rejected_without_network_calls(): void
+    {
+        config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.credentials', json_encode([
+            'type' => 'service_account',
+            'project_id' => 'different-project',
+            'client_email' => 'fcm-test@example.test',
+            'private_key' => 'test-private-key',
+        ], JSON_THROW_ON_ERROR));
+        Http::preventStrayRequests();
+
+        try {
+            app(FirebaseCloudMessagingGateway::class)->send(
+                new DispositivoUsuario(['push_token' => 'never-log-this-token']),
+                ['title' => 'Test', 'message' => 'Test'],
+                ['domain' => 'charter'],
+            );
+            self::fail('Expected a project mismatch to be rejected.');
+        } catch (RuntimeException $error) {
+            self::assertSame('firebase_credentials_project_mismatch', $error->getMessage());
+        }
+
+        Http::assertNothingSent();
+    }
+
+    public function test_charter_event_uuid_is_used_as_android_notification_tag(): void
+    {
+        $privateKey = $this->privateKey();
+        $credentials = json_encode([
+            'type' => 'service_account',
+            'project_id' => 'sky-group-aviation-d8324',
+            'client_email' => 'fcm-test@example.test',
+            'private_key' => $privateKey,
+        ], JSON_THROW_ON_ERROR);
+        config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.credentials', $credentials);
+        Cache::flush();
+        Http::fake([
+            'https://oauth2.googleapis.com/token' => Http::response([
+                'access_token' => 'fake-access-token',
+                'expires_in' => 3600,
+            ]),
+            'https://fcm.googleapis.com/v1/projects/*/messages:send' => Http::response([
+                'name' => 'projects/sky-group-aviation-d8324/messages/fake-message-id',
+            ]),
+        ]);
+
+        app(FirebaseCloudMessagingGateway::class)->send(
+            new DispositivoUsuario(['push_token' => 'never-log-this-token']),
+            ['title' => 'Test Charter', 'message' => 'Solicitud aceptada'],
+            [
+                'domain' => 'charter',
+                'event' => 'charter.provider_accepted',
+                'event_uuid' => 'charter-event-uuid',
+                'flight_request_id' => '42',
+            ],
+        );
+
+        Http::assertSent(fn (Request $request): bool =>
+            str_contains($request->url(), '/projects/sky-group-aviation-d8324/messages:send')
+            && data_get($request->data(), 'message.android.notification.tag') === 'charter-event-uuid'
+            && data_get($request->data(), 'message.android.collapse_key') === null
+            && data_get($request->data(), 'message.apns.headers.apns-collapse-id') === 'charter-event-uuid'
+            && data_get($request->data(), 'message.data.flight_request_id') === '42'
+        );
+    }
+
+    public function test_existing_empty_legs_payload_does_not_receive_charter_notification_tag(): void
+    {
+        config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.credentials', json_encode([
+            'type' => 'service_account',
+            'project_id' => 'sky-group-aviation-d8324',
+            'client_email' => 'fcm-test@example.test',
+            'private_key' => $this->privateKey(),
+        ], JSON_THROW_ON_ERROR));
+        Cache::flush();
+        Http::fake([
+            'https://oauth2.googleapis.com/token' => Http::response([
+                'access_token' => 'fake-access-token',
+                'expires_in' => 3600,
+            ]),
+            'https://fcm.googleapis.com/v1/projects/*/messages:send' => Http::response(['name' => 'test']),
+        ]);
+
+        app(FirebaseCloudMessagingGateway::class)->send(
+            new DispositivoUsuario(['push_token' => 'never-log-this-token']),
+            ['title' => 'Test Empty Legs', 'message' => 'Existing event'],
+            ['domain' => 'empty_legs', 'event_uuid' => 'empty-legs-event-uuid'],
+        );
+
+        Http::assertSent(fn (Request $request): bool =>
+            str_contains($request->url(), '/messages:send')
+            && data_get($request->data(), 'message.android.collapse_key') === 'empty-legs-event-uuid'
+            && data_get($request->data(), 'message.android.notification.tag') === null
+        );
+    }
+
+    private function privateKey(): string
+    {
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
+        self::assertNotFalse($key);
+        self::assertTrue(openssl_pkey_export($key, $privateKey));
+
+        return $privateKey;
+    }
+}

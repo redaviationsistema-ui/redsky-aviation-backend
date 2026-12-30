@@ -3,6 +3,7 @@
 namespace App\Http\Controladores;
 
 use App\Modelos\Aeropuerto;
+use App\Modelos\DispositivoUsuario;
 use App\Modelos\IdentityVerification;
 use App\Modelos\Proveedor;
 use App\Modelos\TokenApi;
@@ -825,11 +826,23 @@ class AutenticacionControlador extends ControladorBase
 
     public function logout(Request $request)
     {
+        $data = $request->validate([
+            'device_uuid' => ['nullable', 'string', 'max:128'],
+        ]);
         $plainToken = $request->bearerToken();
 
-        if ($plainToken) {
-            TokenApi::where('token', hash('sha256', $plainToken))->delete();
-        }
+        DB::transaction(function () use ($request, $data, $plainToken): void {
+            if (! empty($data['device_uuid'])) {
+                DispositivoUsuario::query()
+                    ->where('user_id', $request->user()->id)
+                    ->where('device_uuid', $data['device_uuid'])
+                    ->delete();
+            }
+
+            if ($plainToken) {
+                TokenApi::where('token', hash('sha256', $plainToken))->delete();
+            }
+        });
 
         return $this->ok(['message' => 'Sesion cerrada correctamente.'])
             ->withoutCookie($this->authCookieName(), '/', env('SESSION_DOMAIN'));

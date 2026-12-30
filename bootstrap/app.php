@@ -25,6 +25,7 @@ use App\Consola\Comandos\ProcesarEventosEmptyLegComando;
 use App\Consola\Comandos\ProcesarContratosAutomaticosEmptyLegComando;
 use App\Consola\Comandos\VerificarDocuSignTestEmptyLegComando;
 use App\Consola\Comandos\ReintentarDevolucionesEmptyLegComando;
+use App\Consola\Comandos\ProcesarNotificacionesCharterComando;
 use App\Http\Intermediarios\ApiResponsePrivacy;
 use App\Http\Intermediarios\AsegurarAccesoPremium;
 use App\Http\Intermediarios\AuditoriaIntermediario;
@@ -130,6 +131,7 @@ return Application::configure(basePath: dirname(__DIR__))
         PrepararEmptyLegsA1FixturesComando::class,
         ReintentarDevolucionesEmptyLegComando::class,
         ProcesarEventosEmptyLegComando::class,
+        ProcesarNotificacionesCharterComando::class,
         ProcesarContratosAutomaticosEmptyLegComando::class,
         VerificarDocuSignTestEmptyLegComando::class,
         DetectarRecordatoriosEmptyLegComando::class,

@@ -79,4 +79,33 @@ class UserDeviceApiTest extends TestCase
 
         $this->assertDatabaseHas('user_devices', ['push_token' => 'owner-token']);
     }
+
+    public function test_logout_revokes_only_the_current_users_selected_device(): void
+    {
+        $user = Usuario::factory()->create(['status' => 'active']);
+        $otherUser = Usuario::factory()->create(['status' => 'active']);
+        $token = TokenApi::issue($user, 'logout-device-test');
+
+        foreach ([
+            [$user, 'this-device', 'this-token'],
+            [$user, 'other-device', 'other-token'],
+            [$otherUser, 'other-account-device', 'other-account-token'],
+        ] as [$owner, $uuid, $pushToken]) {
+            \App\Modelos\DispositivoUsuario::query()->create([
+                'user_id' => $owner->id,
+                'device_uuid' => $uuid,
+                'push_token' => $pushToken,
+                'platform' => 'android',
+            ]);
+        }
+
+        $this->withToken($token)->postJson('/api/v1/auth/logout', [
+            'device_uuid' => 'this-device',
+        ])->assertOk();
+
+        $this->assertDatabaseMissing('user_devices', ['device_uuid' => 'this-device']);
+        $this->assertDatabaseHas('user_devices', ['device_uuid' => 'other-device']);
+        $this->assertDatabaseHas('user_devices', ['device_uuid' => 'other-account-device']);
+        $this->assertDatabaseMissing('api_tokens', ['token' => hash('sha256', $token)]);
+    }
 }

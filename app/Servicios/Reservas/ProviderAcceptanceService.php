@@ -32,6 +32,8 @@ class ProviderAcceptanceService
                         'aircraft_category' => $match->aircraft?->category, 'aircraft_capacity' => $match->aircraft?->capacity,
                     ],
                 ]);
+                app(\App\Servicios\Notificaciones\CharterProviderAcceptedOutbox::class)
+                    ->record($flight->fresh());
             }
             if (! $createOperation) return null;
             $operation = Operacion::create([

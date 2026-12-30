@@ -64,6 +64,7 @@ return [
 
     'firebase' => [
         'project_id' => env('FIREBASE_PROJECT_ID'),
+        'expected_project_id' => 'sky-group-aviation-d8324',
         'credentials' => env('FIREBASE_CREDENTIALS'),
         'connect_timeout' => (int) env('FIREBASE_CONNECT_TIMEOUT', 4),
         'timeout' => (int) env('FIREBASE_TIMEOUT', 8),

@@ -20,6 +20,7 @@ use App\Servicios\Aeronaves\AircraftBaseAirportResolver;
 use App\Servicios\Aeronaves\AircraftEligibilityService;
 use App\Servicios\Aeronaves\AircraftRepositioningService;
 use App\Servicios\Billing\BillingPlanServicio;
+use App\Servicios\Cotizaciones\QuotePreviewResultSorter;
 use App\Servicios\Pagos\PaymentFeeCalculationServicio;
 use App\Servicios\RedAviation\MatchingRedAviationServicio;
 use App\Servicios\RedAviation\FlightBriefService;
@@ -379,6 +380,7 @@ class ClienteControlador extends ControladorBase
             'requirements' => ['nullable', 'array'],
             'notes' => ['nullable', 'string'],
             'limit' => ['nullable', 'integer', 'min:1', 'max:24'],
+            'offset' => ['nullable', 'integer', 'min:0'],
         ]);
 
         $canonicalRoute = $this->flightRouteService->buildCanonicalRoute($data);
@@ -404,6 +406,7 @@ class ClienteControlador extends ControladorBase
         $passengers = (int) $data['passengers'];
         $tripType = $this->resolveQuoteTripType($data);
         $quotesLimit = (int) ($data['limit'] ?? self::DEFAULT_CLIENT_QUOTES_LIMIT);
+        $quotesOffset = (int) ($data['offset'] ?? 0);
 
         Log::info('Flight quote preview flow started', [
             'user_id' => $user?->id,
@@ -470,7 +473,6 @@ class ClienteControlador extends ControladorBase
                 [$originAirport->id, strtoupper((string) $originAirport->icao), strtoupper((string) $originAirport->iata)],
             )
             ->orderByRaw('coalesce(hourly_rate, 0) asc')
-            ->limit(max($quotesLimit * 8, 100))
             ->get();
         $loadCandidatesMs = round((microtime(true) - $loadCandidatesStartedAt) * 1000, 2);
 
@@ -519,15 +521,15 @@ class ClienteControlador extends ControladorBase
             false,
         );
         $availabilityQueryCount = (int) ($exactQuoteBuild['metrics']['availability_query_count'] ?? 0);
-        $quotes = $exactQuoteBuild['quotes']->sortBy([
-            fn (array $quote) => $quote['total'],
-            fn (array $quote) => $quote['aircraft_id'],
-        ])->take($quotesLimit)->values();
+        $quoteSorter = app(QuotePreviewResultSorter::class);
+        $exactQuotes = $quoteSorter->exact($exactQuoteBuild['quotes']);
+        $quotePage = $quoteSorter->page($exactQuotes, $quotesOffset, $quotesLimit);
+        $quotes = $quotePage['matches'];
 
         $selectedRadiusNm = null;
         $repositioningMs = 0.0;
         $nearbyPreparedCandidates = collect();
-        if ($quotes->isEmpty()) {
+        if ($exactQuotes->isEmpty()) {
             $repositioningStartedAt = microtime(true);
             $nearbyCandidates = $this->aircraftRepositioningService->nearbyCandidateContexts(
                 $candidateAircraft->reject(fn (Aeronave $aircraft) => $this->aircraftIsBasedAtOrigin($aircraft, $originAirport))->values(),
@@ -585,14 +587,11 @@ class ClienteControlador extends ControladorBase
                     true,
                     $radiusNm,
                 );
-                $radiusQuotes = $radiusQuoteBuild['quotes']->sortBy([
-                    fn (array $quote) => (float) data_get($quote, 'repositioning.distance_nm', INF),
-                    fn (array $quote) => $quote['total'],
-                    fn (array $quote) => $quote['aircraft_id'],
-                ])->take($quotesLimit)->values();
+                $allRadiusQuotes = $quoteSorter->repositioned($radiusQuoteBuild['quotes']);
 
-                if ($radiusQuotes->isNotEmpty()) {
-                    $quotes = $radiusQuotes;
+                if ($allRadiusQuotes->isNotEmpty()) {
+                    $quotePage = $quoteSorter->page($allRadiusQuotes, $quotesOffset, $quotesLimit);
+                    $quotes = $quotePage['matches'];
                     $selectedRadiusNm = $radiusNm;
                     break;
                 }
@@ -675,6 +674,7 @@ class ClienteControlador extends ControladorBase
             'legs' => $legs,
             'matches' => $quotes,
             'options' => $quotes,
+            'pagination' => $quotePage['pagination'],
             'access' => $user?->accessStatus(),
         ]);
     }
