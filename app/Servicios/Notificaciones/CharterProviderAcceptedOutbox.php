@@ -24,8 +24,6 @@ class CharterProviderAcceptedOutbox
         $transitionUuid = (string) Str::uuid();
         $requestId = (int) $flight->id;
         $recipientId = (int) $client->id;
-        $origin = trim((string) $flight->origin) ?: 'origen por confirmar';
-        $destination = trim((string) $flight->destination) ?: 'destino por confirmar';
         $pushEnabled = config('charter_notifications.enabled', false)
             && config('charter_notifications.push_enabled', false);
         $disabledReason = ! config('charter_notifications.enabled', false)
@@ -41,7 +39,7 @@ class CharterProviderAcceptedOutbox
             'idempotency_key' => "charter:provider_accepted:request:{$requestId}:transition:{$transitionUuid}:user:{$recipientId}",
             'payload' => [
                 'title' => '¡Tu solicitud de vuelo ha sido aceptada!',
-                'body' => "El proveedor ha aceptado tu vuelo {$origin} - {$destination}. Consulta los detalles para continuar con tu reservación.",
+                'body' => 'Un operador ha aceptado tu solicitud Charter. Consulta los detalles de tu vuelo en la aplicación.',
                 'domain' => 'charter',
                 'event' => 'charter.provider_accepted',
                 'event_uuid' => $transitionUuid,
