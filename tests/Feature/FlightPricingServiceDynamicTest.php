@@ -104,6 +104,36 @@ class FlightPricingServiceDynamicTest extends TestCase
         $this->assertFalse($pricing['legs'][0]['airport_adjustment_classification']['pending_validation']);
     }
 
+    public function test_unverified_exclude_policy_is_reversible_and_does_not_suppress_independent_adjustments(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        config()->set('vuelos.airport_adjustment_classification', [
+            'unverified_policy' => 'exclude',
+            'aircraft_ids' => [],
+            'performance_profile_ids' => [],
+            'models' => [],
+            'categories' => [],
+            'airports' => ['MMTO' => 'independent'],
+        ]);
+
+        $pricing = app(FlightPricingService::class)->calculateForAircraft(
+            $this->makePiperM500AuditAircraft(),
+            $this->piperOneWayRoute(),
+            self::DEFAULT_PRICING_OPTIONS,
+        );
+
+        $this->assertEqualsWithDelta(55.12879668049793, (float) $pricing['legs'][0]['raw_operational_minutes'], 0.0000000001);
+        $this->assertSame(5.0, (float) $pricing['legs'][0]['origin_airport_adjustment_minutes_applied']);
+        $this->assertSame(0.0, (float) $pricing['legs'][0]['destination_airport_adjustment_minutes_applied']);
+        $this->assertSame('exclude', $pricing['legs'][0]['airport_adjustment_classification']['unverified_policy']);
+        $this->assertTrue($pricing['legs'][0]['airport_adjustment_classification']['pending_validation']);
+        $this->assertEqualsWithDelta(
+            (float) $pricing['legs'][0]['flight_phase_minutes'] + (float) $pricing['legs'][0]['additional_operational_minutes'],
+            (float) $pricing['legs'][0]['raw_operational_minutes'],
+            0.0000000001,
+        );
+    }
+
     public function test_airport_adjustment_classification_precedence_uses_most_specific_aircraft_scope(): void
     {
         $this->setFlightTimeConfig(true, 'operational');

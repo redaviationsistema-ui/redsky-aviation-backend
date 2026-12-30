@@ -103,17 +103,22 @@ final class DynamicFlightDurationService
         $destinationAirportAdjustmentMinutes = max((float) ($destination->climb_descent_adjustment_minutes ?? 0.0), 0.0);
         $originAdjustmentClassification = $this->resolveAirportAdjustmentClassification($aircraft, $profile, $origin);
         $destinationAdjustmentClassification = $this->resolveAirportAdjustmentClassification($aircraft, $profile, $destination);
+        $unverifiedAdjustmentPolicy = $this->resolveUnverifiedAirportAdjustmentPolicy();
         $airportAdjustmentMinutes = $originAirportAdjustmentMinutes + $destinationAirportAdjustmentMinutes;
         $appliedOriginAirportAdjustmentMinutes = $this->appliedAirportAdjustmentMinutes(
             $originAirportAdjustmentMinutes,
             $originAdjustmentClassification['status'],
+            $unverifiedAdjustmentPolicy,
         );
         $appliedDestinationAirportAdjustmentMinutes = $this->appliedAirportAdjustmentMinutes(
             $destinationAirportAdjustmentMinutes,
             $destinationAdjustmentClassification['status'],
+            $unverifiedAdjustmentPolicy,
         );
         $appliedAirportAdjustmentMinutes = $appliedOriginAirportAdjustmentMinutes
             + $appliedDestinationAirportAdjustmentMinutes;
+        $flightPhaseMinutes = $baseFlightMinutes + $appliedClimbMinutes + $appliedDescentMinutes;
+        $additionalOperationalMinutes = $appliedAirportAdjustmentMinutes;
         $operationalMarginMinutes = $appliedClimbMinutes + $appliedDescentMinutes + $appliedAirportAdjustmentMinutes;
         $operationalMinutesRaw = $baseFlightMinutes + $operationalMarginMinutes;
         $roundedMinutes = $operationalMinutesRaw;
@@ -145,6 +150,10 @@ final class DynamicFlightDurationService
             'direct_minutes' => $directMinutes,
             'base_flight_minutes' => $baseFlightMinutes,
             'base_flight_hours' => $baseFlightMinutes / 60,
+            'flight_phase_minutes' => $flightPhaseMinutes,
+            'flight_phase_hours' => $flightPhaseMinutes / 60,
+            'additional_operational_minutes' => $additionalOperationalMinutes,
+            'additional_operational_hours' => $additionalOperationalMinutes / 60,
             'climb_descent_minutes' => $climbDescentMinutes,
             'climb_descent_hours' => $climbDescentMinutes / 60,
             'reserve_hours' => 0.0,
@@ -207,6 +216,7 @@ final class DynamicFlightDurationService
             'airport_adjustment_classification' => [
                 'origin' => $originAdjustmentClassification,
                 'destination' => $destinationAdjustmentClassification,
+                'unverified_policy' => $unverifiedAdjustmentPolicy,
                 'pending_validation' => $originAdjustmentClassification['status'] === 'unverified'
                     || $destinationAdjustmentClassification['status'] === 'unverified',
             ],
@@ -463,9 +473,29 @@ final class DynamicFlightDurationService
         return mb_strtolower(trim(preg_replace('/\s+/', ' ', $value) ?? $value));
     }
 
-    private function appliedAirportAdjustmentMinutes(float $minutes, string $status): float
+    private function appliedAirportAdjustmentMinutes(float $minutes, string $status, string $unverifiedPolicy): float
     {
-        return $status === 'included_in_performance' ? 0.0 : $minutes;
+        if ($status === 'included_in_performance') {
+            return 0.0;
+        }
+
+        if ($status === 'unverified' && $unverifiedPolicy === 'exclude') {
+            return 0.0;
+        }
+
+        return $minutes;
+    }
+
+    private function resolveUnverifiedAirportAdjustmentPolicy(): string
+    {
+        $policy = strtolower(trim((string) config(
+            'vuelos.airport_adjustment_classification.unverified_policy',
+            'preserve_legacy',
+        )));
+
+        return in_array($policy, ['preserve_legacy', 'exclude'], true)
+            ? $policy
+            : 'preserve_legacy';
     }
 
     private function resolveProfile(Aeronave $aircraft): array

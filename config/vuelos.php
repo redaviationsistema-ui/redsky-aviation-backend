@@ -99,10 +99,12 @@ return [
      * by airport ICAO (or IATA when ICAO is unavailable). More specific
      * aircraft/profile scopes win over broader scopes in this order:
      * aircraft_ids > performance_profile_ids > models > categories > airports.
-     * Empty maps deliberately preserve the legacy behavior: unclassified
-     * airport adjustments remain applied and are marked unverified.
+     * `preserve_legacy` retains the current calculation while marking an
+     * unverified adjustment for review. `exclude` omits only unverified
+     * adjustments. The default keeps existing production results unchanged.
      */
     'airport_adjustment_classification' => [
+        'unverified_policy' => 'preserve_legacy',
         'aircraft_ids' => [],
         'performance_profile_ids' => [],
         'models' => [],
