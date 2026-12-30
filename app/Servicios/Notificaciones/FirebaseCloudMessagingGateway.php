@@ -5,6 +5,7 @@ namespace App\Servicios\Notificaciones;
 use App\Modelos\DispositivoUsuario;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 class FirebaseCloudMessagingGateway
@@ -71,12 +72,29 @@ class FirebaseCloudMessagingGateway
             return;
         }
 
-        if (in_array((string) data_get($response->json(), 'error.status'), ['UNREGISTERED'], true)) {
+        $errorStatus = $this->safeFirebaseErrorField(data_get($response->json(), 'error.status'));
+        $errorCode = $this->safeFirebaseErrorField(data_get($response->json(), 'error.details.0.errorCode'));
+        if (in_array($errorStatus, ['UNREGISTERED'], true)) {
             $device->forceFill(['push_token' => null])->save();
             throw new RuntimeException('fcm_token_invalid');
         }
 
-        throw new RuntimeException('fcm_delivery_failed_'.$response->status());
+        // Keep only Firebase's machine-readable labels. The response message and
+        // request body can contain token or credential material and are omitted.
+        Log::warning('firebase.fcm_request_rejected', [
+            'http_status' => $response->status(),
+            'firebase_status' => $errorStatus,
+            'firebase_error_code' => $errorCode,
+            'platform' => (string) $device->platform,
+            'event' => $isCharter ? (string) ($data['event'] ?? 'charter') : 'other',
+        ]);
+
+        throw new RuntimeException(implode('_', array_filter([
+            'fcm_delivery_failed',
+            (string) $response->status(),
+            strtolower($errorStatus),
+            strtolower($errorCode),
+        ])));
     }
 
     private function serviceAccountCredentials(): array
@@ -137,5 +155,15 @@ class FirebaseCloudMessagingGateway
     private function base64Url(string $value): string
     {
         return rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
+    }
+
+    private function safeFirebaseErrorField(mixed $value): string
+    {
+        if (! is_string($value)) {
+            return '';
+        }
+
+        $value = strtolower(trim($value));
+        return preg_match('/^[a-z0-9_-]{1,64}$/', $value) === 1 ? $value : '';
     }
 }

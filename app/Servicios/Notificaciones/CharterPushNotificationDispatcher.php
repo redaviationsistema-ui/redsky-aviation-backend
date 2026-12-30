@@ -290,7 +290,7 @@ class CharterPushNotificationDispatcher
 
         $maxAttempts = max(1, (int) config('charter_notifications.max_attempts', 6));
         $statusCode = null;
-        if (preg_match('/^fcm_delivery_failed_(\d{3})$/', $message, $matches)) {
+        if (preg_match('/^fcm_delivery_failed_(\d{3})(?:_[a-z0-9_-]+)*$/', $message, $matches)) {
             $statusCode = (int) $matches[1];
         }
         $permanent = in_array($message, [
@@ -380,8 +380,8 @@ class CharterPushNotificationDispatcher
 
     private function safeErrorCode(string $message): string
     {
-        if (preg_match('/^fcm_delivery_failed_(\d{3})$/', $message, $matches)) {
-            return 'fcm_http_'.$matches[1];
+        if (preg_match('/^fcm_delivery_failed_(\d{3})(?:_([a-z0-9_-]+))?(?:_([a-z0-9_-]+))?$/', $message, $matches)) {
+            return implode('_', array_filter(['fcm_http_'.$matches[1], $matches[2] ?? '', $matches[3] ?? '']));
         }
 
         return match ($message) {

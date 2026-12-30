@@ -142,6 +142,44 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
         );
     }
 
+    public function test_fcm_rejection_keeps_only_sanitized_error_labels_for_diagnosis(): void
+    {
+        config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.credentials', json_encode([
+            'type' => 'service_account',
+            'project_id' => 'sky-group-aviation-d8324',
+            'client_email' => 'fcm-test@example.test',
+            'private_key' => $this->privateKey(),
+        ], JSON_THROW_ON_ERROR));
+        Cache::flush();
+        Http::fake([
+            'https://oauth2.googleapis.com/token' => Http::response([
+                'access_token' => 'fake-access-token', 'expires_in' => 3600,
+            ]),
+            'https://fcm.googleapis.com/v1/projects/*/messages:send' => Http::response([
+                'error' => [
+                    'status' => 'INVALID_ARGUMENT',
+                    'message' => 'Sensitive detail containing a device token',
+                    'details' => [['errorCode' => 'INVALID_ARGUMENT']],
+                ],
+            ], 400),
+        ]);
+
+        try {
+            app(FirebaseCloudMessagingGateway::class)->send(
+                new DispositivoUsuario(['push_token' => 'never-log-this-token', 'platform' => 'ios']),
+                ['title' => 'Test', 'message' => 'Test'],
+                ['domain' => 'charter', 'event' => 'charter.provider_accepted'],
+            );
+            self::fail('Expected FCM to reject the request.');
+        } catch (RuntimeException $error) {
+            self::assertSame('fcm_delivery_failed_400_invalid_argument_invalid_argument', $error->getMessage());
+            self::assertStringNotContainsString('never-log-this-token', $error->getMessage());
+            self::assertStringNotContainsString('Sensitive detail', $error->getMessage());
+        }
+    }
+
     private function privateKey(): string
     {
         $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
