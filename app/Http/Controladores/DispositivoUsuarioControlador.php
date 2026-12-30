@@ -4,6 +4,7 @@ namespace App\Http\Controladores;
 
 use App\Modelos\DispositivoUsuario;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 
 class DispositivoUsuarioControlador extends ControladorBase
@@ -15,6 +16,12 @@ class DispositivoUsuarioControlador extends ControladorBase
             ['device_uuid' => $data['device_uuid']],
             $data + ['user_id' => $request->user()->id, 'last_seen_at' => now()],
         );
+        Log::info('push.device_registered', [
+            'user_id' => (int) $request->user()->id,
+            'platform' => (string) $device->platform,
+            'has_push_token' => filled($device->push_token),
+            'result' => $device->wasRecentlyCreated ? 'created' : 'updated',
+        ]);
 
         return $this->ok(['device' => $device], $device->wasRecentlyCreated ? 201 : 200);
     }

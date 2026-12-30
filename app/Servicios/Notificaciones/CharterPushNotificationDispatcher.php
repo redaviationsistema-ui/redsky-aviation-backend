@@ -7,6 +7,7 @@ use App\Modelos\CharterNotificationOutboxEvent;
 use App\Modelos\DispositivoUsuario;
 use App\Modelos\Usuario;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class CharterPushNotificationDispatcher
@@ -67,6 +68,13 @@ class CharterPushNotificationDispatcher
                     'processed_at' => now(),
                     'last_error_code' => 'max_attempts_reached',
                 ])->save();
+                Log::warning('charter.push.event_failed', [
+                    'flight_request_id' => (int) $event->flight_request_id,
+                    'outbox_event_id' => (int) $event->id,
+                    'event_uuid' => (string) $event->event_uuid,
+                    'error_code' => 'max_attempts_reached',
+                    'attempts' => (int) $event->attempts,
+                ]);
 
                 return null;
             }
@@ -89,17 +97,35 @@ class CharterPushNotificationDispatcher
                 ? 'charter_notifications_disabled'
                 : 'charter_push_disabled';
             $this->finishEvent($event, 'skipped', $reason);
+            Log::notice('charter.push.event_skipped', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'reason' => $reason,
+            ]);
 
             return 'skipped';
         }
         if (! $event->recipient_user_id || $event->recipient_user_id < 1) {
             $this->finishEvent($event, 'failed', 'recipient_unavailable');
+            Log::warning('charter.push.event_failed', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'error_code' => 'recipient_unavailable',
+            ]);
 
             return 'failed';
         }
         $recipient = Usuario::query()->select(['id', 'role'])->find($event->recipient_user_id);
         if (! $recipient || ! in_array(strtolower((string) $recipient->role), ['client', 'cliente'], true)) {
             $this->finishEvent($event, 'failed', 'recipient_not_client');
+            Log::warning('charter.push.event_failed', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'error_code' => 'recipient_not_client',
+            ]);
 
             return 'failed';
         }
@@ -112,8 +138,23 @@ class CharterPushNotificationDispatcher
             ->orderBy('id')
             ->get();
 
+        Log::info('charter.push.dispatch_started', [
+            'flight_request_id' => (int) $event->flight_request_id,
+            'outbox_event_id' => (int) $event->id,
+            'event_uuid' => (string) $event->event_uuid,
+            'eligible_device_count' => $devices->count(),
+        ]);
+
         if ($devices->isEmpty()) {
             $this->retryEventOrFail($event, 'no_active_devices');
+            Log::warning('charter.push.dispatch_deferred', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'reason' => 'no_active_devices',
+                'eligible_device_count' => 0,
+                'result' => (string) $event->fresh()->status,
+            ]);
 
             return $event->fresh()->status;
         }
@@ -180,6 +221,13 @@ class CharterPushNotificationDispatcher
                 'available_at' => null,
                 'last_error_code' => 'device_revoked_or_reassigned',
             ])->save();
+            Log::notice('charter.push.delivery_skipped', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'delivery_id' => (int) $claimed->id,
+                'reason' => 'device_revoked_or_reassigned',
+            ]);
 
             return;
         }
@@ -201,12 +249,25 @@ class CharterPushNotificationDispatcher
                 'available_at' => null,
                 'last_error_code' => null,
             ])->save();
+            Log::info('charter.push.delivery_sent', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'delivery_id' => (int) $claimed->id,
+                'device_uuid' => (string) $claimed->device_uuid,
+                'platform' => (string) $device->platform,
+                'result' => 'accepted_by_fcm',
+            ]);
         } catch (Throwable $error) {
-            $this->recordDeliveryFailure($claimed, $error);
+            $this->recordDeliveryFailure($event, $claimed, $error);
         }
     }
 
-    private function recordDeliveryFailure(CharterNotificationDelivery $delivery, Throwable $error): void
+    private function recordDeliveryFailure(
+        CharterNotificationOutboxEvent $event,
+        CharterNotificationDelivery $delivery,
+        Throwable $error
+    ): void
     {
         $message = $error->getMessage();
         if ($message === 'fcm_token_invalid') {
@@ -215,6 +276,14 @@ class CharterPushNotificationDispatcher
                 'available_at' => null,
                 'last_error_code' => 'invalid_token',
             ])->save();
+            Log::warning('charter.push.delivery_skipped', [
+                'flight_request_id' => (int) $event->flight_request_id,
+                'outbox_event_id' => (int) $event->id,
+                'event_uuid' => (string) $event->event_uuid,
+                'delivery_id' => (int) $delivery->id,
+                'error_code' => 'invalid_token',
+                'result' => 'token_revoked',
+            ]);
 
             return;
         }
@@ -242,6 +311,16 @@ class CharterPushNotificationDispatcher
             'available_at' => $retry ? now()->addSeconds($delay) : null,
             'last_error_code' => $this->safeErrorCode($message),
         ])->save();
+        Log::warning('charter.push.delivery_failed', [
+            'flight_request_id' => (int) $event->flight_request_id,
+            'outbox_event_id' => (int) $event->id,
+            'event_uuid' => (string) $event->event_uuid,
+            'delivery_id' => (int) $delivery->id,
+            'error_code' => $this->safeErrorCode($message),
+            'exception_class' => get_class($error),
+            'attempt' => $attempt,
+            'result' => $retry ? 'retry_scheduled' : 'failed',
+        ]);
     }
 
     private function reconcileEvent(CharterNotificationOutboxEvent $event): string
@@ -307,11 +386,13 @@ class CharterPushNotificationDispatcher
 
         return match ($message) {
             'firebase_oauth_failed' => 'firebase_oauth_failed',
+            'firebase_delivery_disabled_in_financial_demo' => 'firebase_delivery_disabled_in_financial_demo',
             'firebase_credentials_unavailable' => 'firebase_credentials_unavailable',
             'firebase_credentials_invalid' => 'firebase_credentials_invalid',
             'firebase_credentials_project_mismatch' => 'firebase_credentials_project_mismatch',
             'firebase_project_mismatch' => 'firebase_project_mismatch',
             'firebase_not_configured' => 'firebase_not_configured',
+            'fcm_token_invalid' => 'invalid_token',
             default => 'firebase_delivery_error',
         };
     }

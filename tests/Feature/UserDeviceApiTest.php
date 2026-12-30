@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Log;
+use Mockery;
 use Tests\TestCase;
 
 class UserDeviceApiTest extends TestCase
@@ -13,6 +15,7 @@ class UserDeviceApiTest extends TestCase
 
     public function test_authenticated_user_can_register_update_and_revoke_device(): void
     {
+        Log::spy();
         $user = Usuario::factory()->create(['status' => 'active']);
         $token = TokenApi::issue($user, 'device-test');
 
@@ -22,6 +25,15 @@ class UserDeviceApiTest extends TestCase
             'platform' => 'android',
             'app_version' => '1.0.0',
         ])->assertCreated()->assertJsonPath('device.device_uuid', 'device-a');
+        Log::shouldHaveReceived('info')->with(
+            'push.device_registered',
+            Mockery::on(fn (array $context): bool =>
+                $context['user_id'] === $user->id
+                && $context['platform'] === 'android'
+                && $context['has_push_token'] === true
+                && ! array_key_exists('push_token', $context)
+            ),
+        )->once();
 
         $this->withToken($token)->putJson('/api/v1/auth/devices/device-a', [
             'push_token' => 'token-b',

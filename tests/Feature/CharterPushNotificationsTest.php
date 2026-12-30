@@ -16,6 +16,7 @@ use App\Servicios\Reservas\ProviderAcceptanceService;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Mockery;
 use RuntimeException;
 use Tests\TestCase;
@@ -66,6 +67,7 @@ class CharterPushNotificationsTest extends TestCase
 
     public function test_acceptance_records_one_client_outbox_event_and_repeat_does_not_duplicate_it(): void
     {
+        Log::spy();
         [$flight, , $providerUser, $client] = $this->context();
         $this->withToken(TokenApi::issue($providerUser, 'test'))
             ->postJson('/api/v1/proveedor/solicitudes/'.$flight->id.'/aceptar')
@@ -79,8 +81,20 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame($client->id, $event->recipient_user_id);
         $this->assertSame($flight->id, $event->flight_request_id);
         $this->assertSame('charter.provider_accepted', $event->event_type);
-        $this->assertSame('Un operador ha aceptado tu solicitud Charter. Consulta los detalles de tu vuelo en la aplicación.', $event->payload['body']);
+        $this->assertSame('El proveedor ha confirmado la disponibilidad de tu vuelo. Ingresa a la aplicación para continuar con el contrato.', $event->payload['body']);
         $this->assertSame((string) $flight->id, $event->payload['flight_request_id']);
+        Log::shouldHaveReceived('info')->with(
+            'charter.provider_accepted.transition_committed',
+            Mockery::on(fn (array $context): bool =>
+                $context['flight_request_id'] === $flight->id
+                && $context['provider_match_status_before'] === 'pending'
+                && $context['provider_match_status_after'] === 'accepted'
+                && $context['outbox_created'] === true
+                && $context['outbox_event_id'] === $event->id
+                && $context['event_uuid'] === $event->event_uuid
+                && ! array_key_exists('push_token', $context)
+            ),
+        )->once();
     }
 
     public function test_rejected_match_cannot_create_an_acceptance_event_and_detail_endpoint_checks_owner(): void
@@ -105,6 +119,7 @@ class CharterPushNotificationsTest extends TestCase
 
     public function test_fcm_is_sent_only_to_current_devices_owned_by_the_request_client(): void
     {
+        Log::spy();
         config()->set('charter_notifications.enabled', true);
         config()->set('charter_notifications.push_enabled', true);
         [$flight, , $providerUser, $client] = $this->context();
@@ -149,6 +164,21 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame((string) $flight->id, $sentTo[0][3]['flight_request_id']);
         $this->assertSame('sent', CharterNotificationOutboxEvent::query()->sole()->status);
         $this->assertDatabaseCount('charter_notification_deliveries', 2);
+        Log::shouldHaveReceived('info')->with(
+            'charter.push.dispatch_started',
+            Mockery::on(fn (array $context): bool =>
+                $context['flight_request_id'] === $flight->id
+                && $context['eligible_device_count'] === 2
+            ),
+        )->once();
+        Log::shouldHaveReceived('info')->with(
+            'charter.push.delivery_sent',
+            Mockery::on(fn (array $context): bool =>
+                $context['flight_request_id'] === $flight->id
+                && $context['result'] === 'accepted_by_fcm'
+                && ! array_key_exists('push_token', $context)
+            ),
+        )->twice();
     }
 
     public function test_rollback_removes_the_event_and_disabled_flags_never_call_fcm(): void
@@ -179,6 +209,7 @@ class CharterPushNotificationsTest extends TestCase
 
     public function test_transient_fcm_failure_is_bounded_and_does_not_change_acceptance(): void
     {
+        Log::spy();
         config()->set('charter_notifications.enabled', true);
         config()->set('charter_notifications.push_enabled', true);
         [$flight, , $providerUser, $client] = $this->context();
@@ -202,6 +233,15 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame('pending', $delivery->status);
         $this->assertSame('firebase_oauth_failed', $delivery->last_error_code);
         $this->assertStringNotContainsString('fake-retry-token', json_encode($delivery->toArray()));
+        Log::shouldHaveReceived('warning')->with(
+            'charter.push.delivery_failed',
+            Mockery::on(fn (array $context): bool =>
+                $context['flight_request_id'] === $flight->id
+                && $context['error_code'] === 'firebase_oauth_failed'
+                && $context['result'] === 'retry_scheduled'
+                && ! array_key_exists('push_token', $context)
+            ),
+        )->once();
     }
 
     public function test_transient_delivery_retries_stop_at_the_configured_limit(): void
