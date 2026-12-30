@@ -170,12 +170,16 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $this->app->instance(DocuSignServicio::class, $docuSign);
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->once()->andReturn('contracts/retry.pdf');
-        $pdf->shouldReceive('rutaAbsoluta')->andReturn('/tmp/nonexistent-retry.pdf');
+        $pdf->shouldReceive('rutaAbsolutaContratoReserva')->andReturn('/tmp/nonexistent-retry.pdf');
         $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
         $this->app->instance(ContratoPdfServicio::class, $pdf);
 
         $path = '/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign';
-        $this->withHeader('Authorization', 'Bearer '.$context['token'])->postJson($path)->assertStatus(422);
+        $response = $this->withHeader('Authorization', 'Bearer '.$context['token'])->postJson($path)->assertStatus(422);
+        $response->assertJsonPath('code', 'CHARTER_DOCUSIGN_SIGNING_FAILED')
+            ->assertJsonPath('message', 'No fue posible preparar la firma del contrato. Intenta nuevamente o contacta a soporte.')
+            ->assertJsonMissingPath('docusign_debug')
+            ->assertDontSee('Recipient view unavailable');
         $this->assertSame('env-view-retry', $context['contract']->fresh()->docusign_envelope_id);
         $this->withHeader('Authorization', 'Bearer '.$context['token'])->postJson($path)
             ->assertOk()->assertJsonPath('envelope_id', 'env-view-retry');
@@ -199,7 +203,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
 
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->andReturn('contracts/reservations/fake-lifecycle.pdf');
-        $pdf->shouldReceive('rutaAbsoluta')->andReturn('/tmp/uberaviones-nonexistent-fake.pdf');
+        $pdf->shouldReceive('rutaAbsolutaContratoReserva')->andReturn('/tmp/uberaviones-nonexistent-fake.pdf');
         $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
         $this->app->instance(ContratoPdfServicio::class, $pdf);
     }

@@ -193,7 +193,7 @@ class ClientPaymentSecurityTest extends TestCase
         $docuSign->shouldReceive('crearRecipientView')->twice()->andReturn('https://example.test/sign');
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->never();
-        $pdf->shouldReceive('rutaAbsoluta')->never();
+        $pdf->shouldReceive('rutaAbsolutaContratoReserva')->never();
         $this->app->instance(DocuSignServicio::class, $docuSign);
         $this->app->instance(ContratoPdfServicio::class, $pdf);
 

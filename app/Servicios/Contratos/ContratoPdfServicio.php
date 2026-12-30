@@ -121,12 +121,52 @@ class ContratoPdfServicio
             try {
                 return $disk->path($relativePath);
             } catch (\Throwable) {
-                // Remote disks need a short lived local copy for the DocuSign SDK.
+                // Remote disks need a short lived local copy for the SDK.
             }
         }
 
         $temporaryPath = tempnam(sys_get_temp_dir(), 'charter-contract-');
         if ($temporaryPath === false || file_put_contents($temporaryPath, $disk->get($relativePath), LOCK_EX) === false) {
+            if ($temporaryPath !== false) @unlink($temporaryPath);
+            throw new \RuntimeException('No fue posible preparar temporalmente el PDF privado para DocuSign.');
+        }
+        $this->temporaryCopies[$temporaryPath] = true;
+        return $temporaryPath;
+    }
+
+    /** Charter must materialize S3 objects because the DocuSign SDK reads a local filename. */
+    public function rutaAbsolutaContratoReserva(string $relativePath): string
+    {
+        $diskName = $this->diskForExistingPath($relativePath);
+        $disk = Storage::disk($diskName);
+        $diskConfig = config('filesystems.disks.'.$diskName, []);
+        $isRemoteDisk = ($diskConfig['storage_driver'] ?? $diskConfig['driver'] ?? null) === 's3';
+
+        // S3 adapters expose path(), but that path is only a key-shaped string,
+        // not a local file that DocuSign's SDK can read.
+        if (! $isRemoteDisk && method_exists($disk, 'path')) {
+            try {
+                $localPath = $disk->path($relativePath);
+                if (is_file($localPath) && is_readable($localPath)) {
+                    $contents = file_get_contents($localPath);
+                    if (is_string($contents) && str_starts_with($contents, '%PDF-')) {
+                        return $localPath;
+                    }
+                }
+                throw new \RuntimeException('El documento Charter no es un PDF local legible.');
+            } catch (\Throwable) {
+                throw new \RuntimeException('El documento Charter no está disponible como PDF local legible.');
+            }
+        }
+
+        $contents = $disk->get($relativePath);
+        if (! is_string($contents) || $contents === '' || ! str_starts_with($contents, '%PDF-')) {
+            throw new \RuntimeException('El documento Charter no contiene un PDF válido.');
+        }
+
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'charter-contract-');
+        if ($temporaryPath === false || file_put_contents($temporaryPath, $contents, LOCK_EX) !== strlen($contents)
+            || ! is_file($temporaryPath) || ! is_readable($temporaryPath)) {
             if ($temporaryPath !== false) @unlink($temporaryPath);
             throw new \RuntimeException('No fue posible preparar temporalmente el PDF privado para DocuSign.');
         }

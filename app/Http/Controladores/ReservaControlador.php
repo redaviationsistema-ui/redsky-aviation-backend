@@ -1131,7 +1131,7 @@ class ReservaControlador extends ControladorBase
                     )
             );
 
-        $pdfAbsolutePath = $contratoPdfServicio->rutaAbsoluta($pdfRelativePath);
+        $pdfAbsolutePath = $contratoPdfServicio->rutaAbsolutaContratoReserva($pdfRelativePath);
         try {
             $pdfSizeBytes = is_file($pdfAbsolutePath) ? filesize($pdfAbsolutePath) : null;
             $pdfContainsSignatureAnchor = is_file($pdfAbsolutePath)
@@ -1259,7 +1259,7 @@ class ReservaControlador extends ControladorBase
                 ];
             } else {
                 // This network request runs after the SQL transaction has committed.
-                $pdfForEnvelope = $contratoPdfServicio->rutaAbsoluta((string) $creation['pdf_path']);
+                $pdfForEnvelope = $contratoPdfServicio->rutaAbsolutaContratoReserva((string) $creation['pdf_path']);
                 try {
                     $envelopeId = $docuSignServicio->crearEnvelopeParaFirmaEmbebida(
                         $pdfForEnvelope,
@@ -1299,13 +1299,21 @@ class ReservaControlador extends ControladorBase
                 ];
             }
         } catch (Throwable $exception) {
+            $correlationId = (string) Str::uuid();
+            Log::error('Fallo el flujo de firma del contrato Charter.', [
+                'correlation_id' => $correlationId,
+                'reservation_id' => $reservation->id,
+                'contract_id' => $contract->id,
+                'operation' => 'charter_docusign_signing',
+                'exception' => get_class($exception),
+            ]);
             try {
                 DB::transaction(function () use ($reservation, $contract, $exception): void {
                     Reserva::query()->whereKey($reservation->id)->lockForUpdate()->first();
                     $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->first();
                     if (! $locked || strtolower((string) $locked->docusign_status) !== 'creating') return;
                     $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
-                    $terms['docusign']['envelope_creation_error'] = mb_substr($exception->getMessage(), 0, 200);
+                    $terms['docusign']['envelope_creation_error'] = get_class($exception);
                     $locked->forceFill(['terms_snapshot' => $terms])->save();
                 }, 3);
             } catch (Throwable $auditException) {
@@ -1315,16 +1323,9 @@ class ReservaControlador extends ControladorBase
             }
             return response()->json([
                 'success' => false,
-                'message' => $exception->getMessage(),
-                'docusign_debug' => array_merge(
-                    $docuSignServicio->configurationDiagnostics(),
-                    $docusignDebug,
-                    [
-                        'runtime_error' => $docuSignServicio->runtimeDiagnosticsFromException(
-                            $exception->getPrevious() instanceof Throwable ? $exception->getPrevious() : $exception
-                        ),
-                    ]
-                ),
+                'code' => 'CHARTER_DOCUSIGN_SIGNING_FAILED',
+                'message' => 'No fue posible preparar la firma del contrato. Intenta nuevamente o contacta a soporte.',
+                'correlation_id' => $correlationId,
             ], 422);
         }
         $contract = $signing['contract'];

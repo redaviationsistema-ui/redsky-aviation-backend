@@ -23,7 +23,7 @@ class CharterPrivateStorageTest extends TestCase
         Storage::disk('charter_private')->assertExists($secondPath);
         self::assertNotSame($path, $secondPath);
         self::assertSame('%PDF-charter-private', Storage::disk('charter_private')->get($path));
-        self::assertSame('%PDF-charter-private', file_get_contents(app(ContratoPdfServicio::class)->rutaAbsoluta($path)));
+        self::assertSame('%PDF-charter-private', file_get_contents(app(ContratoPdfServicio::class)->rutaAbsolutaContratoReserva($path)));
         self::assertStringNotContainsString('public', $path);
     }
 
@@ -35,7 +35,7 @@ class CharterPrivateStorageTest extends TestCase
         $service = app(ContratoPdfServicio::class);
 
         self::assertSame('local', $service->diskForExistingPath('contracts/reservations/44/legacy.pdf'));
-        self::assertSame('%PDF-legacy-local', file_get_contents($service->rutaAbsoluta('contracts/reservations/44/legacy.pdf')));
+        self::assertSame('%PDF-legacy-local', file_get_contents($service->rutaAbsolutaContratoReserva('contracts/reservations/44/legacy.pdf')));
         Storage::disk('local')->assertExists('contracts/reservations/44/legacy.pdf');
     }
 
@@ -52,16 +52,31 @@ class CharterPrivateStorageTest extends TestCase
 
     public function test_remote_private_pdf_is_materialized_temporarily_for_docusign_and_removed(): void
     {
+        config(['filesystems.disks.charter_private.storage_driver' => 's3']);
         $disk = \Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
         $disk->shouldReceive('exists')->once()->with('contracts/reservations/43/signed.pdf')->andReturnTrue();
-        $disk->shouldReceive('path')->once()->with('contracts/reservations/43/signed.pdf')->andThrow(new RuntimeException('Remote adapter has no local path.'));
+        $disk->shouldReceive('path')->never();
         $disk->shouldReceive('get')->once()->with('contracts/reservations/43/signed.pdf')->andReturn('%PDF-from-private-object-store');
         Storage::shouldReceive('disk')->with('charter_private')->andReturn($disk);
 
         $service = app(ContratoPdfServicio::class);
-        $temporaryPath = $service->rutaAbsoluta('contracts/reservations/43/signed.pdf');
+        $temporaryPath = $service->rutaAbsolutaContratoReserva('contracts/reservations/43/signed.pdf');
         self::assertSame('%PDF-from-private-object-store', file_get_contents($temporaryPath));
         $service->limpiarRutaAbsoluta($temporaryPath);
         self::assertFileDoesNotExist($temporaryPath);
+    }
+
+    public function test_remote_private_document_must_contain_a_pdf_before_creating_temporary_copy(): void
+    {
+        config(['filesystems.disks.charter_private.storage_driver' => 's3']);
+        $disk = \Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $disk->shouldReceive('exists')->once()->with('contracts/reservations/45/invalid.pdf')->andReturnTrue();
+        $disk->shouldReceive('path')->never();
+        $disk->shouldReceive('get')->once()->with('contracts/reservations/45/invalid.pdf')->andReturn('not a PDF');
+        Storage::shouldReceive('disk')->with('charter_private')->andReturn($disk);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('El documento Charter no contiene un PDF válido.');
+        app(ContratoPdfServicio::class)->rutaAbsolutaContratoReserva('contracts/reservations/45/invalid.pdf');
     }
 }
