@@ -16,7 +16,7 @@ class UserDeviceApiTest extends TestCase
 
     public function test_authenticated_user_can_register_update_and_revoke_device(): void
     {
-        config()->set('app.debug', true);
+        config()->set('app.debug', false);
         Log::spy();
         $user = Usuario::factory()->create(['status' => 'active']);
         $token = TokenApi::issue($user, 'device-test');
@@ -27,13 +27,14 @@ class UserDeviceApiTest extends TestCase
             'platform' => 'android',
             'app_version' => '1.0.0',
         ])->assertCreated()->assertJsonPath('device.device_uuid', 'device-a');
-        Log::shouldHaveReceived('debug')->with(
-            'push.device_registered_debug',
+        Log::shouldHaveReceived('info')->with(
+            'push.device_registered',
             Mockery::on(fn (array $context): bool => $context['device_uuid'] === 'device-a'
                 && $context['platform'] === 'android'
                 && $context['has_push_token'] === true
                 && ! array_key_exists('push_token', $context)
                 && ! array_key_exists('user_id', $context)
+                && $context['result'] === 'created'
             ),
         )->once();
 
@@ -50,21 +51,6 @@ class UserDeviceApiTest extends TestCase
 
         $this->withToken($token)->deleteJson('/api/v1/auth/devices/device-a')->assertOk();
         $this->assertDatabaseMissing('user_devices', ['device_uuid' => 'device-a']);
-    }
-
-    public function test_device_registration_does_not_emit_debug_diagnostics_when_app_debug_is_disabled(): void
-    {
-        config()->set('app.debug', false);
-        Log::spy();
-        $user = Usuario::factory()->create(['status' => 'active']);
-
-        $this->withToken(TokenApi::issue($user))->postJson('/api/v1/auth/devices', [
-            'device_uuid' => 'device-debug-disabled',
-            'push_token' => 'never-log-this-token',
-            'platform' => 'ios',
-        ])->assertCreated();
-
-        Log::shouldNotHaveReceived('debug');
     }
 
     public function test_registering_same_physical_device_moves_it_to_current_account(): void

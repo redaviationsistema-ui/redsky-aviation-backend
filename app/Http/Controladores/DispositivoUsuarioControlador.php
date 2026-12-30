@@ -16,14 +16,12 @@ class DispositivoUsuarioControlador extends ControladorBase
             ['device_uuid' => $data['device_uuid']],
             $data + ['user_id' => $request->user()->id, 'last_seen_at' => now()],
         );
-        if (config('app.debug')) {
-            Log::debug('push.device_registered_debug', [
-                'device_uuid' => (string) $device->device_uuid,
-                'platform' => (string) $device->platform,
-                'has_push_token' => filled($device->push_token),
-                'result' => $device->wasRecentlyCreated ? 'created' : 'updated',
-            ]);
-        }
+        Log::info('push.device_registered', [
+            'device_uuid' => (string) $device->device_uuid,
+            'platform' => (string) $device->platform,
+            'has_push_token' => filled($device->push_token),
+            'result' => $device->wasRecentlyCreated ? 'created' : 'updated',
+        ]);
 
         return $this->ok(['device' => $device], $device->wasRecentlyCreated ? 201 : 200);
     }
