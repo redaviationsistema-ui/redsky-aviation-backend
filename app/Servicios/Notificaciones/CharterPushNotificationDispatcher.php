@@ -267,8 +267,7 @@ class CharterPushNotificationDispatcher
         CharterNotificationOutboxEvent $event,
         CharterNotificationDelivery $delivery,
         Throwable $error
-    ): void
-    {
+    ): void {
         $message = $error->getMessage();
         if ($message === 'fcm_token_invalid') {
             $delivery->forceFill([
@@ -300,6 +299,10 @@ class CharterPushNotificationDispatcher
             'firebase_credentials_invalid',
             'firebase_credentials_project_mismatch',
             'firebase_project_mismatch',
+            'fcm_token_missing',
+            'fcm_token_is_apns_token',
+            'fcm_data_key_invalid',
+            'fcm_data_value_invalid',
         ], true) || ($statusCode !== null && $statusCode >= 400 && $statusCode < 500 && ! in_array($statusCode, [408, 425, 429], true));
         $attempt = (int) $delivery->attempts;
         $retry = ! $permanent && $attempt < $maxAttempts;
@@ -326,10 +329,10 @@ class CharterPushNotificationDispatcher
     private function reconcileEvent(CharterNotificationOutboxEvent $event): string
     {
         $deliveries = $event->deliveries()->get();
-        $maxAttempts = max(1, (int) config('charter_notifications.max_attempts', 6));
-        $retryable = $deliveries->filter(fn ($row): bool => in_array($row->status, ['pending', 'processing'], true)
-            || ($row->status === 'failed' && (int) $row->attempts < $maxAttempts)
-        );
+        // Retryable failures are persisted as pending by recordDeliveryFailure.
+        // A failed row is final for that device and must never be reopened merely
+        // because it has attempts left (for example, FCM INVALID_ARGUMENT).
+        $retryable = $deliveries->filter(fn ($row): bool => in_array($row->status, ['pending', 'processing'], true));
 
         if ($retryable->isNotEmpty()) {
             $next = $retryable->pluck('available_at')->filter()->sort()->first();
@@ -392,6 +395,10 @@ class CharterPushNotificationDispatcher
             'firebase_credentials_project_mismatch' => 'firebase_credentials_project_mismatch',
             'firebase_project_mismatch' => 'firebase_project_mismatch',
             'firebase_not_configured' => 'firebase_not_configured',
+            'fcm_token_missing' => 'fcm_token_missing',
+            'fcm_token_is_apns_token' => 'fcm_token_is_apns_token',
+            'fcm_data_key_invalid' => 'fcm_data_key_invalid',
+            'fcm_data_value_invalid' => 'fcm_data_value_invalid',
             'fcm_token_invalid' => 'invalid_token',
             default => 'firebase_delivery_error',
         };

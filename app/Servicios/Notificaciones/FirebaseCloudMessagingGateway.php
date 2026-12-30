@@ -25,6 +25,8 @@ class FirebaseCloudMessagingGateway
             throw new RuntimeException('firebase_project_mismatch');
         }
 
+        $message = $this->buildMessage($device, $notification, $data, $isCharter);
+
         $credentials = $this->serviceAccountCredentials();
         if (($credentials['project_id'] ?? null) !== $projectId) {
             throw new RuntimeException('firebase_credentials_project_mismatch');
@@ -36,45 +38,14 @@ class FirebaseCloudMessagingGateway
             ->asJson()
             ->connectTimeout((int) config('services.firebase.connect_timeout', 4))
             ->timeout((int) config('services.firebase.timeout', 8))
-            ->post("https://fcm.googleapis.com/v1/projects/{$projectId}/messages:send", [
-                'message' => [
-                    'token' => (string) $device->push_token,
-                    'notification' => [
-                        'title' => (string) ($notification['title'] ?? ''),
-                        'body' => (string) ($notification['message'] ?? ''),
-                    ],
-                    'data' => array_map(static fn ($value) => (string) $value, $data),
-                    'android' => $isCharter
-                        ? [
-                            'priority' => 'HIGH',
-                            'notification' => [
-                                'tag' => substr((string) ($data['event_uuid'] ?? ''), 0, 64),
-                                'channel_id' => 'redsky_general_notifications',
-                                'priority' => 'PRIORITY_HIGH',
-                            ],
-                        ]
-                        : ['collapse_key' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)],
-                    'apns' => $isCharter
-                        ? [
-                            'headers' => [
-                                'apns-push-type' => 'alert',
-                                'apns-priority' => '10',
-                                'apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64),
-                            ],
-                            // FCM's notification block supplies aps.alert.
-                            'payload' => ['aps' => ['sound' => 'default']],
-                        ]
-                        : ['headers' => ['apns-collapse-id' => substr((string) ($data['event_uuid'] ?? ''), 0, 64)]],
-                ],
-            ]);
+            ->post("https://fcm.googleapis.com/v1/projects/{$projectId}/messages:send", ['message' => $message]);
 
         if ($response->successful()) {
             return;
         }
 
-        $errorStatus = $this->safeFirebaseErrorField(data_get($response->json(), 'error.status'));
-        $errorCode = $this->safeFirebaseErrorField(data_get($response->json(), 'error.details.0.errorCode'));
-        if (in_array($errorStatus, ['UNREGISTERED'], true)) {
+        $diagnostics = $this->firebaseErrorDiagnostics($response->json());
+        if (in_array('UNREGISTERED', $diagnostics['fcm_error_codes'], true)) {
             $device->forceFill(['push_token' => null])->save();
             throw new RuntimeException('fcm_token_invalid');
         }
@@ -83,8 +54,8 @@ class FirebaseCloudMessagingGateway
         // request body can contain token or credential material and are omitted.
         Log::warning('firebase.fcm_request_rejected', [
             'http_status' => $response->status(),
-            'firebase_status' => $errorStatus,
-            'firebase_error_code' => $errorCode,
+            'firebase_status' => $diagnostics['status'],
+            'firebase_details' => $diagnostics['details'],
             'platform' => (string) $device->platform,
             'event' => $isCharter ? (string) ($data['event'] ?? 'charter') : 'other',
         ]);
@@ -92,9 +63,113 @@ class FirebaseCloudMessagingGateway
         throw new RuntimeException(implode('_', array_filter([
             'fcm_delivery_failed',
             (string) $response->status(),
-            strtolower($errorStatus),
-            strtolower($errorCode),
+            strtolower($diagnostics['status']),
+            strtolower($diagnostics['fcm_error_codes'][0] ?? ''),
         ])));
+    }
+
+    /** Construct and validate the exact HTTP v1 message before any network request. */
+    private function buildMessage(DispositivoUsuario $device, array $notification, array $data, bool $isCharter): array
+    {
+        $token = trim((string) $device->push_token);
+        if ($token === '') {
+            throw new RuntimeException('fcm_token_missing');
+        }
+        // APNs device tokens are hex strings. HTTP v1's message.token requires
+        // the FCM registration token returned by FirebaseMessaging.getToken().
+        if (strtolower((string) $device->platform) === 'ios' && preg_match('/^[a-f0-9]{64}$/i', $token) === 1) {
+            throw new RuntimeException('fcm_token_is_apns_token');
+        }
+
+        $stringData = [];
+        foreach ($data as $key => $value) {
+            $key = (string) $key;
+            $normalizedKey = strtolower($key);
+            if ($key === '' || $normalizedKey === 'from' || $normalizedKey === 'message_type'
+                || str_starts_with($normalizedKey, 'google') || str_starts_with($normalizedKey, 'gcm')) {
+                throw new RuntimeException('fcm_data_key_invalid');
+            }
+            if (! is_scalar($value)) {
+                throw new RuntimeException('fcm_data_value_invalid');
+            }
+            $stringData[$key] = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
+        }
+
+        $eventUuid = substr((string) ($stringData['event_uuid'] ?? ''), 0, 64);
+        $message = [
+            'token' => $token,
+            'notification' => [
+                'title' => (string) ($notification['title'] ?? ''),
+                'body' => (string) ($notification['message'] ?? ''),
+            ],
+            'data' => $stringData,
+            'android' => $isCharter
+                ? [
+                    'priority' => 'HIGH',
+                    'notification' => [
+                        'tag' => $eventUuid,
+                        'channel_id' => 'redsky_general_notifications',
+                        'priority' => 'PRIORITY_HIGH',
+                    ],
+                ]
+                : ['collapse_key' => $eventUuid],
+            'apns' => $isCharter
+                ? [
+                    'headers' => [
+                        'apns-push-type' => 'alert',
+                        'apns-priority' => '10',
+                        'apns-collapse-id' => $eventUuid,
+                    ],
+                    // FCM's notification block supplies aps.alert. Keep APNs types native.
+                    'payload' => ['aps' => ['sound' => 'default']],
+                ]
+                : ['headers' => ['apns-collapse-id' => $eventUuid]],
+        ];
+
+        return $message;
+    }
+
+    /** Extract machine-readable error data only; descriptions are deliberately discarded. */
+    private function firebaseErrorDiagnostics(mixed $body): array
+    {
+        $status = $this->safeFirebaseErrorField(data_get($body, 'error.status'));
+        $details = [];
+        $fcmErrorCodes = [];
+        foreach ((array) data_get($body, 'error.details', []) as $detail) {
+            $type = $this->safeFirebaseType(data_get($detail, '@type'));
+            $errorCode = $this->safeFirebaseErrorField(data_get($detail, 'errorCode'));
+            $violations = [];
+            foreach ((array) data_get($detail, 'fieldViolations', []) as $violation) {
+                $field = data_get($violation, 'field');
+                if (is_string($field)) {
+                    $field = substr($field, 0, 160);
+                    if (preg_match('/^[A-Za-z0-9_.\[\]-]+$/', $field) === 1) {
+                        $violations[] = $field;
+                    }
+                }
+            }
+            if (str_contains(strtolower((string) data_get($detail, '@type')), 'fcmerror') && $errorCode !== '') {
+                $fcmErrorCodes[] = strtoupper($errorCode);
+            }
+            if ($type !== '' || $errorCode !== '' || $violations !== []) {
+                $details[] = array_filter([
+                    'type' => $type,
+                    'error_code' => $errorCode,
+                    'field_violations' => array_values(array_unique($violations)),
+                ], static fn ($value): bool => $value !== [] && $value !== '');
+            }
+        }
+
+        $topLevelCode = $this->safeFirebaseErrorField(data_get($body, 'error.errorCode'));
+        if ($topLevelCode !== '') {
+            $fcmErrorCodes[] = strtoupper($topLevelCode);
+        }
+
+        return [
+            'status' => strtoupper($status),
+            'details' => $details,
+            'fcm_error_codes' => array_values(array_unique($fcmErrorCodes)),
+        ];
     }
 
     private function serviceAccountCredentials(): array
@@ -164,6 +239,17 @@ class FirebaseCloudMessagingGateway
         }
 
         $value = strtolower(trim($value));
+
         return preg_match('/^[a-z0-9_-]{1,64}$/', $value) === 1 ? $value : '';
+    }
+
+    private function safeFirebaseType(mixed $value): string
+    {
+        if (! is_string($value)) {
+            return '';
+        }
+        $value = trim($value);
+
+        return preg_match('/^type\.googleapis\.com\/[A-Za-z0-9_.]{1,120}$/i', $value) === 1 ? $value : '';
     }
 }

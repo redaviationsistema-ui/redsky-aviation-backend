@@ -7,6 +7,7 @@ use App\Servicios\Notificaciones\FirebaseCloudMessagingGateway;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -83,7 +84,10 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
 
         app(FirebaseCloudMessagingGateway::class)->send(
             new DispositivoUsuario(['push_token' => 'never-log-this-token']),
-            ['title' => 'Test Charter', 'message' => 'Solicitud aceptada'],
+            [
+                'title' => 'Proveedor confirmó disponibilidad',
+                'message' => 'Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.',
+            ],
             [
                 'domain' => 'charter',
                 'event' => 'charter.provider_accepted',
@@ -97,16 +101,40 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
             && data_get($request->data(), 'message.android.priority') === 'HIGH'
             && data_get($request->data(), 'message.android.notification.channel_id') === 'redsky_general_notifications'
             && data_get($request->data(), 'message.android.notification.priority') === 'PRIORITY_HIGH'
-            && data_get($request->data(), 'message.notification.title') === 'Test Charter'
-            && data_get($request->data(), 'message.notification.body') === 'Solicitud aceptada'
+            && data_get($request->data(), 'message.notification.title') === 'Proveedor confirmó disponibilidad'
+            && data_get($request->data(), 'message.notification.body') === 'Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.'
             && data_get($request->data(), 'message.android.collapse_key') === null
             && data_get($request->data(), 'message.apns.headers.apns-collapse-id') === 'charter-event-uuid'
             && data_get($request->data(), 'message.apns.headers.apns-push-type') === 'alert'
             && data_get($request->data(), 'message.apns.headers.apns-priority') === '10'
-            && data_get($request->data(), 'message.apns.payload.aps.sound') === 'default'
             && data_get($request->data(), 'message.apns.payload.aps.alert') === null
+            && data_get($request->data(), 'message.apns.payload.aps.sound') === 'default'
+            && data_get($request->data(), 'message.data.domain') === 'charter'
+            && data_get($request->data(), 'message.data.event') === 'charter.provider_accepted'
+            && data_get($request->data(), 'message.data.event_uuid') === 'charter-event-uuid'
             && data_get($request->data(), 'message.data.flight_request_id') === '42'
+            && collect(data_get($request->data(), 'message.data'))->every(fn ($value): bool => is_string($value))
         );
+    }
+
+    public function test_ios_apns_device_token_is_rejected_before_any_network_request(): void
+    {
+        config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
+        config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
+        Http::preventStrayRequests();
+
+        try {
+            app(FirebaseCloudMessagingGateway::class)->send(
+                new DispositivoUsuario(['push_token' => str_repeat('a', 64), 'platform' => 'ios']),
+                ['title' => 'Test', 'message' => 'Test'],
+                ['domain' => 'charter', 'event' => 'charter.provider_accepted'],
+            );
+            self::fail('An APNs device token must not be sent as an FCM registration token.');
+        } catch (RuntimeException $error) {
+            self::assertSame('fcm_token_is_apns_token', $error->getMessage());
+        }
+
+        Http::assertNothingSent();
     }
 
     public function test_existing_empty_legs_payload_does_not_receive_charter_notification_tag(): void
@@ -142,7 +170,7 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
         );
     }
 
-    public function test_fcm_rejection_keeps_only_sanitized_error_labels_for_diagnosis(): void
+    public function test_fcm_rejection_logs_bad_request_fields_and_fcm_error_without_sensitive_descriptions(): void
     {
         config()->set('services.firebase.project_id', 'sky-group-aviation-d8324');
         config()->set('services.firebase.expected_project_id', 'sky-group-aviation-d8324');
@@ -153,6 +181,7 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
             'private_key' => $this->privateKey(),
         ], JSON_THROW_ON_ERROR));
         Cache::flush();
+        Log::spy();
         Http::fake([
             'https://oauth2.googleapis.com/token' => Http::response([
                 'access_token' => 'fake-access-token', 'expires_in' => 3600,
@@ -161,7 +190,19 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
                 'error' => [
                     'status' => 'INVALID_ARGUMENT',
                     'message' => 'Sensitive detail containing a device token',
-                    'details' => [['errorCode' => 'INVALID_ARGUMENT']],
+                    'details' => [
+                        [
+                            '@type' => 'type.googleapis.com/google.rpc.BadRequest',
+                            'fieldViolations' => [[
+                                'field' => 'message.data.flight_request_id',
+                                'description' => 'Sensitive detail containing a device token',
+                            ]],
+                        ],
+                        [
+                            '@type' => 'type.googleapis.com/google.firebase.fcm.v1.FcmError',
+                            'errorCode' => 'INVALID_ARGUMENT',
+                        ],
+                    ],
                 ],
             ], 400),
         ]);
@@ -178,6 +219,13 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
             self::assertStringNotContainsString('never-log-this-token', $error->getMessage());
             self::assertStringNotContainsString('Sensitive detail', $error->getMessage());
         }
+        Log::shouldHaveReceived('warning')->withArgs(fn (string $message, array $context): bool => $message === 'firebase.fcm_request_rejected'
+            && $context['firebase_status'] === 'INVALID_ARGUMENT'
+            && $context['firebase_details'][0]['type'] === 'type.googleapis.com/google.rpc.BadRequest'
+            && $context['firebase_details'][0]['field_violations'] === ['message.data.flight_request_id']
+            && $context['firebase_details'][1]['type'] === 'type.googleapis.com/google.firebase.fcm.v1.FcmError'
+            && $context['firebase_details'][1]['error_code'] === 'invalid_argument'
+        )->once();
     }
 
     private function privateKey(): string

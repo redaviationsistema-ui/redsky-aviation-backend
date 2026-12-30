@@ -272,4 +272,29 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame('failed', $delivery->fresh()->status);
         $this->assertSame(2, $delivery->fresh()->attempts);
     }
+
+    public function test_invalid_argument_is_not_retried_and_does_not_clear_the_device_token(): void
+    {
+        config()->set('charter_notifications.enabled', true);
+        config()->set('charter_notifications.push_enabled', true);
+        [$flight, , $providerUser, $client] = $this->context();
+        $device = DispositivoUsuario::query()->create([
+            'user_id' => $client->id,
+            'device_uuid' => 'invalid-argument-device',
+            'push_token' => 'opaque-fcm-registration-token',
+            'platform' => 'ios',
+        ]);
+        $this->withToken(TokenApi::issue($providerUser, 'test'))
+            ->postJson('/api/v1/proveedor/solicitudes/'.$flight->id.'/aceptar')->assertOk();
+
+        $gateway = Mockery::mock(FirebaseCloudMessagingGateway::class);
+        $gateway->shouldReceive('send')->once()->andThrow(new RuntimeException('fcm_delivery_failed_400_invalid_argument'));
+        $this->app->instance(FirebaseCloudMessagingGateway::class, $gateway);
+        $result = app(CharterPushNotificationDispatcher::class)->processBatch();
+
+        $this->assertSame(1, $result['failed']);
+        $this->assertSame('failed', CharterNotificationDelivery::query()->sole()->status);
+        $this->assertSame('fcm_http_400_invalid_argument', CharterNotificationDelivery::query()->sole()->last_error_code);
+        $this->assertSame('opaque-fcm-registration-token', $device->fresh()->push_token);
+    }
 }
