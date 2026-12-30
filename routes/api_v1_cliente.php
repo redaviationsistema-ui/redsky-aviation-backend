@@ -3,8 +3,11 @@
 use App\Http\Controladores\AeronaveControlador;
 use App\Http\Controladores\AutenticacionControlador;
 use App\Http\Controladores\BiometricControlador;
+use App\Http\Controladores\CharterFinancialSummaryClientControlador;
 use App\Http\Controladores\CotizacionControlador;
+use App\Http\Controladores\DebugPushNotificationControlador;
 use App\Http\Controladores\DemoControlador;
+use App\Http\Controladores\LegacyClientRoutesControlador;
 use App\Http\Controladores\MetodoPagoControlador;
 use App\Http\Controladores\NotificacionControlador;
 use App\Http\Controladores\PagoControlador;
@@ -19,6 +22,9 @@ Route::prefix('cliente')->middleware(['auth.token', 'role:client,admin'])->group
     Route::get('/dashboard', [SuscripcionControlador::class, 'status']);
     Route::get('/perfil', [AutenticacionControlador::class, 'me']);
     Route::put('/perfil', [AutenticacionControlador::class, 'updatePerfil']);
+    Route::post('/debug/push/validate', [DebugPushNotificationControlador::class, 'validatePayload']);
+    Route::post('/debug/push/remote-test', [DebugPushNotificationControlador::class, 'sendRemoteTest'])
+        ->middleware('throttle:3,1');
     Route::post('/biometric/detect-face', [BiometricControlador::class, 'detectFace']);
 
     Route::post('/demo/activar', [DemoControlador::class, 'activate']);
@@ -29,9 +35,9 @@ Route::prefix('cliente')->middleware(['auth.token', 'role:client,admin'])->group
     Route::post('/suscripcion/cancelar', [SuscripcionControlador::class, 'cancel']);
 
     Route::post('/buscar-vuelo', [AeronaveControlador::class, 'search']);
-    Route::get('/solicitudes', [\App\Http\Controladores\LegacyClientRoutesControlador::class, 'retired']);
-    Route::post('/solicitudes', [\App\Http\Controladores\LegacyClientRoutesControlador::class, 'retired']);
-    Route::get('/solicitudes/{flightRequest}', [\App\Http\Controladores\LegacyClientRoutesControlador::class, 'retired']);
+    Route::get('/solicitudes', [LegacyClientRoutesControlador::class, 'retired']);
+    Route::post('/solicitudes', [LegacyClientRoutesControlador::class, 'retired']);
+    Route::get('/solicitudes/{flightRequest}', [LegacyClientRoutesControlador::class, 'retired']);
 
     Route::get('/cotizaciones', [CotizacionControlador::class, 'index']);
     Route::get('/cotizaciones/{quote}', [CotizacionControlador::class, 'show']);
@@ -45,7 +51,7 @@ Route::prefix('cliente')->middleware(['auth.token', 'role:client,admin'])->group
     Route::get('/reservas/{reservation}', [ReservaControlador::class, 'show']);
     Route::get('/reservas/{reservation}/payment-availability', [ReservaControlador::class, 'paymentAvailability']);
     Route::get('/reservas/{reservation}/payment-authorization', [ReservaControlador::class, 'paymentAuthorization']);
-    Route::get('/reservas/{reservation}/financial-summary', [\App\Http\Controladores\CharterFinancialSummaryClientControlador::class, 'show']);
+    Route::get('/reservas/{reservation}/financial-summary', [CharterFinancialSummaryClientControlador::class, 'show']);
     Route::get('/reservas/{reservation}/autorizacion-pago', [ReservaControlador::class, 'paymentAuthorization']);
     Route::get('/reservas/{reservation}/operacion', [ReservaControlador::class, 'operation']);
     Route::post('/reservas', [ReservaControlador::class, 'store'])->middleware('premium');

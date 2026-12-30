@@ -68,6 +68,11 @@ return [
         'credentials' => env('FIREBASE_CREDENTIALS'),
         'connect_timeout' => (int) env('FIREBASE_CONNECT_TIMEOUT', 4),
         'timeout' => (int) env('FIREBASE_TIMEOUT', 8),
+        'debug_push_enabled' => (bool) env('FIREBASE_DEBUG_PUSH_ENABLED', false),
+        'debug_push_user_ids' => array_values(array_filter(array_map(
+            'intval',
+            explode(',', (string) env('FIREBASE_DEBUG_PUSH_USER_IDS', '')),
+        ))),
     ],
 
     'docusign' => [

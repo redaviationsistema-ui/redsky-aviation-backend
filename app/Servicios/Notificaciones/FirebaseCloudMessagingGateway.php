@@ -10,6 +10,21 @@ use RuntimeException;
 
 class FirebaseCloudMessagingGateway
 {
+    /** Validate the HTTP v1 message locally without requesting an OAuth token or sending it. */
+    public function validateMessage(DispositivoUsuario $device, array $notification, array $data): array
+    {
+        $isCharter = ($data['domain'] ?? null) === 'charter';
+        $message = $this->buildMessage($device, $notification, $data, $isCharter);
+        $encoded = json_encode(['message' => $message], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+
+        return [
+            'valid' => true,
+            'platform' => (string) $device->platform,
+            'data_fields' => array_keys($message['data']),
+            'payload_bytes' => strlen($encoded),
+        ];
+    }
+
     public function send(DispositivoUsuario $device, array $notification, array $data): void
     {
         if (config('financial_environment.environment') === 'demo') {
@@ -71,6 +86,23 @@ class FirebaseCloudMessagingGateway
     /** Construct and validate the exact HTTP v1 message before any network request. */
     private function buildMessage(DispositivoUsuario $device, array $notification, array $data, bool $isCharter): array
     {
+        // Preserve the existing non-Charter payload byte-for-byte. The new
+        // shape checks are limited to Charter and the isolated Debug diagnostic.
+        if (! $isCharter && ($data['domain'] ?? null) !== 'diagnostic') {
+            $eventUuid = substr((string) ($data['event_uuid'] ?? ''), 0, 64);
+
+            return [
+                'token' => (string) $device->push_token,
+                'notification' => [
+                    'title' => (string) ($notification['title'] ?? ''),
+                    'body' => (string) ($notification['message'] ?? ''),
+                ],
+                'data' => array_map(static fn ($value) => (string) $value, $data),
+                'android' => ['collapse_key' => $eventUuid],
+                'apns' => ['headers' => ['apns-collapse-id' => $eventUuid]],
+            ];
+        }
+
         $token = trim((string) $device->push_token);
         if ($token === '') {
             throw new RuntimeException('fcm_token_missing');
@@ -104,27 +136,20 @@ class FirebaseCloudMessagingGateway
             ],
             'data' => $stringData,
             'android' => $isCharter
-                ? [
-                    'priority' => 'HIGH',
-                    'notification' => [
-                        'tag' => $eventUuid,
-                        'channel_id' => 'redsky_general_notifications',
-                        'priority' => 'PRIORITY_HIGH',
-                    ],
-                ]
+                ? ['notification' => ['tag' => $eventUuid]]
                 : ['collapse_key' => $eventUuid],
             'apns' => $isCharter
                 ? [
-                    'headers' => [
-                        'apns-push-type' => 'alert',
-                        'apns-priority' => '10',
-                        'apns-collapse-id' => $eventUuid,
-                    ],
+                    'headers' => ['apns-collapse-id' => $eventUuid],
                     // FCM's notification block supplies aps.alert. Keep APNs types native.
                     'payload' => ['aps' => ['sound' => 'default']],
                 ]
                 : ['headers' => ['apns-collapse-id' => $eventUuid]],
         ];
+
+        if (strlen(json_encode($message, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)) > 4096) {
+            throw new RuntimeException('fcm_message_too_large');
+        }
 
         return $message;
     }

@@ -98,15 +98,15 @@ class FirebaseCloudMessagingGatewayTest extends TestCase
 
         Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/projects/sky-group-aviation-d8324/messages:send')
             && data_get($request->data(), 'message.android.notification.tag') === 'charter-event-uuid'
-            && data_get($request->data(), 'message.android.priority') === 'HIGH'
-            && data_get($request->data(), 'message.android.notification.channel_id') === 'redsky_general_notifications'
-            && data_get($request->data(), 'message.android.notification.priority') === 'PRIORITY_HIGH'
+            && data_get($request->data(), 'message.android.priority') === null
+            && data_get($request->data(), 'message.android.notification.channel_id') === null
+            && data_get($request->data(), 'message.android.notification.priority') === null
             && data_get($request->data(), 'message.notification.title') === 'Proveedor confirmó disponibilidad'
             && data_get($request->data(), 'message.notification.body') === 'Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.'
             && data_get($request->data(), 'message.android.collapse_key') === null
             && data_get($request->data(), 'message.apns.headers.apns-collapse-id') === 'charter-event-uuid'
-            && data_get($request->data(), 'message.apns.headers.apns-push-type') === 'alert'
-            && data_get($request->data(), 'message.apns.headers.apns-priority') === '10'
+            && data_get($request->data(), 'message.apns.headers.apns-push-type') === null
+            && data_get($request->data(), 'message.apns.headers.apns-priority') === null
             && data_get($request->data(), 'message.apns.payload.aps.alert') === null
             && data_get($request->data(), 'message.apns.payload.aps.sound') === 'default'
             && data_get($request->data(), 'message.data.domain') === 'charter'

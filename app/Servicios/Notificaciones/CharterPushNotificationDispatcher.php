@@ -303,6 +303,7 @@ class CharterPushNotificationDispatcher
             'fcm_token_is_apns_token',
             'fcm_data_key_invalid',
             'fcm_data_value_invalid',
+            'fcm_message_too_large',
         ], true) || ($statusCode !== null && $statusCode >= 400 && $statusCode < 500 && ! in_array($statusCode, [408, 425, 429], true));
         $attempt = (int) $delivery->attempts;
         $retry = ! $permanent && $attempt < $maxAttempts;
@@ -399,6 +400,7 @@ class CharterPushNotificationDispatcher
             'fcm_token_is_apns_token' => 'fcm_token_is_apns_token',
             'fcm_data_key_invalid' => 'fcm_data_key_invalid',
             'fcm_data_value_invalid' => 'fcm_data_value_invalid',
+            'fcm_message_too_large' => 'fcm_message_too_large',
             'fcm_token_invalid' => 'invalid_token',
             default => 'firebase_delivery_error',
         };
