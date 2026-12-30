@@ -26,6 +26,108 @@ class FlightPricingServiceDynamicTest extends TestCase
 
     private const DEFAULT_ROUTE_DATE = '2026-08-03T10:00:00Z';
 
+    public function test_unclassified_airport_adjustments_keep_legacy_behavior_and_are_marked_unverified(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        config()->set('vuelos.airport_adjustment_classification', [
+            'aircraft_ids' => [],
+            'performance_profile_ids' => [],
+            'models' => [],
+            'categories' => [],
+            'airports' => [],
+        ]);
+
+        $aircraft = $this->makePiperM500AuditAircraft();
+        $pricing = app(FlightPricingService::class)->calculateForAircraft(
+            $aircraft,
+            $this->piperRoundTripRoute(),
+            ['include_iva' => true, 'airport_expenses' => true, 'apply_margin' => false],
+        );
+
+        $this->assertEqualsWithDelta(120.25759336099586 / 60, (float) $pricing['final_billable_hours'], 0.0000000001);
+        $this->assertEqualsWithDelta(4363.57, (float) $pricing['total_amount'], 0.01);
+        $this->assertSame(10.0, (float) $pricing['legs'][0]['applied_airport_adjustment_minutes']);
+        $this->assertSame('unverified', $pricing['legs'][0]['airport_adjustment_classification']['origin']['status']);
+        $this->assertTrue($pricing['legs'][0]['airport_adjustment_classification']['pending_validation']);
+    }
+
+    public function test_included_in_performance_airport_adjustments_are_not_applied_again(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        config()->set('vuelos.airport_adjustment_classification', [
+            'aircraft_ids' => [],
+            'performance_profile_ids' => [],
+            'models' => [],
+            'categories' => [],
+            'airports' => [
+                'MMTO' => 'included_in_performance',
+                'MMLO' => 'included_in_performance',
+            ],
+        ]);
+
+        $pricing = app(FlightPricingService::class)->calculateForAircraft(
+            $this->makePiperM500AuditAircraft(),
+            $this->piperRoundTripRoute(),
+            ['include_iva' => true, 'airport_expenses' => true, 'apply_margin' => false],
+        );
+
+        $this->assertEqualsWithDelta(100.25759336099586 / 60, (float) $pricing['final_billable_hours'], 0.0000000001);
+        $this->assertEqualsWithDelta(3745.29, (float) $pricing['total_amount'], 0.01);
+        $this->assertSame(0.0, (float) $pricing['legs'][0]['origin_airport_adjustment_minutes_applied']);
+        $this->assertSame(0.0, (float) $pricing['legs'][0]['destination_airport_adjustment_minutes_applied']);
+        $this->assertSame('included_in_performance', $pricing['legs'][0]['airport_adjustment_classification']['origin']['status']);
+        $this->assertFalse($pricing['legs'][0]['airport_adjustment_classification']['pending_validation']);
+    }
+
+    public function test_independent_airport_adjustments_are_applied_and_included_adjustments_are_not(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        config()->set('vuelos.airport_adjustment_classification', [
+            'aircraft_ids' => [],
+            'performance_profile_ids' => [],
+            'models' => [],
+            'categories' => [],
+            'airports' => [
+                'MMTO' => 'independent',
+                'MMLO' => 'included_in_performance',
+            ],
+        ]);
+
+        $pricing = app(FlightPricingService::class)->calculateForAircraft(
+            $this->makePiperM500AuditAircraft(),
+            $this->piperOneWayRoute(),
+            self::DEFAULT_PRICING_OPTIONS,
+        );
+
+        $this->assertSame(5.0, (float) $pricing['legs'][0]['origin_airport_adjustment_minutes_applied']);
+        $this->assertSame(0.0, (float) $pricing['legs'][0]['destination_airport_adjustment_minutes_applied']);
+        $this->assertFalse($pricing['legs'][0]['airport_adjustment_classification']['pending_validation']);
+    }
+
+    public function test_airport_adjustment_classification_precedence_uses_most_specific_aircraft_scope(): void
+    {
+        $this->setFlightTimeConfig(true, 'operational');
+        config()->set('vuelos.airport_adjustment_classification', [
+            'aircraft_ids' => ['275' => ['MMTO' => 'included_in_performance']],
+            'performance_profile_ids' => [],
+            'models' => ['Piper M500' => ['MMTO' => 'independent']],
+            'categories' => ['Turboprop' => ['MMTO' => 'independent']],
+            'airports' => ['MMTO' => 'independent'],
+        ]);
+
+        $pricing = app(FlightPricingService::class)->calculateForAircraft(
+            $this->makePiperM500AuditAircraft(),
+            $this->piperOneWayRoute(),
+            self::DEFAULT_PRICING_OPTIONS,
+        );
+
+        $origin = $pricing['legs'][0]['airport_adjustment_classification']['origin'];
+        $this->assertSame('included_in_performance', $origin['status']);
+        $this->assertSame('aircraft_ids:275', $origin['source']);
+        $this->assertSame(0.0, (float) $pricing['legs'][0]['origin_airport_adjustment_minutes_applied']);
+        $this->assertSame(5.0, (float) $pricing['legs'][0]['destination_airport_adjustment_minutes_applied']);
+    }
+
     private const DEFAULT_ROUND_TRIP_RETURN_DATE = '2026-08-03T18:00:00Z';
 
     private const DEFAULT_OVERNIGHT_RETURN_DATE = '2026-08-04T10:00:00Z';
@@ -990,6 +1092,91 @@ class FlightPricingServiceDynamicTest extends TestCase
             $this->assertEqualsWithDelta($expectedMinutes / 60, (float) $pricing['display_route_hours'], 0.0000001);
             $this->assertEqualsWithDelta($expectedMinutes / 60, (float) $pricing['final_billable_hours'], 0.0000001);
         }
+    }
+
+    private function makePiperM500AuditAircraft(): Aeronave
+    {
+        $aircraft = $this->makeAircraft([
+            'model' => 'Piper M500',
+            'category' => 'Turboprop',
+            'hourly_rate' => 1500,
+            'minimum_hours' => 0,
+            'speed_kmh' => 482,
+            'climb_descent_minutes' => 25,
+            'airport_expenses_usd' => 600,
+        ]);
+        $aircraft->setAttribute('id', 275);
+
+        return $aircraft;
+    }
+
+    private function piperOneWayRoute(): array
+    {
+        $origin = [
+            'id' => 2,
+            'icao' => 'MMTO',
+            'iata' => 'TLC',
+            'country' => 'MX',
+            'latitude' => 19.3371,
+            'longitude' => -99.5660,
+            'climb_descent_adjustment_minutes' => 5,
+        ];
+        $destination = [
+            'id' => 3,
+            'icao' => 'MMLO',
+            'iata' => 'BJX',
+            'country' => 'MX',
+            'latitude' => 20.9935,
+            'longitude' => -101.4808,
+            'climb_descent_adjustment_minutes' => 5,
+        ];
+
+        return [
+            'trip_type' => 'one_way',
+            'origin' => 'MMTO',
+            'destination' => 'MMLO',
+            'route_signature' => 'MMTO>MMLO',
+            'distance_km' => 272.244,
+            'distance_nm' => 147.0,
+            'max_leg_distance_km' => 272.244,
+            'legs' => [[
+                'position' => 1,
+                'origin' => 'MMTO',
+                'destination' => 'MMLO',
+                'origin_airport' => $origin,
+                'destination_airport' => $destination,
+                'distance_km' => 272.244,
+                'distance_nm' => 147.0,
+                'international' => false,
+                'departure_datetime' => self::DEFAULT_ROUTE_DATE,
+            ]],
+        ];
+    }
+
+    private function piperRoundTripRoute(): array
+    {
+        $route = $this->piperOneWayRoute();
+        $outbound = $route['legs'][0];
+        $return = [
+            ...$outbound,
+            'position' => 2,
+            'origin' => 'MMLO',
+            'destination' => 'MMTO',
+            'origin_airport' => $outbound['destination_airport'],
+            'destination_airport' => $outbound['origin_airport'],
+            'departure_datetime' => '2026-08-03T16:00:00Z',
+        ];
+
+        return [
+            ...$route,
+            'trip_type' => 'round_trip',
+            'destination' => 'MMTO',
+            'route_signature' => 'MMTO>MMLO>MMTO',
+            'distance_km' => 544.488,
+            'distance_nm' => 294.0,
+            'max_leg_distance_km' => 272.244,
+            'legs' => [$outbound, $return],
+        ];
     }
 
     private function setFlightTimeConfig(bool $dynamicEnabled, string $flightTimeModel): void

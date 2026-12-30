@@ -101,8 +101,19 @@ final class DynamicFlightDurationService
         $descentSpeedKnots = (float) ($phaseBreakdown['descent_speed_knots'] ?? $effectiveSpeedKnots);
         $originAirportAdjustmentMinutes = max((float) ($origin->climb_descent_adjustment_minutes ?? 0.0), 0.0);
         $destinationAirportAdjustmentMinutes = max((float) ($destination->climb_descent_adjustment_minutes ?? 0.0), 0.0);
+        $originAdjustmentClassification = $this->resolveAirportAdjustmentClassification($aircraft, $profile, $origin);
+        $destinationAdjustmentClassification = $this->resolveAirportAdjustmentClassification($aircraft, $profile, $destination);
         $airportAdjustmentMinutes = $originAirportAdjustmentMinutes + $destinationAirportAdjustmentMinutes;
-        $appliedAirportAdjustmentMinutes = $airportAdjustmentMinutes;
+        $appliedOriginAirportAdjustmentMinutes = $this->appliedAirportAdjustmentMinutes(
+            $originAirportAdjustmentMinutes,
+            $originAdjustmentClassification['status'],
+        );
+        $appliedDestinationAirportAdjustmentMinutes = $this->appliedAirportAdjustmentMinutes(
+            $destinationAirportAdjustmentMinutes,
+            $destinationAdjustmentClassification['status'],
+        );
+        $appliedAirportAdjustmentMinutes = $appliedOriginAirportAdjustmentMinutes
+            + $appliedDestinationAirportAdjustmentMinutes;
         $operationalMarginMinutes = $appliedClimbMinutes + $appliedDescentMinutes + $appliedAirportAdjustmentMinutes;
         $operationalMinutesRaw = $baseFlightMinutes + $operationalMarginMinutes;
         $roundedMinutes = $operationalMinutesRaw;
@@ -188,9 +199,17 @@ final class DynamicFlightDurationService
             'origin_airport_adjustment_minutes' => $originAirportAdjustmentMinutes,
             'destination_airport_adjustment_minutes' => $destinationAirportAdjustmentMinutes,
             'airport_adjustment_minutes' => $airportAdjustmentMinutes,
+            'origin_airport_adjustment_minutes_applied' => $appliedOriginAirportAdjustmentMinutes,
+            'destination_airport_adjustment_minutes_applied' => $appliedDestinationAirportAdjustmentMinutes,
             'applied_climb_minutes' => $appliedClimbMinutes,
             'applied_descent_minutes' => $appliedDescentMinutes,
             'applied_airport_adjustment_minutes' => $appliedAirportAdjustmentMinutes,
+            'airport_adjustment_classification' => [
+                'origin' => $originAdjustmentClassification,
+                'destination' => $destinationAdjustmentClassification,
+                'pending_validation' => $originAdjustmentClassification['status'] === 'unverified'
+                    || $destinationAdjustmentClassification['status'] === 'unverified',
+            ],
             'taxi_minutes' => 0.0,
             'buffer_minutes' => 0.0,
             'other_operational_minutes' => 0.0,
@@ -352,6 +371,101 @@ final class DynamicFlightDurationService
             max($fallbackSpeedKnots, 1.0),
             self::PHASE_SPEED_SOURCE_FALLBACK_BASE_SPEED,
         ];
+    }
+
+    /**
+     * Resolve airport adjustment semantics from config. More specific scopes
+     * take precedence; missing or invalid rules preserve legacy application.
+     *
+     * @return array{status: string, source: string, classified: bool}
+     */
+    private function resolveAirportAdjustmentClassification(
+        Aeronave $aircraft,
+        array $profile,
+        Aeropuerto $airport,
+    ): array {
+        $airportCode = strtoupper(trim((string) ($airport->icao ?: $airport->iata ?: '')));
+        $rules = (array) config('vuelos.airport_adjustment_classification', []);
+        $scopedCandidates = [
+            'aircraft_ids' => (string) ($aircraft->id ?? ''),
+            'performance_profile_ids' => (string) ($profile['profile_id'] ?? ''),
+            'models' => $this->normalizeClassificationKey((string) ($aircraft->model ?? '')),
+            'categories' => $this->normalizeClassificationKey((string) ($aircraft->category ?? '')),
+        ];
+
+        foreach ($scopedCandidates as $scope => $key) {
+            if ($key === '') {
+                continue;
+            }
+
+            $status = $this->classificationStatusForAirport(
+                (array) ($rules[$scope] ?? []),
+                $key,
+                $airportCode,
+            );
+            if ($status !== null) {
+                return [
+                    'status' => $status,
+                    'source' => $scope.':'.$key,
+                    'classified' => true,
+                ];
+            }
+        }
+
+        $status = $this->airportClassificationStatus((array) ($rules['airports'] ?? []), $airportCode);
+        if ($status !== null) {
+            return [
+                'status' => $status,
+                'source' => 'airports:'.$airportCode,
+                'classified' => true,
+            ];
+        }
+
+        return [
+            'status' => 'unverified',
+            'source' => 'unclassified_legacy_behavior',
+            'classified' => false,
+        ];
+    }
+
+    private function classificationStatusForAirport(array $scopeRules, string $scopeKey, string $airportCode): ?string
+    {
+        foreach ($scopeRules as $configuredKey => $airportRules) {
+            if ($this->normalizeClassificationKey((string) $configuredKey) !== $this->normalizeClassificationKey($scopeKey)) {
+                continue;
+            }
+
+            return $this->airportClassificationStatus((array) $airportRules, $airportCode);
+        }
+
+        return null;
+    }
+
+    private function airportClassificationStatus(array $airportRules, string $airportCode): ?string
+    {
+        foreach ($airportRules as $configuredAirport => $status) {
+            if (strtoupper(trim((string) $configuredAirport)) !== $airportCode) {
+                continue;
+            }
+
+            $normalizedStatus = strtolower(trim((string) $status));
+
+            return in_array($normalizedStatus, ['independent', 'included_in_performance', 'unverified'], true)
+                ? $normalizedStatus
+                : null;
+        }
+
+        return null;
+    }
+
+    private function normalizeClassificationKey(string $value): string
+    {
+        return mb_strtolower(trim(preg_replace('/\s+/', ' ', $value) ?? $value));
+    }
+
+    private function appliedAirportAdjustmentMinutes(float $minutes, string $status): float
+    {
+        return $status === 'included_in_performance' ? 0.0 : $minutes;
     }
 
     private function resolveProfile(Aeronave $aircraft): array

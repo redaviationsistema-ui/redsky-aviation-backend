@@ -94,4 +94,19 @@ return [
             ],
         ],
     ],
+    /*
+     * Classification for airport climb/descent adjustments. Rules are keyed
+     * by airport ICAO (or IATA when ICAO is unavailable). More specific
+     * aircraft/profile scopes win over broader scopes in this order:
+     * aircraft_ids > performance_profile_ids > models > categories > airports.
+     * Empty maps deliberately preserve the legacy behavior: unclassified
+     * airport adjustments remain applied and are marked unverified.
+     */
+    'airport_adjustment_classification' => [
+        'aircraft_ids' => [],
+        'performance_profile_ids' => [],
+        'models' => [],
+        'categories' => [],
+        'airports' => [],
+    ],
 ];
