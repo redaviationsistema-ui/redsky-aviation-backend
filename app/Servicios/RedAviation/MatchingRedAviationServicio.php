@@ -62,7 +62,11 @@ class MatchingRedAviationServicio
         }
 
         $solicitud->update([
-            'workflow_status' => $aeronaves->isEmpty() ? 'buscando_operador' : 'operador_asignado',
+            // Finding a compatible aircraft only creates a provider match. The
+            // provider has not accepted the request yet, so keep it in the
+            // provider decision queue until ProviderAcceptanceService handles
+            // an explicit acceptance.
+            'workflow_status' => $aeronaves->isEmpty() ? 'buscando_operador' : 'provider_pending',
             'visibility_payload' => [
                 'operators_contact_hidden' => true,
                 'matched_count' => $aeronaves->count(),

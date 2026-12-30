@@ -331,7 +331,7 @@ class PlataformaVuelosApiTest extends TestCase
             ])
             ->assertCreated()
             ->assertJsonPath('success', true)
-            ->assertJsonPath('flight_request.status', 'operador_asignado');
+            ->assertJsonPath('flight_request.status', 'provider_pending');
 
         $this->assertNotNull($response->json('chat_id'));
     }
@@ -842,6 +842,8 @@ class PlataformaVuelosApiTest extends TestCase
             'id' => $flightRequestId,
             'assigned_provider_id' => $aircraft->provider_id,
             'assigned_aircraft_id' => $aircraft->id,
+            'status' => 'pending',
+            'workflow_status' => 'provider_pending',
         ]);
 
         $this->assertDatabaseHas('request_matches', [
@@ -863,7 +865,8 @@ class PlataformaVuelosApiTest extends TestCase
             ->assertJsonPath('requests.0.id', $flightRequestId)
             ->assertJsonPath('requests.0.provider_id', $aircraft->provider_id)
             ->assertJsonPath('requests.0.aircraft_id', $aircraft->id)
-            ->assertJsonPath('requests.0.workflow_status', 'operador_asignado')
+            ->assertJsonPath('requests.0.status', 'provider_pending')
+            ->assertJsonPath('requests.0.workflow_status', 'provider_pending')
             ->assertJsonPath('requests.0.contract_status', null)
             ->assertJsonPath('requests.0.payment_status', null)
             ->assertJsonPath('requests.0.reservation', null)

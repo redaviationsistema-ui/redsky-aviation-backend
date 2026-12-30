@@ -1490,7 +1490,9 @@ class ClienteControlador extends ControladorBase
             'final_price' => $resolvedSelectedPrice > 0 ? $resolvedSelectedPrice : $solicitud->final_price,
             'pricing_context' => $serverPricing,
             'currency' => $selectedMatch->aircraft?->currency ?: ($solicitud->currency ?: 'USD'),
-            'workflow_status' => 'operador_asignado',
+            // Assignment routes the request to this provider; it is not an
+            // acceptance. Acceptance is recorded by ProviderAcceptanceService.
+            'workflow_status' => 'provider_pending',
             'visibility_payload' => [
                 ...$visibilityPayload,
                 'selected_provider_id' => $selectedMatch->provider_id,
