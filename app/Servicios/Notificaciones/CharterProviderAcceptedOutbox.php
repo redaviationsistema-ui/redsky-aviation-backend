@@ -38,7 +38,7 @@ class CharterProviderAcceptedOutbox
             'recipient_user_id' => $recipientId,
             'idempotency_key' => "charter:provider_accepted:request:{$requestId}:transition:{$transitionUuid}:user:{$recipientId}",
             'payload' => [
-                'title' => 'Proveedor confirmó disponibilidad',
+                'title' => 'Confirmó disponibilidad',
                 'body' => 'Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.',
                 'domain' => 'charter',
                 'event' => 'charter.provider_accepted',
