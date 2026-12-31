@@ -96,12 +96,29 @@ class StripeFlightCheckoutFlowTest extends TestCase
         self::assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
+    public function test_render_test_policy_does_not_require_a_per_user_authorization_record(): void
+    {
+        $this->seed();
+        $this->configureStripe();
+        $context = $this->createFlightPaymentContext();
+        CharterTestPaymentAuthorization::query()->where('user_id', $context['user']->id)->delete();
+
+        $scope = app(\App\Servicios\Pagos\CharterStripeModeResolver::class)
+            ->forNewOperation($context['reservation']->fresh(), $context['user']->id);
+
+        self::assertSame('test', $scope['mode']);
+        self::assertFalse($scope['livemode']);
+        self::assertNull($scope['authorization_id']);
+        $this->assertDatabaseMissing('charter_test_payment_authorizations', ['user_id' => $context['user']->id]);
+    }
+
     public function test_create_checkout_returns_checkout_url_and_updates_pending_state(): void
     {
         $this->seed();
         $this->configureStripe();
 
         $context = $this->createFlightPaymentContext();
+        CharterTestPaymentAuthorization::query()->where('user_id', $context['user']->id)->delete();
 
         $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
         $sessionAlias

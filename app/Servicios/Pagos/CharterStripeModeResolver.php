@@ -3,7 +3,6 @@
 namespace App\Servicios\Pagos;
 
 use App\Modelos\CharterPaymentOperation;
-use App\Modelos\CharterTestPaymentAuthorization;
 use App\Modelos\Reserva;
 
 /** Server-only resolver: clients never supply the Stripe mode. */
@@ -44,16 +43,19 @@ class CharterStripeModeResolver
 
         if ($mode === 'test') {
             abort_unless((bool) config('charter_payments.test_payments_enabled'), 503, 'CHARTER_TEST_PAYMENTS_DISABLED');
-            $authorization = CharterTestPaymentAuthorization::query()->where('user_id', $userId)
-                ->where('active', true)->whereNull('revoked_at')->first();
-            abort_unless($authorization, 403, 'CHARTER_TEST_ACCOUNT_NOT_AUTHORIZED');
             $contract = $reservation->contract;
             abort_unless($contract && strtolower((string) $contract->docusign_status) === 'completed'
                 && $contract->completed_at !== null,
                 409, 'CHARTER_TEST_CONTRACT_NOT_AUTHORIZED');
             $this->assertCredentials('test');
 
-            return ['mode' => 'test', 'livemode' => false, 'authorization_id' => (int) $authorization->id];
+            // TEST access is controlled centrally by the Render-owned mode and
+            // feature flags. Checkout still requires the authenticated reservation
+            // owner and a Laravel-verified completed contract. A TEST webhook is
+            // recorded as a simulation and cannot settle a commercial reservation.
+            // Keep authorization_id null for new operations; the legacy table and
+            // references remain available for historical operation records.
+            return ['mode' => 'test', 'livemode' => false, 'authorization_id' => null];
         }
 
         abort_unless((bool) config('charter_payments.live_payments_enabled'), 503, 'CHARTER_LIVE_PAYMENTS_DISABLED');
@@ -71,9 +73,7 @@ class CharterStripeModeResolver
         abort_unless(in_array($mode, ['test', 'live'], true) && $operation->livemode === ($mode === 'live'),
             409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
         if ($mode === 'test') {
-            $authorization = CharterTestPaymentAuthorization::query()->whereKey($operation->test_authorization_id)
-                ->where('user_id', $operation->user_id)->first();
-            if (config('financial_environment.environment') === 'demo' && ! $authorization) {
+            if (config('financial_environment.environment') === 'demo') {
                 $principal = app(CharterDemoPaymentPrincipal::class)->authorization();
                 abort_unless((int) $operation->test_authorization_id === (int) $principal->id,
                     409, 'CHARTER_DEMO_PAYMENT_PRINCIPAL_MISMATCH');
@@ -82,10 +82,8 @@ class CharterStripeModeResolver
 
                 return ['mode' => 'test', 'livemode' => false, 'authorization_id' => (int) $principal->id];
             }
-            abort_unless($authorization, 409, 'CHARTER_TEST_AUTHORIZATION_REFERENCE_MISSING');
             if ($requireActiveTestAuthorization) {
                 abort_unless((bool) config('charter_payments.test_payments_enabled'), 503, 'CHARTER_TEST_PAYMENTS_DISABLED');
-                abort_unless($authorization->active, 403, 'CHARTER_TEST_AUTHORIZATION_REVOKED');
             }
         }
         $this->assertCredentials($mode);

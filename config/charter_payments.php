@@ -8,14 +8,14 @@ $refundAdmins = $userIds('CHARTER_REFUND_ADMIN_USER_IDS');
 $manualRefundAdmins = $userIds('CHARTER_MANUAL_REFUND_ADMIN_USER_IDS');
 
 return [
-    // Server-owned scope for newly created Charter requests. Existing records
-    // keep the scope persisted on their own rows and are never reclassified.
+    // Server-owned Stripe mode for new Charter payment operations only. It does
+    // not change request, quote, reservation, contract, or Empty Legs scope.
     'mode' => strtolower(trim((string) env('CHARTER_PAYMENT_MODE', 'live'))),
     // Server-side kill switch for any new Charter financial obligation/write.
     // Kept off unless an operator deliberately enables it after release approval.
     'payment_writes_enabled' => (bool) env('CHARTER_PAYMENT_WRITES_ENABLED', false),
-    // Existing Charter writes still require payment_writes_enabled. TEST also
-    // requires an explicitly synthetic reservation and active admin approval.
+    // TEST payment writes require the central TEST switch and verified contract;
+    // reservation ownership and commercial snapshot checks remain in the flow.
     'live_payments_enabled' => (bool) env('CHARTER_LIVE_PAYMENTS_ENABLED', true),
     'test_payments_enabled' => (bool) env('CHARTER_TEST_PAYMENTS_ENABLED', false),
     // Separate kill switch for creating synthetic Charter test fixtures.
