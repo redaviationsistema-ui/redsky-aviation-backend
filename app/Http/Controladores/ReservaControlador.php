@@ -1017,6 +1017,13 @@ class ReservaControlador extends ControladorBase
         $status = strtolower(trim((string) $existing?->docusign_status));
         $envelopeId = trim((string) $existing?->docusign_envelope_id);
         $replacementStage = (string) data_get($existing?->terms_snapshot, 'docusign.replacement_operation.stage', '');
+        // A retry after DocuSign confirmed the old envelope was voided may safely
+        // resume creation of the replacement. The operation is already recorded
+        // against this reservation and the ordinary envelope creation lock below
+        // makes the retry idempotent.
+        if ($replacementStage === 'auto_cancelled_pending_new_envelope') {
+            $request->attributes->set('charter_envelope_replacement_resume', true);
+        }
         if (! $request->attributes->get('charter_envelope_replacement_resume', false)
             && in_array($replacementStage, [
             'inspecting', 'voiding', 'partial_review_required', 'inspection_failed', 'void_failed',
@@ -1051,34 +1058,35 @@ class ReservaControlador extends ControladorBase
             ], 422);
         }
         if ($envelopeId !== '' && in_array($status, ['created', 'sent', 'delivered', 'signing'], true)) {
-            if (! $this->contractEnvelopeDocumentIsCurrent($existing, $contratoPdfServicio)) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
-                    'message' => 'El envelope activo no tiene una versión documental verificable. Se conservó sin cambios y requiere revisión antes de continuar la firma.',
-                    'contract_id' => (int) $existing->id,
-                    'reservation_id' => (int) $reservation->id,
-                    'envelope_id' => $envelopeId,
-                ], 409);
+            $automaticReplacement = $this->replaceUnsignedLegacyCharterEnvelope(
+                $request, $reservation, $existing, $envelopeId, $docuSignServicio, $contratoPdfServicio,
+            );
+            if ($automaticReplacement instanceof \Illuminate\Http\JsonResponse) {
+                return $automaticReplacement;
             }
-            try {
-                $returnUrl = $this->resolveDocuSignReturnUrl($docuSignServicio, (int) $existing->id, (int) $reservation->id, $data);
-                $signingUrl = $docuSignServicio->crearRecipientView(
-                    $envelopeId, (string) $existing->signer_name, (string) $existing->signer_email,
-                    (string) $existing->client_user_id, $returnUrl,
-                );
-            } catch (RuntimeException $exception) {
-                return response()->json(['success' => false, 'message' => $exception->getMessage()], 422);
-            }
+            $existing = $reservation->fresh(['contract'])->contract;
+            $status = strtolower(trim((string) $existing?->docusign_status));
+            $envelopeId = trim((string) $existing?->docusign_envelope_id);
+            if ($envelopeId !== '' && in_array($status, ['created', 'sent', 'delivered', 'signing'], true)) {
+                try {
+                    $returnUrl = $this->resolveDocuSignReturnUrl($docuSignServicio, (int) $existing->id, (int) $reservation->id, $data);
+                    $signingUrl = $docuSignServicio->crearRecipientView(
+                        $envelopeId, (string) $existing->signer_name, (string) $existing->signer_email,
+                        (string) $existing->client_user_id, $returnUrl,
+                    );
+                } catch (RuntimeException $exception) {
+                    return response()->json(['success' => false, 'message' => $exception->getMessage()], 422);
+                }
 
-            return $this->ok([
-                'contract' => $existing,
-                'reservation' => $reservation->fresh(['contract']),
-                'envelope_id' => $envelopeId,
-                'signing_url' => $signingUrl,
-                'recipient_view_url' => $signingUrl,
-                'embedded_signing_url' => $signingUrl,
-            ]);
+                return $this->ok([
+                    'contract' => $existing,
+                    'reservation' => $reservation->fresh(['contract']),
+                    'envelope_id' => $envelopeId,
+                    'signing_url' => $signingUrl,
+                    'recipient_view_url' => $signingUrl,
+                    'embedded_signing_url' => $signingUrl,
+                ]);
+            }
         }
         $this->ensureContractFlowAvailability($reservation);
         $contract = $this->buildReservationContract($reservation, $shouldRegenerate);
@@ -1346,9 +1354,16 @@ class ReservaControlador extends ControladorBase
                     if (! hash_equals((string) data_get($terms, 'docusign.envelope_transaction_id'), (string) $creation['transaction_id'])) {
                         throw new RuntimeException('La identidad de la solicitud de envelope cambió antes de persistir la respuesta.');
                     }
+                    $replacementOperation = (array) data_get($terms, 'docusign.replacement_operation', []);
+                    if (($replacementOperation['stage'] ?? null) === 'auto_cancelled_pending_new_envelope') {
+                        $terms['docusign']['replacement_operation'] = [...$replacementOperation,
+                            'stage' => 'auto_completed', 'new_envelope_id' => $envelopeId,
+                            'completed_at' => now()->toIso8601String()];
+                    }
                     $lockedContract->forceFill([
                         'status' => 'sent', 'docusign_status' => 'sent',
                         'docusign_envelope_id' => $envelopeId,
+                        'terms_snapshot' => $terms,
                         'contract_pdf_path' => $creation['pdf_path'],
                         'document_url' => $creation['pdf_path'],
                         'generated_at' => $lockedContract->generated_at ?: now(),
@@ -1434,6 +1449,211 @@ class ReservaControlador extends ControladorBase
                 'refresh' => 'contract_status',
             ],
         );
+    }
+
+    /** Replace an unsigned stale Charter envelope only after live DocuSign verification. */
+    private function replaceUnsignedLegacyCharterEnvelope(
+        Request $request,
+        Reserva $reservation,
+        ContratoReserva $contract,
+        string $envelopeId,
+        DocuSignServicio $docuSign,
+        ContratoPdfServicio $pdf,
+    ): ?\Illuminate\Http\JsonResponse {
+        if ($contract->completed_at || filled($contract->signed_pdf_path)) {
+            return response()->json(['success' => false, 'code' => 'COMPLETED_CONTRACT_IMMUTABLE'], 409);
+        }
+        $keyHash = hash('sha256', 'charter-auto-v2:'.$contract->id.':'.$envelopeId);
+        $claim = DB::transaction(function () use ($reservation, $contract, $envelopeId, $keyHash) {
+            Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+            $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+            $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+            $docusign = (array) ($terms['docusign'] ?? []);
+            $operation = (array) ($docusign['replacement_operation'] ?? []);
+            if (($operation['stage'] ?? null) === 'auto_cancelled_pending_new_envelope'
+                && blank($locked->docusign_envelope_id)) return ['resume' => true];
+            $operationStage = (string) ($operation['stage'] ?? '');
+            $operationUpdatedAt = $operation['updated_at'] ?? $operation['requested_at'] ?? null;
+            $operationIsRecent = false;
+            if (in_array($operationStage, ['auto_inspecting', 'auto_voiding'], true) && $operationUpdatedAt) {
+                try {
+                    $operationIsRecent = \Illuminate\Support\Carbon::parse($operationUpdatedAt)->gt(now()->subSeconds(60));
+                } catch (Throwable) {
+                    $operationIsRecent = true;
+                }
+            }
+            if ($operationIsRecent) return ['busy' => true];
+            if ($operationStage === 'auto_voiding') return ['recover' => $operation];
+            if ((string) $locked->docusign_envelope_id !== $envelopeId
+                || ! in_array(strtolower((string) $locked->docusign_status), ['created', 'sent', 'delivered', 'signing'], true)
+                || $locked->completed_at || filled($locked->signed_pdf_path)) return ['changed' => true];
+            $docusign['replacement_operation'] = ['automatic' => true, 'key_hash' => $keyHash,
+                'stage' => 'auto_inspecting', 'envelope_id' => $envelopeId,
+                'reason' => 'Automatic upgrade to '.ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                'requested_at' => now()->toIso8601String(), 'updated_at' => now()->toIso8601String()];
+            $terms['docusign'] = $docusign;
+            $locked->forceFill(['terms_snapshot' => $terms])->save();
+            return ['claimed' => true];
+        }, 3);
+        if (! empty($claim['resume'])) {
+            $request->attributes->set('charter_envelope_replacement_resume', true);
+            return null;
+        }
+        $recoveryOperation = (array) ($claim['recover'] ?? []);
+        if (! empty($claim['busy'])) return response()->json(['success' => false,
+            'code' => 'CONTRACT_ENVELOPE_REPLACEMENT_IN_PROGRESS',
+            'message' => 'Estamos verificando el contrato anterior antes de abrir la versión vigente. Intenta nuevamente en unos segundos.'], 409);
+        if (! empty($claim['changed'])) return response()->json(['success' => false, 'code' => 'CONTRACT_ENVELOPE_CHANGED'], 409);
+
+        try {
+            $remote = $docuSign->inspeccionarEnvelopeCharter($envelopeId);
+        } catch (Throwable $exception) {
+            $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_review_required', ['exception' => get_class($exception)]);
+            return response()->json(['success' => false, 'code' => 'CHARTER_ENVELOPE_INSPECTION_FAILED',
+                'message' => 'No se pudo confirmar el estado del contrato en DocuSign. No se realizó ningún cambio; vuelve a intentarlo.'], 503);
+        }
+
+        $remoteStatus = strtolower((string) ($remote['status'] ?? 'unknown'));
+        $recipientStates = (array) ($remote['recipients'] ?? []);
+        $pending = ['created', 'sent', 'delivered'];
+        $alreadyVoidedDuringRecovery = $recoveryOperation !== [] && $remoteStatus === 'voided';
+        $recipientsUntouched = $recipientStates !== [] && collect($recipientStates)->every(
+            fn ($r) => in_array(strtolower((string) ($r['status'] ?? 'unknown')), $pending, true));
+        if ((! in_array($remoteStatus, $pending, true) && ! $alreadyVoidedDuringRecovery)
+            || (! $alreadyVoidedDuringRecovery && ! $recipientsUntouched)) {
+            $stage = $remoteStatus === 'completed' || collect($recipientStates)->contains(
+                fn ($r) => strtolower((string) ($r['status'] ?? '')) === 'completed')
+                ? 'partial_review_required' : 'auto_review_required';
+            $this->recordAutomaticReplacementStage($contract, $keyHash, $stage,
+                ['remote_status' => $remoteStatus, 'recipient_states' => $recipientStates]);
+            return response()->json(['success' => false, 'code' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
+                'message' => 'DocuSign indica actividad o un estado que requiere revisión. El contrato anterior se conservó sin cambios.',
+                'contract_id' => (int) $contract->id, 'reservation_id' => (int) $reservation->id, 'envelope_id' => $envelopeId], 409);
+        }
+        $remoteHash = strtolower(trim((string) data_get($remote, 'document.sha256', '')));
+        if (! preg_match('/^[a-f0-9]{64}$/', $remoteHash)) {
+            $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_review_required', ['remote_status' => $remoteStatus]);
+            return response()->json(['success' => false, 'code' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
+                'message' => 'No se pudo verificar la versión del PDF en DocuSign. El contrato anterior se conservó sin cambios.'], 409);
+        }
+        $termsBeforeReplacement = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
+        $documentBeforeReplacement = (array) ($termsBeforeReplacement['contract_document'] ?? []);
+        try {
+            $localCurrentHash = filled($contract->contract_pdf_path)
+                ? strtolower((string) $pdf->sha256((string) $contract->contract_pdf_path)) : '';
+        } catch (Throwable) {
+            $localCurrentHash = '';
+        }
+        if ($this->contractPdfIsCurrent($contract, $pdf)
+            && preg_match('/^[a-f0-9]{64}$/', $localCurrentHash)
+            && hash_equals($localCurrentHash, $remoteHash)) {
+            DB::transaction(function () use ($reservation, $contract, $envelopeId, $keyHash, $termsBeforeReplacement, $documentBeforeReplacement): void {
+                Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+                $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+                $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+                $docusign = (array) ($terms['docusign'] ?? []);
+                $operation = (array) ($docusign['replacement_operation'] ?? []);
+                if ((string) $locked->docusign_envelope_id !== $envelopeId || ($operation['key_hash'] ?? null) !== $keyHash) {
+                    throw new RuntimeException('Contract changed during remote PDF verification.');
+                }
+                $document = (array) ($terms['contract_document'] ?? $documentBeforeReplacement);
+                $docusign['template_version'] = $document['template_version'] ?? ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION;
+                $docusign['document_version'] = (int) ($document['document_version'] ?? 1);
+                $docusign['pdf_path_for_envelope'] = $locked->contract_pdf_path;
+                $docusign['pdf_sha256_for_envelope'] = $document['pdf_sha256'] ?? null;
+                $docusign['replacement_operation'] = [...$operation, 'stage' => 'auto_verified_current',
+                    'verified_remote_document_sha256' => $document['pdf_sha256'] ?? null,
+                    'verified_at' => now()->toIso8601String()];
+                $terms['docusign'] = $docusign;
+                $locked->forceFill(['terms_snapshot' => $terms])->save();
+            }, 3);
+            return null;
+        }
+        try {
+            $documentId = trim((string) data_get($remote, 'document.document_id', '1')) ?: '1';
+            $stagedPath = trim((string) ($recoveryOperation['staged_pdf_path'] ?? ''));
+            $stagedHash = strtolower((string) ($recoveryOperation['staged_pdf_sha256'] ?? ''));
+            if ($stagedPath !== '' && $stagedHash !== '' && hash_equals($remoteHash, $stagedHash)
+                && hash_equals($remoteHash, strtolower($pdf->sha256($stagedPath)))) {
+                $archive = ['path' => $stagedPath, 'sha256' => $stagedHash];
+            } else {
+                $bytes = $docuSign->descargarDocumentoEnvelopeCharter($envelopeId, $documentId);
+                if (! hash_equals($remoteHash, hash('sha256', $bytes))) throw new RuntimeException('Remote PDF hash mismatch.');
+                $archive = $pdf->archivarDocumentoEnvelope((int) $reservation->id, $envelopeId, $bytes);
+            }
+            if (! hash_equals($remoteHash, strtolower((string) ($archive['sha256'] ?? '')))) throw new RuntimeException('Archived PDF hash mismatch.');
+        } catch (Throwable $exception) {
+            $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_review_required',
+                ['exception' => get_class($exception), 'remote_document_sha256' => $remoteHash]);
+            return response()->json(['success' => false, 'code' => 'ENVELOPE_DOCUMENT_ARCHIVE_FAILED',
+                'message' => 'No se pudo preservar y verificar el PDF anterior. El envelope sigue vigente y no se creó otro.'], 503);
+        }
+        $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_voiding', [
+            'staged_pdf_path' => $archive['path'], 'staged_pdf_sha256' => $remoteHash,
+            'remote_status' => $remoteStatus, 'recipient_states' => $recipientStates]);
+        try {
+            if ($remoteStatus !== 'voided') {
+                $docuSign->cancelarEnvelopeCharter($envelopeId,
+                    'Actualización automática al contrato Charter '.ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION);
+            }
+            $afterCancel = $remoteStatus === 'voided' ? $remote : $docuSign->inspeccionarEnvelopeCharter($envelopeId);
+            if (strtolower((string) ($afterCancel['status'] ?? 'unknown')) !== 'voided') {
+                throw new RuntimeException('DocuSign did not confirm voided status.');
+            }
+        } catch (Throwable $exception) {
+            $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_voiding', [
+                'exception' => get_class($exception), 'staged_pdf_path' => $archive['path'], 'staged_pdf_sha256' => $remoteHash]);
+            return response()->json(['success' => false, 'code' => 'DOCUSIGN_ENVELOPE_CANCELLATION_UNCONFIRMED',
+                'message' => 'DocuSign no confirmó la cancelación del contrato anterior. Se conservó su historial y no se creó otro envelope.'], 503);
+        }
+
+        DB::transaction(function () use ($reservation, $contract, $envelopeId, $remote, $remoteHash, $archive, $keyHash, $afterCancel) {
+            Reserva::query()->whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+            $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+            $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+            $docusign = (array) ($terms['docusign'] ?? []);
+            $operation = (array) ($docusign['replacement_operation'] ?? []);
+            if (($operation['key_hash'] ?? null) !== $keyHash || (string) $locked->docusign_envelope_id !== $envelopeId
+                || $locked->completed_at || filled($locked->signed_pdf_path)) throw new RuntimeException('Contract changed during replacement.');
+            $history = array_values((array) ($terms['envelope_history'] ?? []));
+            if (! collect($history)->contains(fn ($item) => (string) ($item['envelope_id'] ?? '') === $envelopeId)) {
+                $document = (array) ($terms['contract_document'] ?? []);
+                $history[] = ['envelope_id' => $envelopeId, 'remote_status_before_replacement' => $remote['status'] ?? 'unknown',
+                    'remote_document_sha256' => $remoteHash, 'remote_document_id' => data_get($remote, 'document.document_id'),
+                    'archived_remote_pdf_path' => $archive['path'], 'local_pdf_path' => $locked->contract_pdf_path,
+                    'local_pdf_sha256' => $document['pdf_sha256'] ?? null, 'template_version' => $document['template_version'] ?? null,
+                    'document_version' => $document['document_version'] ?? null, 'envelope_created_at' => $remote['created_at'] ?? null,
+                    'envelope_status_changed_at' => data_get($afterCancel, 'status_changed_at') ?? ($remote['status_changed_at'] ?? null),
+                    'recipient_states' => $remote['recipients'] ?? [],
+                    'replacement_reason' => 'Automatic upgrade to '.ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                    'replaced_automatically' => true, 'voided_at' => now()->toIso8601String()];
+            }
+            $terms['envelope_history'] = $history;
+            $docusign['previous_envelope_ids'] = array_values(array_unique([...((array) ($docusign['previous_envelope_ids'] ?? [])), $envelopeId]));
+            $docusign['replacement_operation'] = [...$operation, 'stage' => 'auto_cancelled_pending_new_envelope',
+                'cancelled_at' => now()->toIso8601String()];
+            $terms['docusign'] = $docusign;
+            $locked->forceFill(['status' => 'generated', 'docusign_status' => 'voided', 'docusign_envelope_id' => null,
+                'terms_snapshot' => $terms])->save();
+        }, 3);
+        $request->attributes->set('charter_envelope_replacement_resume', true);
+        return null;
+    }
+
+    private function recordAutomaticReplacementStage(ContratoReserva $contract, string $keyHash, string $stage, array $metadata = []): void
+    {
+        DB::transaction(function () use ($contract, $keyHash, $stage, $metadata): void {
+            $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->first();
+            if (! $locked) return;
+            $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+            $docusign = (array) ($terms['docusign'] ?? []);
+            $operation = (array) ($docusign['replacement_operation'] ?? []);
+            if (($operation['key_hash'] ?? null) !== $keyHash) return;
+            $docusign['replacement_operation'] = [...$operation, ...$metadata, 'stage' => $stage,
+                'updated_at' => now()->toIso8601String()];
+            $terms['docusign'] = $docusign;
+            $locked->forceFill(['terms_snapshot' => $terms])->save();
+        }, 3);
     }
 
     public function signContract(

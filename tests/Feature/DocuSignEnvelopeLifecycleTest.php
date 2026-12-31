@@ -168,6 +168,10 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->twice()->andReturnTrue();
         $docuSign->shouldReceive('construirReturnUrl')->twice()->andReturn('https://example.test/return');
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+            'status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
+            'document' => ['document_id' => '1', 'sha256' => hash('sha256', self::PDF_FIXTURE_CONTENT)],
+        ]);
         $docuSign->shouldReceive('configurationDiagnostics')->andReturn([]);
         $docuSign->shouldReceive('runtimeDiagnosticsFromException')->andReturn([]);
         $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->once()->andReturn('env-view-retry');
@@ -197,6 +201,10 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
     {
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->times($requestTimes)->andReturnTrue();
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->zeroOrMoreTimes()->andReturn([
+            'status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
+            'document' => ['document_id' => '1', 'sha256' => hash('sha256', self::PDF_FIXTURE_CONTENT)],
+        ]);
         $docuSign->shouldReceive('construirReturnUrl')->andReturn('https://example.test/contract-return');
         $docuSign->shouldReceive('configurationDiagnostics')->andReturn(['ok' => true, 'checks' => [], 'missing' => []]);
         $docuSign->shouldReceive('runtimeDiagnosticsFromException')->andReturn([]);
@@ -218,30 +226,123 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $this->app->instance(ContratoPdfServicio::class, $pdf);
     }
 
-    public function test_legacy_active_envelope_is_blocked_without_being_replaced_or_cancelled(): void
+    public function test_legacy_unsigned_active_envelope_is_archived_and_automatically_upgraded(): void
     {
+        \Illuminate\Support\Facades\Storage::fake('charter_private');
         $context = $this->createContractContext();
         $context['contract']->update([
             'status' => 'sent', 'docusign_status' => 'sent', 'docusign_envelope_id' => 'env-legacy-active',
         ]);
+        $this->markEnvelopeDocumentCurrent($context['contract'], 'contracts/current-charter-v2.pdf');
         $docuSign = Mockery::mock(DocuSignServicio::class);
-        $docuSign->shouldReceive('estaConfigurado')->twice()->andReturnTrue();
-        $docuSign->shouldReceive('crearRecipientView')->never();
-        $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->never();
+        $oldPdf = "%PDF-1.4\nlegacy charter\n%%EOF";
+        $oldHash = hash('sha256', $oldPdf);
+        $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->twice()->with('env-legacy-active')->andReturn(
+            ['status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
+                'created_at' => '2026-12-01T10:00:00Z', 'status_changed_at' => '2026-12-02T10:00:00Z',
+                'document' => ['document_id' => '1', 'sha256' => $oldHash]],
+            ['status' => 'voided', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
+                'status_changed_at' => '2026-12-31T10:00:00Z',
+                'document' => ['document_id' => '1', 'sha256' => $oldHash]],
+        );
+        $docuSign->shouldReceive('descargarDocumentoEnvelopeCharter')->once()->with('env-legacy-active', '1')->andReturn($oldPdf);
+        $docuSign->shouldReceive('cancelarEnvelopeCharter')->once()->with('env-legacy-active', Mockery::type('string'))->andReturn(['status' => 'voided']);
+        $docuSign->shouldReceive('construirReturnUrl')->once()->andReturn('https://example.test/return');
+        $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->once()->andReturn('env-charter-v2');
+        $docuSign->shouldReceive('crearRecipientView')->once()->andReturn('https://example.test/sign');
         $this->app->instance(DocuSignServicio::class, $docuSign);
+        $newPdfPath = $this->makePdfFixture();
+        $currentPdfHash = hash('sha256', self::PDF_FIXTURE_CONTENT);
+        $pdf = Mockery::mock(ContratoPdfServicio::class)->makePartial();
+        $pdf->shouldReceive('sha256')->with('contracts/current-charter-v2.pdf')->zeroOrMoreTimes()->andReturn($currentPdfHash);
+        $pdf->shouldReceive('sha256')->with('contracts/reservations/'.$context['reservation']->id.'/envelope-history/env-legacy-active_x.pdf')
+            ->zeroOrMoreTimes()->andReturn($oldHash);
+        $pdf->shouldReceive('archivarDocumentoEnvelope')->once()->andReturn([
+            'path' => 'contracts/reservations/'.$context['reservation']->id.'/envelope-history/env-legacy-active_x.pdf', 'sha256' => $oldHash]);
+        $pdf->shouldReceive('guardarContratoReserva')->never();
+        $pdf->shouldReceive('rutaAbsolutaContratoReserva')->andReturn($newPdfPath);
+        $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
+        $this->app->instance(ContratoPdfServicio::class, $pdf);
 
         $this->withHeader('Authorization', 'Bearer '.$context['token'])
             ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign')
-            ->assertStatus(409)
-            ->assertJsonPath('code', 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED')
-            ->assertJsonPath('envelope_id', 'env-legacy-active');
-        $this->withHeader('Authorization', 'Bearer '.$context['token'])
-            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign', ['regenerate' => true])
-            ->assertStatus(409)
-            ->assertJsonPath('code', 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED');
+            ->assertOk()->assertJsonPath('envelope_id', 'env-charter-v2')
+            ->assertJsonPath('signing_url', 'https://example.test/sign');
 
-        self::assertSame('env-legacy-active', $context['contract']->fresh()->docusign_envelope_id);
-        self::assertSame('sent', $context['contract']->fresh()->docusign_status);
+        $fresh = $context['contract']->fresh();
+        self::assertSame('env-charter-v2', $fresh->docusign_envelope_id);
+        self::assertSame('env-legacy-active', data_get($fresh->terms_snapshot, 'envelope_history.0.envelope_id'));
+        self::assertSame($oldHash, data_get($fresh->terms_snapshot, 'envelope_history.0.remote_document_sha256'));
+        self::assertSame('auto_completed', data_get($fresh->terms_snapshot, 'docusign.replacement_operation.stage'));
+    }
+
+    public function test_legacy_envelope_with_partial_signature_is_not_automatically_cancelled(): void
+    {
+        $context = $this->createContractContext();
+        $context['contract']->update(['status' => 'sent', 'docusign_status' => 'sent', 'docusign_envelope_id' => 'env-legacy-partial']);
+        $docuSign = Mockery::mock(DocuSignServicio::class);
+        $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+            'status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'completed']],
+            'document' => ['document_id' => '1', 'sha256' => str_repeat('a', 64)],
+        ]);
+        $docuSign->shouldReceive('cancelarEnvelopeCharter')->never();
+        $docuSign->shouldReceive('descargarDocumentoEnvelopeCharter')->never();
+        $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->never();
+        $this->app->instance(DocuSignServicio::class, $docuSign);
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign')
+            ->assertStatus(409)->assertJsonPath('code', 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED');
+        self::assertSame('env-legacy-partial', $context['contract']->fresh()->docusign_envelope_id);
+    }
+
+    public function test_automatic_replacement_recovers_when_old_envelope_was_voided_before_local_commit(): void
+    {
+        $context = $this->createContractContext();
+        $oldPdf = "%PDF-1.4\nlegacy charter\n%%EOF";
+        $oldHash = hash('sha256', $oldPdf);
+        $archivePath = 'contracts/reservations/'.$context['reservation']->id.'/envelope-history/env-auto-recovery.pdf';
+        $context['contract']->update([
+            'status' => 'sent', 'docusign_status' => 'sent', 'docusign_envelope_id' => 'env-auto-recovery',
+            'terms_snapshot' => ['docusign' => ['replacement_operation' => [
+                'automatic' => true, 'key_hash' => hash('sha256', 'charter-auto-v2:'.$context['contract']->id.':env-auto-recovery'),
+                'stage' => 'auto_voiding', 'envelope_id' => 'env-auto-recovery',
+                'staged_pdf_path' => $archivePath, 'staged_pdf_sha256' => $oldHash,
+            ]]],
+        ]);
+        $docuSign = Mockery::mock(DocuSignServicio::class);
+        $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+            'status' => 'voided', 'status_changed_at' => '2026-12-31T10:00:00Z',
+            'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
+            'document' => ['document_id' => '1', 'sha256' => $oldHash],
+        ]);
+        $docuSign->shouldReceive('descargarDocumentoEnvelopeCharter')->never();
+        $docuSign->shouldReceive('cancelarEnvelopeCharter')->never();
+        $docuSign->shouldReceive('construirReturnUrl')->once()->andReturn('https://example.test/return');
+        $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->once()->andReturn('env-auto-recovered-v2');
+        $docuSign->shouldReceive('crearRecipientView')->once()->andReturn('https://example.test/sign');
+        $this->app->instance(DocuSignServicio::class, $docuSign);
+
+        $newPdfPath = $this->makePdfFixture();
+        $newHash = hash_file('sha256', $newPdfPath);
+        $pdf = Mockery::mock(ContratoPdfServicio::class)->makePartial();
+        $pdf->shouldReceive('sha256')->with($archivePath)->once()->andReturn($oldHash);
+        $pdf->shouldReceive('sha256')->with('contracts/reservations/fake-lifecycle.pdf')->zeroOrMoreTimes()->andReturn($newHash);
+        $pdf->shouldReceive('archivarDocumentoEnvelope')->never();
+        $pdf->shouldReceive('guardarContratoReserva')->once()->andReturn('contracts/reservations/fake-lifecycle.pdf');
+        $pdf->shouldReceive('rutaAbsolutaContratoReserva')->andReturn($newPdfPath);
+        $pdf->shouldReceive('limpiarRutaAbsoluta')->zeroOrMoreTimes();
+        $this->app->instance(ContratoPdfServicio::class, $pdf);
+
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->postJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/contrato/docusign')
+            ->assertOk()->assertJsonPath('envelope_id', 'env-auto-recovered-v2');
+        $fresh = $context['contract']->fresh();
+        self::assertSame('env-auto-recovered-v2', $fresh->docusign_envelope_id);
+        self::assertSame($archivePath, data_get($fresh->terms_snapshot, 'envelope_history.0.archived_remote_pdf_path'));
+        self::assertSame($oldHash, data_get($fresh->terms_snapshot, 'envelope_history.0.remote_document_sha256'));
     }
 
     public function test_legacy_unsigned_pdf_is_archived_and_replaced_with_versioned_current_pdf(): void
