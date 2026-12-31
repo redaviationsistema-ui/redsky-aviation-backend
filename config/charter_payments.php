@@ -8,6 +8,9 @@ $refundAdmins = $userIds('CHARTER_REFUND_ADMIN_USER_IDS');
 $manualRefundAdmins = $userIds('CHARTER_MANUAL_REFUND_ADMIN_USER_IDS');
 
 return [
+    // Server-owned scope for newly created Charter requests. Existing records
+    // keep the scope persisted on their own rows and are never reclassified.
+    'mode' => strtolower(trim((string) env('CHARTER_PAYMENT_MODE', 'live'))),
     // Server-side kill switch for any new Charter financial obligation/write.
     // Kept off unless an operator deliberately enables it after release approval.
     'payment_writes_enabled' => (bool) env('CHARTER_PAYMENT_WRITES_ENABLED', false),

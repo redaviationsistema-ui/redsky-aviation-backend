@@ -183,6 +183,31 @@ class ReservaControlador extends ControladorBase
 
         $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
 
+        $storedStripeOperation = \App\Modelos\CharterPaymentOperation::query()
+            ->where('reservation_id', $reservation->id)
+            ->orderByDesc('generation')
+            ->first(['id', 'stripe_mode', 'livemode', 'generation', 'state']);
+        $attemptedPaymentMode = $storedStripeOperation
+            ? (string) $storedStripeOperation->stripe_mode
+            : ($reservation->is_test ? 'test' : 'live');
+        $selectedSecretVariable = match ($attemptedPaymentMode) {
+            'test' => 'STRIPE_TEST_SECRET_KEY',
+            'live' => 'STRIPE_SECRET_KEY',
+            default => null,
+        };
+        $selectedSecretValue = $attemptedPaymentMode === 'test'
+            ? trim((string) config('services.stripe.test_secret'))
+            : ($attemptedPaymentMode === 'live' ? trim((string) config('services.stripe.secret')) : '');
+        $selectedSecretType = match (true) {
+            $selectedSecretValue === '' => 'absent',
+            $attemptedPaymentMode === 'test'
+                && preg_match('/^sk_test_[A-Za-z0-9_]+$/D', $selectedSecretValue) === 1 => 'TEST',
+            $attemptedPaymentMode === 'live'
+                && preg_match('/^(?:sk|rk)_live_[A-Za-z0-9_]+$/D', $selectedSecretValue) === 1 => 'LIVE',
+            preg_match('/^(?:sk|rk)_(?:test|live)_[A-Za-z0-9_]+$/D', $selectedSecretValue) === 1 => 'opposite_mode',
+            default => 'invalid',
+        };
+
         $stripeModeError = null;
         $stripeModeErrorStatus = 503;
         $stripeMode = null;
@@ -215,6 +240,16 @@ class ReservaControlador extends ControladorBase
             'flight_request_id' => $reservation->flight_request_id,
             'reservation_id' => $reservation->id,
             'user_id' => $request->user()?->id,
+            'financial_environment' => config('financial_environment.environment'),
+            'reservation_is_test' => (bool) $reservation->is_test,
+            'persisted_operation_id' => $storedStripeOperation?->id,
+            'persisted_operation_mode' => $storedStripeOperation?->stripe_mode,
+            'persisted_operation_livemode' => $storedStripeOperation?->livemode,
+            'persisted_operation_generation' => $storedStripeOperation?->generation,
+            'attempted_payment_mode' => $attemptedPaymentMode,
+            'selected_secret_variable' => $selectedSecretVariable,
+            'selected_secret_type' => $selectedSecretType,
+            'configuration_cached' => app()->configurationIsCached(),
             'payment_mode' => $stripeMode,
             'authorized' => $authorized,
             'stripe_configuration_error' => $stripeModeError,
@@ -298,7 +333,7 @@ class ReservaControlador extends ControladorBase
                     return [$existing, $flightRequest];
                 }
 
-                if ($quote->aircraft_id) {
+                if ($quote->aircraft_id && ! $flightRequest->is_test) {
                     DB::table('aircraft')
                         ->where('id', $quote->aircraft_id)
                         ->lockForUpdate()
@@ -321,6 +356,7 @@ class ReservaControlador extends ControladorBase
                         'currency' => $quote->currency ?? 'USD',
                     ]
                 );
+                app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markReservationScope($reservation);
 
                 $flightRequest->update(['status' => 'reserved']);
 
@@ -365,15 +401,17 @@ class ReservaControlador extends ControladorBase
 
                 abort_if($amount <= 0, 422, 'La solicitud no tiene un monto valido para crear la reserva.');
 
-                DB::table('aircraft')
-                    ->where('id', (int) $flightRequest->assigned_aircraft_id)
-                    ->lockForUpdate()
-                    ->get();
+                if (! $flightRequest->is_test) {
+                    DB::table('aircraft')
+                        ->where('id', (int) $flightRequest->assigned_aircraft_id)
+                        ->lockForUpdate()
+                        ->get();
 
-                $this->ensureAircraftAvailableForContractEntry(
-                    (int) ($acceptedQuote?->aircraft_id ?? $flightRequest->assigned_aircraft_id),
-                    $flightRequest
-                );
+                    $this->ensureAircraftAvailableForContractEntry(
+                        (int) ($acceptedQuote?->aircraft_id ?? $flightRequest->assigned_aircraft_id),
+                        $flightRequest
+                    );
+                }
 
                 $reservation = Reserva::create([
                     'client_id' => $request->user()->id,
@@ -389,7 +427,9 @@ class ReservaControlador extends ControladorBase
                 app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markReservationScope($reservation);
             }
 
-            $this->ensureReservationAircraftAvailabilityForContractStage($reservation, $flightRequest);
+            if (! $flightRequest->is_test) {
+                $this->ensureReservationAircraftAvailabilityForContractStage($reservation, $flightRequest);
+            }
 
             $flightRequest->update([
                 'status' => 'reserved',
@@ -406,15 +446,17 @@ class ReservaControlador extends ControladorBase
         $reservation = $this->commercialSnapshotService->persistIfMissing($reservation);
         $commissionBaseAmount = (float) (data_get($flightRequest->pricing_context, 'flight_cost') ?? $reservation->total_amount);
 
-        Comision::firstOrCreate(
-            ['reservation_id' => $reservation->id],
-            [
-                'provider_id' => $reservation->provider_id,
-                'platform_fee' => round($commissionBaseAmount * 0.10, 2),
-                'provider_amount' => round($commissionBaseAmount * 0.90, 2),
-                'status' => 'held',
-            ]
-        );
+        if (! $reservation->is_test) {
+            Comision::firstOrCreate(
+                ['reservation_id' => $reservation->id],
+                [
+                    'provider_id' => $reservation->provider_id,
+                    'platform_fee' => round($commissionBaseAmount * 0.10, 2),
+                    'provider_amount' => round($commissionBaseAmount * 0.90, 2),
+                    'status' => 'held',
+                ]
+            );
+        }
         $this->buildReservationContract($reservation);
         $this->writeAudit($request, 'create', 'reservations', 'Reserva creada o recuperada para el flujo del cliente.');
 
@@ -714,19 +756,34 @@ class ReservaControlador extends ControladorBase
         $reservation = $this->resolveReservation($reservation);
         $this->authorizeReservationClient($request, $reservation);
         if ($reservation->is_test) {
-            abort_unless(config('financial_environment.environment') === 'demo', 409, 'CHARTER_TEST_CONTRACT_GENERATION_NOT_IMPLEMENTED');
+            if (app(\App\Servicios\Pagos\CharterTestOperationScopeService::class)->mode() === 'test') {
+                app(\App\Servicios\Pagos\CharterTestOperationScopeService::class)->assertAuthorized($request->user());
+                return $this->idempotencyService->replayOrRun(
+                    $request,
+                    'charter.test-contract.generate',
+                    'test-contract:'.$reservation->id,
+                    ['reservation_id' => $reservation->id, 'synthetic' => true],
+                    function () use ($request, $reservation) {
+                        $contract = $this->buildReservationContract($reservation);
+                        $this->writeAudit($request, 'generate_test', 'reservation_contracts',
+                            'Registro contractual Charter TEST sintético; sin validez comercial ni envelope DocuSign.');
+
+                        return $this->ok(['contract' => $contract->fresh(), 'reservation' => $reservation->fresh()]);
+                    },
+                );
+            }
             app(\App\Servicios\Pagos\FinancialEnvironmentIdentityResolver::class)->assertDemoIdentity();
             $data = $request->validate(['accept_demo_terms' => ['required', 'accepted']]);
 
             return $this->idempotencyService->replayOrRun(
                 $request,
-                'charter.demo-contract.accept',
-                'demo-contract:'.$reservation->id,
-                ['reservation_id' => $reservation->id, 'accept_demo_terms' => (bool) $data['accept_demo_terms']],
+                'charter.test-contract.accept',
+                'test-contract:'.$reservation->id,
+                ['reservation_id' => $reservation->id, 'accept_test_terms' => (bool) ($data['accept_test_terms'] ?? $data['accept_demo_terms'] ?? false)],
                 function () use ($request, $reservation) {
                     $contract = $this->acceptSyntheticDemoContract($reservation, (int) $request->user()->id);
-                    $this->writeAudit($request, 'accept_demo', 'reservation_contracts',
-                        'Contrato sintético DEMO aceptado; no tiene validez comercial.');
+                    $this->writeAudit($request, 'accept_test', 'reservation_contracts',
+                        'Contrato sintético Charter TEST aceptado; no tiene validez comercial.');
 
                     return $this->ok(['contract' => $contract, 'reservation' => $reservation->fresh()]);
                 },
@@ -766,7 +823,7 @@ class ReservaControlador extends ControladorBase
 
             $snapshot = [...(array) $locked->commercial_snapshot,
                 'commercial_snapshot_hash' => (string) $locked->commercial_snapshot_hash,
-                'demo_contract' => ['synthetic' => true, 'commercially_valid' => false,
+                    'demo_contract' => ['synthetic' => true, 'commercially_valid' => false,
                     'accepted_by_user_id' => $clientId, 'accepted_at' => now()->toIso8601String()],
             ];
             $attributes = [
@@ -1891,8 +1948,66 @@ class ReservaControlador extends ControladorBase
             $locked = Reserva::query()->lockForUpdate()->findOrFail($reservation->id);
             $locked->setRelation('contract', $locked->contract()->lockForUpdate()->first());
 
+            if ($locked->is_test
+                && app(\App\Servicios\Pagos\CharterTestOperationScopeService::class)->mode() === 'test') {
+                app(\App\Servicios\Pagos\CharterTestOperationScopeService::class)->assertAuthorized(
+                    $locked->client()->firstOrFail(),
+                );
+
+                return $this->buildSyntheticCharterTestContract($locked);
+            }
+
             return $this->performBuildReservationContract($locked, $regenerate);
         });
+    }
+
+    private function buildSyntheticCharterTestContract(Reserva $reservation): ContratoReserva
+    {
+        $existing = $reservation->contract;
+        if ($existing && $existing->is_test && $existing->completed_at
+            && data_get($existing->terms_snapshot, 'charter_test_contract.synthetic') === true) {
+            return $existing;
+        }
+        abort_if($existing && filled($existing->docusign_envelope_id), 409, 'CHARTER_TEST_REAL_ENVELOPE_FORBIDDEN');
+
+        $reservation = $this->commercialSnapshotService->persistIfMissing($reservation);
+        $snapshot = [
+            ...(array) $reservation->commercial_snapshot,
+            'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash,
+            'reservation_code' => $reservation->reservation_code,
+            'itinerary_segments' => $this->contractItinerarySegments($reservation),
+            'charter_test_contract' => [
+                'synthetic' => true,
+                'commercially_valid' => false,
+                'signature_simulated' => true,
+                'environment' => 'test',
+            ],
+        ];
+        $attributes = [
+            'contract_code' => $existing?->contract_code ?: 'TST-CTR-'.$reservation->id,
+            'status' => 'completed',
+            'terms_snapshot' => $snapshot,
+            'docusign_envelope_id' => null,
+            'docusign_status' => 'completed',
+            'signed_by_user_id' => null,
+            'client_user_id' => $reservation->client_id,
+            'signer_name' => 'Synthetic Charter TEST record',
+            'signer_email' => null,
+            'generated_at' => now(),
+            'signed_at' => null,
+            'completed_at' => now(),
+        ];
+        if ($existing) {
+            abort_if($existing->completed_at || strtolower((string) $existing->docusign_status) === 'completed',
+                409, 'CHARTER_TEST_COMPLETED_CONTRACT_IMMUTABLE');
+            $existing->forceFill($attributes)->save();
+            $contract = $existing->fresh();
+        } else {
+            $contract = $reservation->contract()->create($attributes);
+            $contract->forceFill(['is_test' => true])->save();
+        }
+
+        return $contract;
     }
 
     /** @return array{path?: string, error?: string, message?: string} */
