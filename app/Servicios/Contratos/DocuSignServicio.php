@@ -9,6 +9,7 @@ use DocuSign\eSign\Configuration;
 use DocuSign\eSign\Model\Document;
 use DocuSign\eSign\Model\DateSigned;
 use DocuSign\eSign\Model\EnvelopeDefinition;
+use DocuSign\eSign\Model\Envelope;
 use DocuSign\eSign\Model\RecipientViewRequest;
 use DocuSign\eSign\Model\Recipients;
 use DocuSign\eSign\Model\SignHere;
@@ -473,6 +474,90 @@ class DocuSignServicio
         }
 
         throw new RuntimeException('No fue posible descargar el PDF firmado desde DocuSign.');
+    }
+
+    /** Read only: fetch the live envelope status, recipient states and contract document hash. */
+    public function inspeccionarEnvelopeCharter(string $envelopeId): array
+    {
+        $api = new EnvelopesApi($this->getApiClient());
+        $envelope = $api->getEnvelope($this->accountId(), $envelopeId);
+        $recipientResponse = $api->listRecipients($this->accountId(), $envelopeId);
+        $recipients = method_exists($recipientResponse, 'getSigners') ? (array) $recipientResponse->getSigners() : [];
+        $documentResponse = $api->listDocuments($this->accountId(), $envelopeId);
+        $documents = method_exists($documentResponse, 'getEnvelopeDocuments')
+            ? (array) $documentResponse->getEnvelopeDocuments() : [];
+        $contractDocument = null;
+        foreach ($documents as $document) {
+            $documentId = trim((string) ($document->getDocumentId() ?? ''));
+            $type = strtolower(trim((string) ($document->getType() ?? '')));
+            if ($documentId === '1' || ($documentId !== '' && ! in_array($type, ['summary', 'certificate'], true))) {
+                $contractDocument = $document;
+                break;
+            }
+        }
+
+        $documentHash = null;
+        $documentId = trim((string) ($contractDocument?->getDocumentId() ?? ''));
+        if ($documentId !== '') {
+            $documentBytes = $this->documentBytes($api->getDocument($this->accountId(), $documentId, $envelopeId));
+            if ($documentBytes !== '' && str_starts_with($documentBytes, '%PDF-')) {
+                $documentHash = hash('sha256', $documentBytes);
+            }
+        }
+
+        return [
+            'envelope_id' => $envelopeId,
+            'status' => Str::lower(trim((string) $envelope->getStatus())) ?: 'unknown',
+            'created_at' => method_exists($envelope, 'getCreatedDateTime') ? $envelope->getCreatedDateTime() : null,
+            'status_changed_at' => method_exists($envelope, 'getStatusChangedDateTime') ? $envelope->getStatusChangedDateTime() : null,
+            'recipients' => array_map(fn ($recipient) => [
+                'recipient_id' => (string) ($recipient->getRecipientId() ?? ''),
+                'status' => Str::lower(trim((string) ($recipient->getStatus() ?? ''))) ?: 'unknown',
+            ], $recipients),
+            'document' => $contractDocument ? [
+                'document_id' => $documentId,
+                'name' => (string) ($contractDocument->getName() ?? ''),
+                'type' => (string) ($contractDocument->getType() ?? ''),
+                'sha256' => $documentHash,
+            ] : null,
+        ];
+    }
+
+    /** Void one identified Charter envelope after the caller has recorded explicit admin confirmation. */
+    public function cancelarEnvelopeCharter(string $envelopeId, string $reason): array
+    {
+        $api = new EnvelopesApi($this->getApiClient());
+        $result = $api->update($this->accountId(), $envelopeId, new Envelope([
+            'status' => 'voided',
+            'voided_reason' => mb_substr(trim($reason), 0, 500),
+        ]));
+
+        return [
+            'envelope_id' => $envelopeId,
+            'status' => 'voided',
+            'status_changed_at' => method_exists($result, 'getStatusChangedDateTime') ? $result->getStatusChangedDateTime() : null,
+        ];
+    }
+
+    public function descargarDocumentoEnvelopeCharter(string $envelopeId, string $documentId = '1'): string
+    {
+        $api = new EnvelopesApi($this->getApiClient());
+        $bytes = $this->documentBytes($api->getDocument($this->accountId(), $documentId, $envelopeId));
+        if ($bytes === '' || ! str_starts_with($bytes, '%PDF-')) {
+            throw new RuntimeException('El documento Charter remoto no es un PDF válido.');
+        }
+
+        return $bytes;
+    }
+
+    private function documentBytes(mixed $document): string
+    {
+        if (is_string($document)) return $document;
+        if (is_resource($document)) return (string) stream_get_contents($document);
+        if (is_object($document) && method_exists($document, 'getContents')) return (string) $document->getContents();
+        if (is_object($document) && method_exists($document, 'getPathname')) return (string) file_get_contents($document->getPathname());
+
+        return '';
     }
 
     public function construirReturnUrl(int $contractId, ?string $returnPath = null, array $query = []): string

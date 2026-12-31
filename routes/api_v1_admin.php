@@ -8,6 +8,10 @@ use App\Http\Controladores\RedAviation\FlightMembershipAdminControlador;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('admin')->middleware(['auth.token', 'role:admin'])->group(function () {
+    Route::get('/reservations/{reservation}/contract-envelope-review', [\App\Http\Controladores\CharterContractEnvelopeReviewAdminControlador::class, 'show'])
+        ->middleware('charter.financial-admin:contract_document');
+    Route::post('/reservations/{reservation}/contract-envelope-review/replace', [\App\Http\Controladores\CharterContractEnvelopeReviewAdminControlador::class, 'replace'])
+        ->middleware('charter.financial-admin:contract_document');
     Route::get('/financial-environment', [\App\Http\Controladores\FinancialEnvironmentAdminControlador::class, 'show'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/financial-permissions', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'catalog'])->middleware('financial.permission:financial_permissions.read');
     Route::get('/financial-permissions/admins', [\App\Http\Controladores\FinancialPermissionAdminControlador::class, 'administrators'])->middleware('financial.permission:financial_permissions.read');

@@ -8,13 +8,13 @@ use App\Modelos\CharterTestPaymentAuthorization;
 use App\Modelos\Usuario;
 use App\Servicios\Pagos\CharterDemoPaymentPrincipal;
 use App\Servicios\Pagos\FinancialEnvironmentIdentityResolver;
-use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use RuntimeException;
 use Tests\TestCase;
 
 class FinancialEnvironmentStatusServiceTest extends TestCase
 {
-    use DatabaseTransactions;
+    use RefreshDatabase;
 
     public function test_demo_without_a_configured_isolated_database_fails_closed_and_never_returns_credentials(): void
     {

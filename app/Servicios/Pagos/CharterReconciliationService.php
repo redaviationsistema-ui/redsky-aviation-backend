@@ -19,8 +19,10 @@ class CharterReconciliationService
         return DB::transaction(function () use ($exceptionId, $admin, $reason) {
         $exception = DB::table('charter_payment_exceptions')->where('id', $exceptionId)->lockForUpdate()->first();
         abort_unless($exception, 404);
+        $storedLivemode = $exception->livemode === null
+            ? null : filter_var($exception->livemode, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
         abort_unless(in_array($exception->stripe_mode, ['test', 'live'], true)
-            && $exception->livemode === ($exception->stripe_mode === 'live'), 409, 'charter_exception_scope_unverified');
+            && $storedLivemode === ($exception->stripe_mode === 'live'), 409, 'charter_exception_scope_unverified');
         if ($exception->status !== 'open') return ['idempotent' => true, 'status' => $exception->status];
         abort_unless(in_array($exception->code, [
             'charter_webhook_identity_unresolved', 'charter_webhook_invalid_metadata',
@@ -31,7 +33,7 @@ class CharterReconciliationService
         try { $intent = $this->stripe->retrievePaymentIntent($intentId, (string) $exception->stripe_mode); }
         catch (Throwable $e) { report($e); abort(503, 'stripe_evidence_unavailable_exception_remains_open'); }
         $metadata = $intent->metadata ?? null;
-        abort_unless(($intent->livemode ?? null) === $exception->livemode
+        abort_unless(($intent->livemode ?? null) === $storedLivemode
             && (string) ($metadata->financial_product ?? '') === 'charter_reservation'
             && (string) ($metadata->payment_mode ?? '') === (string) $exception->stripe_mode,
             409, 'charter_reconciliation_scope_mismatch');

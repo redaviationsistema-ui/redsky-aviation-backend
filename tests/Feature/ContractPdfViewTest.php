@@ -129,6 +129,7 @@ class ContractPdfViewTest extends TestCase
         $this->assertStringContainsString('Learjet 31A', $html);
         $this->assertStringContainsString('Jose Luis Hernandez', $html);
         $this->assertStringContainsString('Itinerario contratado', $html);
+        $this->assertStringContainsString('/sig_cliente/', $html);
         $this->assertStringContainsString('Aeropuerto de origen', $html);
         $this->assertStringContainsString('Hora local de salida', $html);
         $this->assertStringNotContainsString('Fecha de llegada', $html);

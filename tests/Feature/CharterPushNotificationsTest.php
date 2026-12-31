@@ -82,7 +82,7 @@ class CharterPushNotificationsTest extends TestCase
         $this->assertSame($client->id, $event->recipient_user_id);
         $this->assertSame($flight->id, $event->flight_request_id);
         $this->assertSame('charter.provider_accepted', $event->event_type);
-        $this->assertSame('Proveedor confirmó disponibilidad', $event->payload['title']);
+        $this->assertSame('Confirmó disponibilidad', $event->payload['title']);
         $this->assertSame('Tu solicitud de vuelo ha sido aceptada. Consulta los siguientes pasos en la aplicación.', $event->payload['body']);
         $this->assertSame((string) $flight->id, $event->payload['flight_request_id']);
         Log::shouldHaveReceived('info')->with(

@@ -185,6 +185,25 @@ class ClientPaymentSecurityTest extends TestCase
             'docusign_envelope_id' => 'env-reusable-001',
             'completed_at' => null,
         ]);
+        $pdfHash = hash('sha256', 'current-charter-document');
+        $contract->update([
+            'contract_pdf_path' => 'contracts/current.pdf',
+            'terms_snapshot' => [
+                'contract_document' => [
+                    'template_version' => ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                    'document_version' => 1,
+                    'pdf_sha256' => $pdfHash,
+                    'signature_anchor' => '/sig_cliente/',
+                    'pdf_path' => 'contracts/current.pdf',
+                ],
+                'docusign' => [
+                    'template_version' => ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                    'document_version' => 1,
+                    'pdf_sha256_for_envelope' => $pdfHash,
+                    'pdf_path_for_envelope' => 'contracts/current.pdf',
+                ],
+            ],
+        ]);
 
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->twice()->andReturnTrue();
@@ -193,6 +212,7 @@ class ClientPaymentSecurityTest extends TestCase
         $docuSign->shouldReceive('crearRecipientView')->twice()->andReturn('https://example.test/sign');
         $pdf = Mockery::mock(ContratoPdfServicio::class);
         $pdf->shouldReceive('guardarContratoReserva')->never();
+        $pdf->shouldReceive('sha256')->andReturn($pdfHash);
         $pdf->shouldReceive('rutaAbsolutaContratoReserva')->never();
         $this->app->instance(DocuSignServicio::class, $docuSign);
         $this->app->instance(ContratoPdfServicio::class, $pdf);

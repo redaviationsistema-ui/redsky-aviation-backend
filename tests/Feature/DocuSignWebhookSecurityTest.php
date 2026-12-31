@@ -87,6 +87,32 @@ class DocuSignWebhookSecurityTest extends TestCase
         ])->assertOk()->assertJsonPath('received', true);
     }
 
+    public function test_completed_event_for_historical_envelope_never_unlocks_payment_or_mutates_current_contract(): void
+    {
+        $contract = $this->createContractContext('env-current-after-replacement');
+        $contract->update([
+            'docusign_envelope_id' => 'env-current-after-replacement',
+            'docusign_status' => 'sent',
+            'terms_snapshot' => [
+                ...((array) $contract->terms_snapshot),
+                'docusign' => ['previous_envelope_ids' => ['env-charter-historical'] ],
+            ],
+        ]);
+        $docuSign = Mockery::mock(DocuSignServicio::class);
+        $docuSign->shouldReceive('verificarEnvelopeCompletado')->never();
+        $docuSign->shouldReceive('descargarPdfCombinado')->never();
+        $this->app->instance(DocuSignServicio::class, $docuSign);
+
+        $this->signedWebhook(['data' => ['envelopeId' => 'env-charter-historical', 'status' => 'completed']])
+            ->assertOk()->assertJsonPath('stale_envelope', true);
+
+        $contract->refresh();
+        $this->assertSame('env-current-after-replacement', $contract->docusign_envelope_id);
+        $this->assertSame('sent', $contract->docusign_status);
+        $this->assertNull($contract->completed_at);
+        $this->assertDatabaseMissing('payments', ['reservation_id' => $contract->reservation_id]);
+    }
+
     public function test_incorrect_docusign_signature_is_rejected(): void
     {
         config()->set('services.docusign.webhook_secret', 'docusign-test-secret');

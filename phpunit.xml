@@ -16,6 +16,9 @@
             <exclude>tests/Feature/EmptyLegContractConcurrencyTest.php</exclude>
             <!-- These tests require the guarded local A1 PostgreSQL runner, never generic SQLite. -->
             <exclude>tests/Feature/EmptyLegA1FixtureCommandTest.php</exclude>
+            <!-- PostgreSQL process races run only via phpunit.empty-leg-concurrency.xml. -->
+            <exclude>tests/Feature/CharterPaymentOperationConcurrencyTest.php</exclude>
+            <exclude>tests/Feature/EmptyLegConcurrencyTest.php</exclude>
         </testsuite>
     </testsuites>
     <source>
@@ -24,6 +27,7 @@
         </include>
     </source>
     <php>
+        <ini name="memory_limit" value="512M"/>
         <env name="APP_ENV" value="testing" force="true"/>
         <env name="APP_MAINTENANCE_DRIVER" value="file" force="true"/>
         <env name="BCRYPT_ROUNDS" value="4" force="true"/>

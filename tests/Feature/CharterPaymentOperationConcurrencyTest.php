@@ -925,7 +925,7 @@ class CharterPaymentOperationConcurrencyTest extends TestCase
 
     private function bindSyntheticLiveModeResolver(): void
     {
-        $this->app->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class extends \App\Servicios\Pagos\CharterStripeModeResolver
+        $this->app->instance(\App\Servicios\Pagos\CharterStripeModeResolver::class, new class(app(\App\Servicios\Pagos\StripePaymentGateway::class)) extends \App\Servicios\Pagos\CharterStripeModeResolver
         {
             public function forNewOperation(Reserva $reservation, int $userId): array
             {

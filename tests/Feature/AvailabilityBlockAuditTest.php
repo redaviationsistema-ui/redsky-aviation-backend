@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Modelos\AircraftAvailabilityBlock;
 use App\Modelos\Aeronave;
+use App\Modelos\CharterPaymentOperation;
 use App\Modelos\Cotizacion;
 use App\Modelos\Pago;
 use App\Modelos\Proveedor;
@@ -42,6 +43,7 @@ class AvailabilityBlockAuditTest extends TestCase
     public function test_stripe_refund_webhook_releases_paid_reservation_block(): void
     {
         [$flightRequest, $reservation, , , , $payment] = $this->createPaidReservationContext();
+        $metadata = $this->attachVerifiedLivePaymentOperation($flightRequest, $reservation, $payment);
         config()->set('services.stripe.webhook_secret', 'whsec_test');
 
         $event = (object) [
@@ -56,9 +58,7 @@ class AvailabilityBlockAuditTest extends TestCase
                     'amount' => 1599000,
                     'amount_refunded' => 1599000,
                     'currency' => 'usd',
-                    'metadata' => (object) [
-                        'flight_request_id' => (string) $flightRequest->id,
-                    ],
+                    'metadata' => (object) $metadata,
                 ],
             ],
         ];
@@ -94,6 +94,7 @@ class AvailabilityBlockAuditTest extends TestCase
     public function test_partial_refund_webhook_is_ignored_for_client_reservations(): void
     {
         [$flightRequest, $reservation, , , , $payment] = $this->createPaidReservationContext();
+        $metadata = $this->attachVerifiedLivePaymentOperation($flightRequest, $reservation, $payment);
         config()->set('services.stripe.webhook_secret', 'whsec_test');
 
         $event = (object) [
@@ -108,9 +109,7 @@ class AvailabilityBlockAuditTest extends TestCase
                     'amount' => 1599000,
                     'amount_refunded' => 400000,
                     'currency' => 'usd',
-                    'metadata' => (object) [
-                        'flight_request_id' => (string) $flightRequest->id,
-                    ],
+                    'metadata' => (object) $metadata,
                 ],
             ],
         ];
@@ -329,6 +328,43 @@ class AvailabilityBlockAuditTest extends TestCase
         ]);
 
         return [$flightRequest, $reservation, $provider, $aircraft, $providerUser, $payment];
+    }
+
+    private function attachVerifiedLivePaymentOperation(SolicitudVuelo $flightRequest, Reserva $reservation, Pago $payment): array
+    {
+        $fingerprint = hash('sha256', 'availability-refund-'.$reservation->id);
+        $operation = CharterPaymentOperation::query()->create([
+            'reservation_id' => $reservation->id,
+            'flight_request_id' => $flightRequest->id,
+            'user_id' => $flightRequest->client_id,
+            'payment_id' => $payment->id,
+            'obligation_fingerprint' => $fingerprint,
+            'channel' => 'payment_intent',
+            'state' => 'succeeded',
+            'generation' => 1,
+            'stripe_idempotency_key' => 'availability-refund-'.$reservation->id,
+            'amount_minor' => 1599000,
+            'currency' => 'USD',
+            'stripe_payment_intent_id' => $payment->stripe_payment_intent_id,
+            'stripe_mode' => 'live',
+            'livemode' => true,
+            'request_payload' => [],
+            'completed_at' => now(),
+        ]);
+        $payment->forceFill(['stripe_mode' => 'live', 'livemode' => true])->save();
+
+        return [
+            'charter_payment_operation_id' => (string) $operation->id,
+            'charter_payment_generation' => (string) $operation->generation,
+            'charter_obligation_fingerprint' => $fingerprint,
+            'charter_payment_id' => (string) $payment->id,
+            'reservation_id' => (string) $reservation->id,
+            'flight_request_id' => (string) $flightRequest->id,
+            'client_id' => (string) $flightRequest->client_id,
+            'financial_product' => 'charter_reservation',
+            'payment_mode' => 'live',
+            'livemode' => 'true',
+        ];
     }
 
     private function createAircraft(Proveedor $provider, string $registration, string $model): Aeronave

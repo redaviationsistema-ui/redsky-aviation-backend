@@ -640,28 +640,22 @@ class ReservaControlador extends ControladorBase
         $fileName = ($contract->contract_code ?: 'contrato-'.$reservation->id).'.pdf';
         if (filled($contract->signed_pdf_path) && app(ContratoPdfServicio::class)->existe($contract->signed_pdf_path)) {
             $path = $contract->signed_pdf_path;
+        } elseif ($contract->completed_at || strtolower((string) $contract->docusign_status) === 'completed') {
+            return response()->json([
+                'success' => false,
+                'code' => 'SIGNED_CONTRACT_PDF_UNAVAILABLE',
+                'message' => 'La firma está verificada, pero su PDF firmado aún no está disponible.',
+            ], 409);
         } else {
-            $path = trim((string) $contract->contract_pdf_path);
-            if ($path === '' || ! app(ContratoPdfServicio::class)->existe($path)) {
-                $path = app(ContratoPdfServicio::class)->guardarContratoReserva(
-                    (string) $contract->contract_code,
-                    (int) $reservation->id,
-                    $this->buildContractPdfPayload($reservation, $contract),
-                );
-                $path = DB::transaction(function () use ($contract, $path): string {
-                    $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
-                    if (filled($locked->signed_pdf_path)) {
-                        return (string) $locked->signed_pdf_path;
-                    }
-                    if (filled($locked->contract_pdf_path) && app(ContratoPdfServicio::class)->existe((string) $locked->contract_pdf_path)) {
-                        return (string) $locked->contract_pdf_path;
-                    }
-
-                    $locked->forceFill(['contract_pdf_path' => $path, 'document_url' => null])->save();
-
-                    return $path;
-                }, 3);
+            $result = $this->ensureCurrentCharterPdf($reservation, $contract, app(ContratoPdfServicio::class));
+            if (isset($result['error'])) {
+                return response()->json([
+                    'success' => false,
+                    'code' => $result['error'],
+                    'message' => $result['message'],
+                ], 409);
             }
+            $path = $result['path'];
         }
 
         $diskName = app(ContratoPdfServicio::class)->diskForExistingPath($path);
@@ -1002,14 +996,6 @@ class ReservaControlador extends ControladorBase
             'has_source_contract_path' => $request->filled('source_contract_path'),
         ]);
 
-        if (! $docuSignServicio->estaConfigurado()) {
-            return response()->json([
-                'success' => false,
-                'message' => $docuSignServicio->buildConfigurationErrorMessage(),
-                'docusign_debug' => $docuSignServicio->configurationDiagnostics(),
-            ], 422);
-        }
-
         $data = $request->validate([
             'contract_snapshot' => ['prohibited'],
             'contract_html' => ['prohibited'],
@@ -1030,6 +1016,25 @@ class ReservaControlador extends ControladorBase
         $existing = $reservation->contract()->lockForUpdate()->first();
         $status = strtolower(trim((string) $existing?->docusign_status));
         $envelopeId = trim((string) $existing?->docusign_envelope_id);
+        $replacementStage = (string) data_get($existing?->terms_snapshot, 'docusign.replacement_operation.stage', '');
+        if (! $request->attributes->get('charter_envelope_replacement_resume', false)
+            && in_array($replacementStage, [
+            'inspecting', 'voiding', 'partial_review_required', 'inspection_failed', 'void_failed',
+            'blocked_local_document_integrity', 'cancelled_pending_new_envelope', 'new_envelope_failed',
+            ], true)) {
+            return response()->json([
+                'success' => false,
+                'code' => 'CONTRACT_ENVELOPE_REPLACEMENT_IN_PROGRESS',
+                'message' => 'Un administrador está revisando el envelope. Intenta firmar nuevamente cuando termine la revisión.',
+            ], 409);
+        }
+        if (! $docuSignServicio->estaConfigurado()) {
+            return response()->json([
+                'success' => false,
+                'message' => $docuSignServicio->buildConfigurationErrorMessage(),
+                'docusign_debug' => $docuSignServicio->configurationDiagnostics(),
+            ], 422);
+        }
         if ($existing && ($status === 'completed' || $existing->completed_at)) {
             return response()->json([
                 'success' => false,
@@ -1046,6 +1051,16 @@ class ReservaControlador extends ControladorBase
             ], 422);
         }
         if ($envelopeId !== '' && in_array($status, ['created', 'sent', 'delivered', 'signing'], true)) {
+            if (! $this->contractEnvelopeDocumentIsCurrent($existing, $contratoPdfServicio)) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
+                    'message' => 'El envelope activo no tiene una versión documental verificable. Se conservó sin cambios y requiere revisión antes de continuar la firma.',
+                    'contract_id' => (int) $existing->id,
+                    'reservation_id' => (int) $reservation->id,
+                    'envelope_id' => $envelopeId,
+                ], 409);
+            }
             try {
                 $returnUrl = $this->resolveDocuSignReturnUrl($docuSignServicio, (int) $existing->id, (int) $reservation->id, $data);
                 $signingUrl = $docuSignServicio->crearRecipientView(
@@ -1067,6 +1082,15 @@ class ReservaControlador extends ControladorBase
         }
         $this->ensureContractFlowAvailability($reservation);
         $contract = $this->buildReservationContract($reservation, $shouldRegenerate);
+        $currentPdf = $this->ensureCurrentCharterPdf($reservation, $contract, $contratoPdfServicio);
+        if (isset($currentPdf['error'])) {
+            return response()->json([
+                'success' => false,
+                'code' => $currentPdf['error'],
+                'message' => $currentPdf['message'],
+            ], 409);
+        }
+        $contract = $contract->fresh();
         $termsSnapshot = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
 
         $fullContractHtml = '';
@@ -1133,29 +1157,8 @@ class ReservaControlador extends ControladorBase
         );
 
         $existingPdfPath = (string) ($contract->contract_pdf_path ?? '');
-        $canReuseExistingPdf = ! $shouldRegenerate
-            && $existingPdfPath !== ''
-            && $contratoPdfServicio->existe($existingPdfPath);
-
-        if ($shouldRegenerate && $canReuseExistingPdf) {
-            Log::warning('DOCUSIGN 2.4 - Regenerate solicito reutilizacion inesperada de PDF', [
-                'reservation_id' => $reservation->id,
-                'regenerate_requested' => true,
-                'reused_existing_pdf' => true,
-                'previous_contract_pdf_path' => $existingPdfPath,
-            ]);
-
-            return response()->json([
-                'success' => false,
-                'message' => 'DocuSign detecto una reutilizacion inesperada del PDF aun cuando regenerate=true.',
-                'docusign_debug' => [
-                    'reservation_id' => $reservation->id,
-                    'regenerate_requested' => true,
-                    'reused_existing_pdf' => true,
-                    'previous_contract_pdf_path' => $existingPdfPath,
-                ],
-            ], 422);
-        }
+        $canReuseExistingPdf = $existingPdfPath !== ''
+            && $this->contractPdfIsCurrent($contract, $contratoPdfServicio);
 
         $pdfRelativePath = $canReuseExistingPdf
             ? $existingPdfPath
@@ -1176,9 +1179,8 @@ class ReservaControlador extends ControladorBase
         $pdfAbsolutePath = $contratoPdfServicio->rutaAbsolutaContratoReserva($pdfRelativePath);
         try {
             $pdfSizeBytes = is_file($pdfAbsolutePath) ? filesize($pdfAbsolutePath) : null;
-            $pdfContainsSignatureAnchor = is_file($pdfAbsolutePath)
-                ? Str::contains((string) file_get_contents($pdfAbsolutePath), '/sig_cliente/')
-                : null;
+            $pdfSha256 = is_file($pdfAbsolutePath) ? hash_file('sha256', $pdfAbsolutePath) : null;
+            $pdfContainsSignatureAnchor = data_get($termsSnapshot, 'contract_document.signature_anchor') === '/sig_cliente/';
         } finally {
             $contratoPdfServicio->limpiarRutaAbsoluta($pdfAbsolutePath);
         }
@@ -1189,6 +1191,7 @@ class ReservaControlador extends ControladorBase
             'previous_contract_pdf_path' => $existingPdfPath !== '' ? $existingPdfPath : null,
             'new_contract_pdf_path' => $pdfRelativePath,
             'pdf_size_bytes' => $pdfSizeBytes,
+            'pdf_sha256' => $pdfSha256,
             'html_contains_signature_anchor' => $htmlContainsSignatureAnchor,
             'pdf_contains_signature_anchor' => $pdfContainsSignatureAnchor,
         ];
@@ -1200,6 +1203,7 @@ class ReservaControlador extends ControladorBase
             'previous_contract_pdf_path' => $existingPdfPath !== '' ? $existingPdfPath : null,
             'new_contract_pdf_path' => $pdfRelativePath,
             'pdf_size_bytes' => $pdfSizeBytes,
+            'pdf_sha256' => $pdfSha256,
             'html_contains_signature_anchor' => $htmlContainsSignatureAnchor,
             'pdf_contains_signature_anchor' => $pdfContainsSignatureAnchor,
             'elapsed_ms' => (int) round((microtime(true) - $requestStartedAt) * 1000),
@@ -1219,6 +1223,15 @@ class ReservaControlador extends ControladorBase
                 'message' => 'El PDF reutilizado no contiene un anchor /sig_cliente/ verificable para DocuSign.',
                 'docusign_debug' => $docusignDebug,
             ], 422);
+        }
+
+        if (! is_string($pdfSha256) || ! preg_match('/^[a-f0-9]{64}$/', $pdfSha256)
+            || ! hash_equals((string) data_get($termsSnapshot, 'contract_document.pdf_sha256'), $pdfSha256)) {
+            return response()->json([
+                'success' => false,
+                'code' => 'CONTRACT_PDF_INTEGRITY_CHECK_FAILED',
+                'message' => 'El PDF del contrato cambió o no se pudo verificar antes de preparar DocuSign.',
+            ], 409);
         }
 
         if (! $canReuseExistingPdf && $fullContractHtml !== '' && $pdfContainsSignatureAnchor === false) {
@@ -1274,6 +1287,9 @@ class ReservaControlador extends ControladorBase
                     'envelope_transaction_id' => $existingTransactionId,
                     'envelope_creation_started_at' => now()->toIso8601String(),
                     'pdf_path_for_envelope' => $pdfRelativePath,
+                    'template_version' => data_get($terms, 'contract_document.template_version'),
+                    'document_version' => data_get($terms, 'contract_document.document_version'),
+                    'pdf_sha256_for_envelope' => data_get($terms, 'contract_document.pdf_sha256'),
                 ];
                 $lockedContract->forceFill([
                     'status' => 'generated',
@@ -1291,6 +1307,16 @@ class ReservaControlador extends ControladorBase
             }
 
             if (! empty($creation['reuse'])) {
+                if (! $this->contractEnvelopeDocumentIsCurrent($creation['contract'], $contratoPdfServicio)) {
+                    return response()->json([
+                        'success' => false,
+                        'code' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
+                        'message' => 'El envelope activo no tiene una versión documental verificable. Se conservó sin cambios y requiere revisión antes de continuar la firma.',
+                        'contract_id' => (int) $creation['contract']->id,
+                        'reservation_id' => (int) $reservation->id,
+                        'envelope_id' => (string) $creation['envelope_id'],
+                    ], 409);
+                }
                 $signing = [
                     'contract' => $creation['contract'],
                     'envelope_id' => $creation['envelope_id'],
@@ -1570,6 +1596,129 @@ class ReservaControlador extends ControladorBase
 
             return $this->performBuildReservationContract($locked, $regenerate);
         });
+    }
+
+    /** @return array{path?: string, error?: string, message?: string} */
+    private function ensureCurrentCharterPdf(Reserva $reservation, ContratoReserva $contract, ContratoPdfServicio $pdf): array
+    {
+        return DB::transaction(function () use ($reservation, $contract, $pdf): array {
+            $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+            if ($locked->completed_at || strtolower((string) $locked->docusign_status) === 'completed' || filled($locked->signed_pdf_path)) {
+                return [
+                    'error' => 'CONTRACT_ALREADY_COMPLETED',
+                    'message' => 'El contrato firmado se conserva y no puede regenerarse.',
+                ];
+            }
+
+            $status = strtolower(trim((string) $locked->docusign_status));
+            $envelopeId = trim((string) $locked->docusign_envelope_id);
+            if ($envelopeId !== '' && in_array($status, ['created', 'sent', 'delivered', 'signing'], true)) {
+                if (! $this->contractEnvelopeDocumentIsCurrent($locked, $pdf)) {
+                    return [
+                        'error' => 'CONTRACT_ENVELOPE_DOCUMENT_REVIEW_REQUIRED',
+                        'message' => 'El envelope activo no tiene una versión documental verificable. Se conservó sin cambios y requiere revisión antes de continuar la firma.',
+                    ];
+                }
+
+                return ['path' => (string) $locked->contract_pdf_path];
+            }
+
+            if ($this->contractPdfIsCurrent($locked, $pdf)) {
+                return ['path' => (string) $locked->contract_pdf_path];
+            }
+
+            $terms = is_array($locked->terms_snapshot) ? $locked->terms_snapshot : [];
+            $previousDocument = is_array($terms['contract_document'] ?? null) ? $terms['contract_document'] : [];
+            $oldPath = trim((string) $locked->contract_pdf_path);
+            $oldHash = $oldPath !== '' ? $pdf->sha256($oldPath) : null;
+            $history = array_values((array) ($terms['document_history'] ?? []));
+            if ($oldPath !== '' || $previousDocument !== []) {
+                $history[] = [
+                    'path' => $oldPath !== '' ? $oldPath : null,
+                    'template_version' => $previousDocument['template_version'] ?? null,
+                    'document_version' => $previousDocument['document_version'] ?? null,
+                    'pdf_sha256' => $previousDocument['pdf_sha256'] ?? $oldHash,
+                    'generated_at' => $previousDocument['generated_at'] ?? $locked->generated_at?->toIso8601String(),
+                    'archived_at' => now()->toIso8601String(),
+                ];
+            }
+
+            $newPath = $pdf->guardarContratoReserva(
+                (string) $locked->contract_code,
+                (int) $reservation->id,
+                $this->buildContractPdfPayload($reservation, $locked),
+            );
+            $sha256 = $pdf->sha256($newPath);
+            if (! is_string($sha256) || ! preg_match('/^[a-f0-9]{64}$/', $sha256)) {
+                throw new RuntimeException('El PDF Charter generado no pasó la validación SHA-256.');
+            }
+
+            $documentVersion = max(1, (int) ($previousDocument['document_version'] ?? 0) + 1);
+            $terms['document_history'] = $history;
+            $terms['contract_document'] = [
+                'template_version' => ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                'document_version' => $documentVersion,
+                'pdf_sha256' => $sha256,
+            'signature_anchor' => '/sig_cliente/',
+                'pdf_path' => $newPath,
+                'generated_at' => now()->toIso8601String(),
+                'source_template' => 'resources/views/pdf/contract.blade.php',
+            ];
+            $locked->forceFill([
+                'contract_pdf_path' => $newPath,
+                'document_url' => null,
+                'terms_snapshot' => $terms,
+            ])->save();
+
+            Log::info('Charter contract PDF versioned', [
+                'reservation_id' => (int) $reservation->id,
+                'contract_id' => (int) $locked->id,
+                'document_version' => $documentVersion,
+                'template_version' => ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION,
+                'pdf_sha256' => $sha256,
+                'archived_previous_pdf' => $oldPath !== '',
+            ]);
+
+            return ['path' => $newPath];
+        }, 3);
+    }
+
+    private function contractPdfIsCurrent(ContratoReserva $contract, ContratoPdfServicio $pdf): bool
+    {
+        $terms = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
+        $document = (array) ($terms['contract_document'] ?? []);
+        $path = trim((string) $contract->contract_pdf_path);
+        $expectedHash = strtolower(trim((string) ($document['pdf_sha256'] ?? '')));
+
+        if ($path === ''
+            || ($document['template_version'] ?? null) !== ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION
+            || (int) ($document['document_version'] ?? 0) < 1
+            || ($document['signature_anchor'] ?? null) !== '/sig_cliente/'
+            || ($document['pdf_path'] ?? null) !== $path
+            || ! preg_match('/^[a-f0-9]{64}$/', $expectedHash)) {
+            return false;
+        }
+
+        $actualHash = $pdf->sha256($path);
+
+        return is_string($actualHash) && hash_equals($expectedHash, strtolower($actualHash));
+    }
+
+    private function contractEnvelopeDocumentIsCurrent(ContratoReserva $contract, ContratoPdfServicio $pdf): bool
+    {
+        if (! $this->contractPdfIsCurrent($contract, $pdf)) {
+            return false;
+        }
+
+        $terms = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
+        $document = (array) ($terms['contract_document'] ?? []);
+        $docusign = (array) ($terms['docusign'] ?? []);
+
+        return ($docusign['template_version'] ?? null) === ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION
+            && (int) ($docusign['document_version'] ?? 0) === (int) ($document['document_version'] ?? -1)
+            && ($docusign['pdf_path_for_envelope'] ?? null) === ($contract->contract_pdf_path ?? null)
+            && is_string($docusign['pdf_sha256_for_envelope'] ?? null)
+            && hash_equals((string) $document['pdf_sha256'], (string) $docusign['pdf_sha256_for_envelope']);
     }
 
     private function performBuildReservationContract(Reserva $reservation, bool $regenerate): ContratoReserva
@@ -1914,8 +2063,6 @@ class ReservaControlador extends ControladorBase
         $terms['itinerary_segments'] = $this->contractItinerarySegments($reservation);
         $contract->forceFill([
             'terms_snapshot' => $terms,
-            'contract_pdf_path' => null,
-            'document_url' => null,
         ])->save();
 
         return $contract->fresh();

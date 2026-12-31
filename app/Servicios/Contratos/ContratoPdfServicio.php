@@ -8,6 +8,8 @@ use Illuminate\Support\Str;
 
 class ContratoPdfServicio
 {
+    public const CURRENT_CHARTER_TEMPLATE_VERSION = 'sky-group-llc-charter-v2';
+
     /** @var array<string, true> */
     private array $temporaryCopies = [];
 
@@ -113,6 +115,19 @@ class ContratoPdfServicio
         return $relativePath;
     }
 
+    /** Store an immutable copy of a remote envelope document for Charter history. */
+    public function archivarDocumentoEnvelope(int $reservationId, string $envelopeId, string $pdfContent): array
+    {
+        if ($reservationId < 1 || ! str_starts_with($pdfContent, '%PDF-')) {
+            throw new \InvalidArgumentException('Invalid historical Charter envelope document.');
+        }
+        $safeEnvelopeId = preg_replace('/[^A-Za-z0-9_-]/', '', $envelopeId) ?: throw new \InvalidArgumentException('Invalid envelope identifier.');
+        $relativePath = sprintf('contracts/reservations/%d/envelope-history/%s_%s.pdf', $reservationId, $safeEnvelopeId, Str::uuid());
+        $this->storeNewPrivatePdf($relativePath, $pdfContent);
+
+        return ['path' => $relativePath, 'sha256' => hash('sha256', $pdfContent)];
+    }
+
     public function rutaAbsoluta(string $relativePath): string
     {
         $diskName = $this->diskForExistingPath($relativePath);
@@ -180,6 +195,19 @@ class ContratoPdfServicio
             if (Storage::disk($diskName)->exists($relativePath)) return true;
         }
         return false;
+    }
+
+    public function sha256(string $relativePath): ?string
+    {
+        if (! $this->existe($relativePath)) {
+            return null;
+        }
+
+        try {
+            return hash('sha256', Storage::disk($this->diskForExistingPath($relativePath))->get($relativePath));
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     public function diskForExistingPath(string $relativePath): string

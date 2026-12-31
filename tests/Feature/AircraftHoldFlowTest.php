@@ -377,12 +377,12 @@ class AircraftHoldFlowTest extends TestCase
         $this->assertNotContains($aircraft->id, collect($overlapResponse->json('matches'))->pluck('aircraft_id')->all());
 
         $beforeResponse = $this->postJson('/api/v1/client/quotes/preview', $this->previewPayload(
+            $window['departure']->copy()->subHours(8)->format('Y-m-d H:i:s'),
             $window['departure']->copy()->subHours(4)->format('Y-m-d H:i:s'),
-            $window['departure']->copy()->subMinutes(30)->format('Y-m-d H:i:s'),
         ));
         $afterResponse = $this->postJson('/api/v1/client/quotes/preview', $this->previewPayload(
-            $window['return']->copy()->addHour()->format('Y-m-d H:i:s'),
             $window['return']->copy()->addHours(4)->format('Y-m-d H:i:s'),
+            $window['return']->copy()->addHours(8)->format('Y-m-d H:i:s'),
         ));
 
         $this->assertContains($aircraft->id, collect($beforeResponse->json('matches'))->pluck('aircraft_id')->all());
