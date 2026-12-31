@@ -164,6 +164,54 @@ class StripeFlightCheckoutFlowTest extends TestCase
         ]);
     }
 
+    #[RunInSeparateProcess]
+    public function test_live_reservation_uses_the_shared_checkout_flow_with_mocked_live_credentials(): void
+    {
+        $this->seed();
+        config([
+            'financial_environment.environment' => 'live',
+            'charter_payments.live_payments_enabled' => true,
+            'services.stripe.secret' => 'sk_live_backend_checkout',
+            'services.stripe.publishable' => 'pk_live_backendcheckout',
+            'services.stripe.webhook_secret' => 'whsec_backend_checkout_live',
+            'services.stripe.webhook_secret_mode' => 'live',
+        ]);
+        $context = $this->createFlightPaymentContext();
+        $context['provider']->forceFill(['is_test' => false])->save();
+        $context['aircraft']->forceFill(['is_test' => false])->save();
+        $context['flightRequest']->forceFill(['is_test' => false])->save();
+        $context['quote']->forceFill(['is_test' => false])->save();
+        $context['reservation']->forceFill(['is_test' => false])->save();
+        $context['reservation']->contract()->update(['is_test' => false]);
+
+        Mockery::mock('alias:Stripe\\Checkout\\Session')
+            ->shouldReceive('create')
+            ->once()
+            ->with(Mockery::on(function (array $parameters): bool {
+                return data_get($parameters, 'metadata.payment_mode') === 'live';
+            }), Mockery::on(fn (array $options): bool => str_starts_with(
+                (string) ($options['idempotency_key'] ?? ''), 'charter-reservation-',
+            )))
+            ->andReturnUsing(fn (array $parameters): object => $this->makeCreatedCheckoutResponse(
+                'cs_live_mocked_reservation', $parameters,
+            ));
+
+        $this->withToken($context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', [
+                'flight_request_id' => $context['flightRequest']->id,
+                'success_url' => 'https://example.com/success',
+                'cancel_url' => 'https://example.com/cancel',
+            ])
+            ->assertOk()
+            ->assertJsonPath('checkout_session_id', 'cs_live_mocked_reservation');
+
+        $this->assertDatabaseHas('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+            'stripe_mode' => 'live',
+            'livemode' => true,
+        ]);
+    }
+
     public function test_checkout_preflight_returns_safe_configuration_code_before_creating_an_operation(): void
     {
         $this->seed();
@@ -183,6 +231,45 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $this->assertDatabaseMissing('charter_payment_operations', [
             'reservation_id' => $context['reservation']->id,
         ]);
+    }
+
+    public function test_payment_authorization_and_checkout_reject_a_stripe_key_from_the_other_mode(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['services.stripe.test_secret' => 'sk_live_wrong_mode_for_test']);
+
+        $message = 'La configuración de pagos Stripe para el ambiente asignado no está disponible. No se inició ningún cobro; inténtalo más tarde o contacta a soporte.';
+
+        $this->withToken($context['token'])
+            ->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-authorization')
+            ->assertStatus(503)
+            ->assertJsonPath('authorized', false)
+            ->assertJsonPath('can_pay', false)
+            ->assertJsonPath('code', 'STRIPE_SECRET_KEY_MODE_MISMATCH')
+            ->assertJsonPath('message', $message);
+
+        $this->withToken($context['token'])
+            ->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-availability')
+            ->assertOk()
+            ->assertJsonPath('can_pay', false)
+            ->assertJsonPath('payments_available', false)
+            ->assertJsonPath('code', 'STRIPE_SECRET_KEY_MODE_MISMATCH')
+            ->assertJsonPath('message', $message);
+
+        $this->withToken($context['token'])
+            ->postJson('/api/v1/cliente/stripe/checkout/create', [
+                'flight_request_id' => $context['flightRequest']->id,
+                'success_url' => 'https://example.com/success',
+                'cancel_url' => 'https://example.com/cancel',
+            ])
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'STRIPE_SECRET_KEY_MODE_MISMATCH');
+
+        $this->assertDatabaseMissing('charter_payment_operations', [
+            'reservation_id' => $context['reservation']->id,
+        ]);
+        $this->assertSame(0, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
     public function test_checkout_preflight_identifies_disabled_test_scope_without_creating_an_operation(): void

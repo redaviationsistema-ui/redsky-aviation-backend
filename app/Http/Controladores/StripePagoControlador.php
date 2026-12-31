@@ -1371,13 +1371,7 @@ class StripePagoControlador extends ControladorBase
 
     private function configureStripeForReservation(Reserva $reservation, int $userId): array
     {
-        $operation = CharterPaymentOperation::query()->where('reservation_id', $reservation->id)
-            ->orderByDesc('generation')->first();
-        $scope = $operation
-            ? $this->charterStripeModeResolver->forStoredOperation($operation)
-            : $this->charterStripeModeResolver->forNewOperation($reservation, $userId);
-
-        return $scope;
+        return $this->charterStripeModeResolver->forReservation($reservation, $userId);
     }
 
     private function configureStripeForPayment(Pago $payment): void

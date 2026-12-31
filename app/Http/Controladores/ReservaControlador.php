@@ -137,7 +137,9 @@ class ReservaControlador extends ControladorBase
         $modeReady = true;
         $modeReason = null;
         try {
-            app(\App\Servicios\Pagos\CharterStripeModeResolver::class)->forNewOperation($reservation, (int) $request->user()->id);
+            $stripeScope = app(\App\Servicios\Pagos\CharterStripeModeResolver::class)
+                ->forReservation($reservation, (int) $request->user()->id);
+            $mode = $stripeScope['mode'];
         } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
             $modeReady = false;
             $modeReason = trim((string) $exception->getMessage()) ?: 'stripe_mode_unavailable';
@@ -159,6 +161,7 @@ class ReservaControlador extends ControladorBase
 
         return $this->ok([
             ...$availability,
+            'can_pay' => $paymentsAvailable,
             'payment_mode' => $mode,
             'payments_enabled' => $paymentsEnabled,
             'payments_available' => $paymentsAvailable,
@@ -166,7 +169,10 @@ class ReservaControlador extends ControladorBase
             'stripe_publishable_key' => $paymentsAvailable ? $publishableKey : null,
             'actions' => $paymentsAvailable ? ['full' => ['allowed' => true, 'amount_minor' => $amountMinor]] : [],
             'unavailable_reasons' => $reasons,
-            'message' => $this->paymentAvailabilityMessage((string) ($availability['invalid_reason'] ?? ''), $paymentsAvailable),
+            'code' => ! $modeReady ? $modeReason : null,
+            'message' => ! $modeReady
+                ? 'La configuración de pagos Stripe para el ambiente asignado no está disponible. No se inició ningún cobro; inténtalo más tarde o contacta a soporte.'
+                : $this->paymentAvailabilityMessage((string) ($availability['invalid_reason'] ?? ''), $paymentsAvailable),
         ]);
     }
 
@@ -177,12 +183,49 @@ class ReservaControlador extends ControladorBase
 
         $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
 
+        $stripeModeError = null;
+        $stripeModeErrorStatus = 503;
+        $stripeMode = null;
+        if ($authorization['authorized'] ?? false) {
+            try {
+                $stripeScope = app(\App\Servicios\Pagos\CharterStripeModeResolver::class)
+                    ->forReservation($reservation, (int) $request->user()->id);
+                $stripeMode = $stripeScope['mode'];
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+                $stripeModeError = trim((string) $exception->getMessage()) ?: 'STRIPE_CONFIGURATION_UNAVAILABLE';
+                $stripeModeErrorStatus = $exception->getStatusCode();
+            }
+        }
+
+        $blockingReasons = array_values(array_unique([
+            ...(array) ($authorization['blocking_reasons'] ?? []),
+            ...($stripeModeError !== null ? [$stripeModeError] : []),
+        ]));
+        $authorized = (bool) ($authorization['authorized'] ?? false) && $blockingReasons === [];
+        $authorization['blocking_reasons'] = $blockingReasons;
+        $authorization['authorized'] = $authorized;
+        $authorization['can_pay'] = $authorized;
+        $authorization['payment_mode'] = $stripeMode;
+        if ($stripeModeError !== null) {
+            $authorization['code'] = $stripeModeError;
+            $authorization['message'] = 'La configuración de pagos Stripe para el ambiente asignado no está disponible. No se inició ningún cobro; inténtalo más tarde o contacta a soporte.';
+        }
+
+        Log::info('Charter payment authorization evaluated against configured Stripe mode.', [
+            'flight_request_id' => $reservation->flight_request_id,
+            'reservation_id' => $reservation->id,
+            'user_id' => $request->user()?->id,
+            'payment_mode' => $stripeMode,
+            'authorized' => $authorized,
+            'stripe_configuration_error' => $stripeModeError,
+        ]);
+
         return $this->ok([
             ...$authorization,
             'reservation_id' => $reservation->id,
             'request_id' => $reservation->flight_request_id,
             'aircraft_id' => $reservation->aircraft_id,
-        ], $authorization['authorized'] ? 200 : 409);
+        ], $stripeModeError !== null ? ($stripeModeErrorStatus >= 500 ? $stripeModeErrorStatus : 503) : ($authorized ? 200 : 409));
     }
 
     public function operation(Request $request, mixed $reservation)

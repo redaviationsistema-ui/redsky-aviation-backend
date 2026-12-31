@@ -11,6 +11,17 @@ class CharterStripeModeResolver
 {
     public function __construct(private readonly StripePaymentGateway $stripe) {}
 
+    /** Resolve a reservation against its persisted operation scope, or the server policy for a new one. */
+    public function forReservation(Reserva $reservation, int $userId): array
+    {
+        $operation = CharterPaymentOperation::query()->where('reservation_id', $reservation->id)
+            ->orderByDesc('generation')->first();
+
+        return $operation
+            ? $this->forStoredOperation($operation)
+            : $this->forNewOperation($reservation, $userId);
+    }
+
     /** @return array{mode:string, livemode:bool, authorization_id:?int} */
     public function forNewOperation(Reserva $reservation, int $userId): array
     {
