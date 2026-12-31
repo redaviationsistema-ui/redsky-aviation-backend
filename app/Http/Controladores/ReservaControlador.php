@@ -623,7 +623,10 @@ class ReservaControlador extends ControladorBase
 
         return $this->ok([
             'contract' => $this->buildReservationContract($reservation)->fresh(),
-            'reservation' => $reservation->load(['quote', 'aircraft', 'provider']),
+            'reservation' => $reservation->load([
+                'quote', 'aircraft', 'provider', 'legs.originAirport', 'legs.destinationAirport',
+                'flightRequest.legs.originAirport', 'flightRequest.legs.destinationAirport',
+            ]),
             'docusign_enabled' => $docuSignServicio->estaConfigurado(),
         ]);
     }
@@ -635,10 +638,38 @@ class ReservaControlador extends ControladorBase
 
         $contract = $this->buildReservationContract($reservation)->fresh();
         $fileName = ($contract->contract_code ?: 'contrato-'.$reservation->id).'.pdf';
-        $pdf = Pdf::loadView('pdf.contract', $this->buildContractPdfPayload($reservation, $contract))
-            ->setPaper('a4');
+        if (filled($contract->signed_pdf_path) && app(ContratoPdfServicio::class)->existe($contract->signed_pdf_path)) {
+            $path = $contract->signed_pdf_path;
+        } else {
+            $path = trim((string) $contract->contract_pdf_path);
+            if ($path === '' || ! app(ContratoPdfServicio::class)->existe($path)) {
+                $path = app(ContratoPdfServicio::class)->guardarContratoReserva(
+                    (string) $contract->contract_code,
+                    (int) $reservation->id,
+                    $this->buildContractPdfPayload($reservation, $contract),
+                );
+                $path = DB::transaction(function () use ($contract, $path): string {
+                    $locked = ContratoReserva::query()->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+                    if (filled($locked->signed_pdf_path)) {
+                        return (string) $locked->signed_pdf_path;
+                    }
+                    if (filled($locked->contract_pdf_path) && app(ContratoPdfServicio::class)->existe((string) $locked->contract_pdf_path)) {
+                        return (string) $locked->contract_pdf_path;
+                    }
 
-        return $pdf->download($fileName);
+                    $locked->forceFill(['contract_pdf_path' => $path, 'document_url' => null])->save();
+
+                    return $path;
+                }, 3);
+            }
+        }
+
+        $diskName = app(ContratoPdfServicio::class)->diskForExistingPath($path);
+
+        return Storage::disk($diskName)->download($path, $fileName, [
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function generateContract(Request $request, mixed $reservation)
@@ -1555,6 +1586,10 @@ class ReservaControlador extends ControladorBase
         }
 
         if ($existing && (! $regenerate || (filled($existing->docusign_envelope_id) && in_array(strtolower((string) $existing->docusign_status), ['created', 'sent', 'delivered', 'signing'], true)))) {
+            if (blank($existing->docusign_envelope_id) && ! $existing->completed_at) {
+                return $this->freezeMissingContractItinerary($reservation, $existing);
+            }
+
             return $existing;
         }
 
@@ -1589,6 +1624,7 @@ class ReservaControlador extends ControladorBase
                 'reservation_code' => $reservation->reservation_code,
                 'contract_history' => $previousVersions,
                 'docusign' => ['previous_envelope_ids' => $previousEnvelopeIds],
+                'itinerary_segments' => $this->contractItinerarySegments($reservation),
                 'conditions' => [
                     'Pago requerido antes de confirmacion final.',
                     'Operacion sujeta a condiciones de seguridad y slot.',
@@ -1624,8 +1660,9 @@ class ReservaControlador extends ControladorBase
             $snapshot['conditions'] ?? [],
             fn ($value) => is_string($value) && trim($value) !== ''
         ));
-        $segments = $this->buildPdfItinerarySegments($reservation, $clientSnapshot);
-        $route = $this->buildPdfRouteLabel($segments, $clientSnapshot['route'] ?? '');
+        $segments = $this->buildPdfItinerarySegments($reservation, $contract);
+        $route = $this->buildPdfRouteLabel($segments);
+        $currency = strtoupper((string) ($clientSnapshot['currency'] ?? $snapshot['currency'] ?? $reservation->currency ?? 'USD'));
         $finalPriceValue = $this->parsePdfMoney($clientSnapshot['final_price'] ?? $snapshot['amount'] ?? $reservation->total_amount);
         $depositValue = $this->parsePdfMoney($clientSnapshot['deposit_amount'] ?? null);
         if ($depositValue <= 0 && $finalPriceValue > 0) {
@@ -1644,7 +1681,8 @@ class ReservaControlador extends ControladorBase
             'conditions' => $conditions,
             'segments' => $segments,
             'route' => $route,
-            'departureDate' => $clientSnapshot['departure_date'] ?? optional($reservation->flightRequest)->departure_datetime?->format('d/m/Y H:i') ?? 'Pendiente',
+            'currency' => $currency,
+            'departureDate' => $segments[0]['departure_label'] ?? 'Pendiente',
             'aircraft' => $clientSnapshot['aircraft'] ?? optional($reservation->aircraft)->model ?? 'Por definir',
             'aircraftCategory' => $clientSnapshot['aircraft_category'] ?? optional($reservation->aircraft)->category ?? 'Por definir',
             'passengers' => $clientSnapshot['passengers'] ?? ($reservation->flightRequest?->passengers ? $reservation->flightRequest->passengers.' pasajeros' : 'Por definir'),
@@ -1654,9 +1692,9 @@ class ReservaControlador extends ControladorBase
             'serviceTier' => $clientSnapshot['service_tier'] ?? 'Servicio ejecutivo privado',
             'operator' => $clientSnapshot['operator'] ?? optional($reservation->provider)->commercial_name ?? optional($reservation->provider)->company_name ?? 'Operador por confirmar',
             'contractDate' => $clientSnapshot['contract_date'] ?? optional($contract->signed_at ?: $contract->generated_at)->format('d/m/Y') ?? now()->format('d/m/Y'),
-            'finalPrice' => $this->formatPdfMoney($finalPriceValue),
-            'depositText' => $depositValue > 0 ? $this->formatPdfMoney($depositValue).' (50% del costo total)' : 'Depósito por definir',
-            'balanceText' => $this->formatPdfMoney(max($finalPriceValue - $depositValue, 0)),
+            'finalPrice' => $this->formatPdfMoney($finalPriceValue, $currency),
+            'depositText' => $depositValue > 0 ? $this->formatPdfMoney($depositValue, $currency).' (50% del costo total)' : 'Depósito por definir',
+            'balanceText' => $this->formatPdfMoney(max($finalPriceValue - $depositValue, 0), $currency),
             'pricingRows' => $pricingRows,
             'logoPath' => public_path('logo.png'),
             'providerSignaturePath' => public_path('AUTOGRAFO/AUTOGRAFO JEFE.png'),
@@ -1737,46 +1775,14 @@ class ReservaControlador extends ControladorBase
         return '';
     }
 
-    private function buildPdfItinerarySegments(Reserva $reservation, array $clientSnapshot): array
+    private function buildPdfItinerarySegments(Reserva $reservation, ContratoReserva $contract): array
     {
-        $segments = [];
-        $snapshotSegments = $clientSnapshot['itinerary_segments'] ?? [];
-        if (is_array($snapshotSegments) && ! empty($snapshotSegments)) {
-            foreach ($snapshotSegments as $index => $segment) {
-                if (! is_array($segment)) {
-                    continue;
-                }
-
-                $segments[] = [
-                    'order' => $segment['order'] ?? $index + 1,
-                    'origin' => $segment['origin'] ?? 'Origen por confirmar',
-                    'destination' => $segment['destination'] ?? 'Destino por confirmar',
-                    'departure' => $segment['departure'] ?? '',
-                ];
-            }
-
-            return $segments;
+        $storedSegments = data_get($contract->terms_snapshot, 'itinerary_segments');
+        if (is_array($storedSegments)) {
+            return array_values(array_filter($storedSegments, 'is_array'));
         }
 
-        foreach ($reservation->legs as $index => $leg) {
-            $segments[] = [
-                'order' => $leg->leg_order ?? $index + 1,
-                'origin' => $leg->origin ?? 'Origen por confirmar',
-                'destination' => $leg->destination ?? 'Destino por confirmar',
-                'departure' => (string) ($leg->departure_datetime ?? ''),
-            ];
-        }
-
-        if ($segments) {
-            return $segments;
-        }
-
-        return [[
-            'order' => 1,
-            'origin' => $reservation->flightRequest?->origin ?? 'Origen por confirmar',
-            'destination' => $reservation->flightRequest?->destination ?? 'Destino por confirmar',
-            'departure' => (string) ($reservation->flightRequest?->departure_datetime ?? ''),
-        ]];
+        return $this->contractItinerarySegments($reservation);
     }
 
     private function buildPdfRouteLabel(array $segments, string $fallback = ''): string
@@ -1788,7 +1794,7 @@ class ReservaControlador extends ControladorBase
             if ($index === 0 && $origin !== '') {
                 $path[] = $origin;
             }
-            if ($destination !== '' && end($path) !== $destination) {
+            if ($destination !== '') {
                 $path[] = $destination;
             }
         }
@@ -1798,6 +1804,121 @@ class ReservaControlador extends ControladorBase
         }
 
         return trim($fallback) !== '' ? $fallback : 'Ruta por confirmar';
+    }
+
+    /** Build the immutable passenger itinerary from persisted booking legs. */
+    private function contractItinerarySegments(Reserva $reservation): array
+    {
+        $reservation->loadMissing([
+            'legs.originAirport',
+            'legs.destinationAirport',
+            'flightRequest.legs.originAirport',
+            'flightRequest.legs.destinationAirport',
+        ]);
+        $legs = $reservation->legs
+            ->sortBy(fn ($leg) => [(int) $leg->leg_order, (int) $leg->id])
+            ->values();
+        if ($legs->isEmpty()) {
+            $legs = $reservation->flightRequest?->legs
+                ?->sortBy(fn ($leg) => [(int) $leg->leg_order, (int) $leg->id])
+                ->values() ?? collect();
+        }
+
+        return $legs
+            ->reject(fn ($leg) => $this->isOperationalRepositioningLeg($leg))
+            ->values()
+            ->map(function ($leg, int $index): array {
+                $originAirport = $leg->originAirport;
+                $destinationAirport = $leg->destinationAirport;
+                $departure = $this->formatContractLegDateTime($leg->departure_datetime, $originAirport?->timezone);
+                $arrival = $this->formatContractLegDateTime($leg->arrival_datetime, $destinationAirport?->timezone);
+
+                return [
+                    'order' => $index + 1,
+                    'origin' => $this->contractAirportLabel((string) ($leg->origin ?? ''), $originAirport),
+                    'destination' => $this->contractAirportLabel((string) ($leg->destination ?? ''), $destinationAirport),
+                    'departure' => $departure['iso'] ?? '',
+                    'departure_date' => $departure['date'] ?? '',
+                    'departure_time' => $departure['time'] ?? '',
+                    'departure_timezone' => $departure['timezone'] ?? '',
+                    'departure_label' => $departure['label'] ?? '',
+                    'arrival' => $arrival['iso'] ?? '',
+                    'arrival_date' => $arrival['date'] ?? '',
+                    'arrival_time' => $arrival['time'] ?? '',
+                    'arrival_timezone' => $arrival['timezone'] ?? '',
+                ];
+            })
+            ->all();
+    }
+
+    private function isOperationalRepositioningLeg(object $leg): bool
+    {
+        $type = strtolower(trim((string) ($leg->segment_type ?? $leg->flight_type ?? $leg->type ?? '')));
+        $status = strtolower(trim((string) ($leg->status ?? '')));
+
+        return (bool) ($leg->is_repositioning ?? false)
+            || in_array($type, ['reposition', 'repositioning', 'positioning', 'empty_leg'], true)
+            || in_array($status, ['reposition', 'repositioning', 'positioning', 'empty_leg'], true);
+    }
+
+    private function contractAirportLabel(string $storedCode, mixed $airport): string
+    {
+        $code = trim((string) ($airport?->icao ?: $airport?->iata ?: $storedCode));
+        $city = trim((string) ($airport?->city ?? ''));
+
+        return $city !== '' && $code !== '' && ! str_contains($code, $city)
+            ? $code.' · '.$city
+            : ($code !== '' ? $code : 'Aeropuerto por confirmar');
+    }
+
+    private function formatContractLegDateTime(mixed $value, ?string $timezone): array
+    {
+        if (! $value) {
+            return [];
+        }
+
+        try {
+            $dateTime = $value instanceof \DateTimeInterface
+                ? \Illuminate\Support\Carbon::instance($value)
+                : \Illuminate\Support\Carbon::parse((string) $value);
+            $local = \Illuminate\Support\Carbon::createFromFormat(
+                '!Y-m-d H:i:s',
+                $dateTime->format('Y-m-d H:i:s'),
+                $timezone ?: 'UTC',
+            );
+            if (! $local) {
+                return [];
+            }
+        } catch (Throwable) {
+            return [];
+        }
+
+        $timezoneLabel = $timezone ? $local->format('T') : '';
+
+        return [
+            'iso' => $local->toIso8601String(),
+            'date' => $local->format('d/m/Y'),
+            'time' => $local->format('H:i'),
+            'timezone' => $timezoneLabel,
+            'label' => trim($local->format('d/m/Y H:i').' '.$timezoneLabel),
+        ];
+    }
+
+    private function freezeMissingContractItinerary(Reserva $reservation, ContratoReserva $contract): ContratoReserva
+    {
+        $terms = is_array($contract->terms_snapshot) ? $contract->terms_snapshot : [];
+        if (is_array($terms['itinerary_segments'] ?? null)) {
+            return $contract;
+        }
+
+        $terms['itinerary_segments'] = $this->contractItinerarySegments($reservation);
+        $contract->forceFill([
+            'terms_snapshot' => $terms,
+            'contract_pdf_path' => null,
+            'document_url' => null,
+        ])->save();
+
+        return $contract->fresh();
     }
 
     private function parsePdfMoney(mixed $value): float
@@ -1823,8 +1944,8 @@ class ReservaControlador extends ControladorBase
         return is_numeric($normalized) ? (float) $normalized : 0.0;
     }
 
-    private function formatPdfMoney(float $amount): string
+    private function formatPdfMoney(float $amount, string $currency = 'USD'): string
     {
-        return '$'.number_format($amount, 2, '.', ',').' USD';
+        return '$'.number_format($amount, 2, '.', ',').' '.strtoupper($currency);
     }
 }

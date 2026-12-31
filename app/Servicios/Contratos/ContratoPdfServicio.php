@@ -20,9 +20,9 @@ class ContratoPdfServicio
             Str::uuid()
         );
 
-        $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('a4');
+        $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('letter');
 
-        $this->storeNewPrivatePdf($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $this->renderCharterContents($pdf));
 
         return $relativePath;
     }
@@ -76,9 +76,9 @@ class ContratoPdfServicio
             'isHtml5ParserEnabled' => true,
             'defaultFont' => 'DejaVu Sans',
             'dpi' => 96,
-        ])->loadHTML($this->normalizeHtmlDocument($html))->setPaper('a4');
+        ])->loadHTML($this->normalizeHtmlDocument($html))->setPaper('letter');
 
-        $this->storeNewPrivatePdf($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $this->renderCharterContents($pdf));
 
         return $relativePath;
     }
@@ -92,9 +92,9 @@ class ContratoPdfServicio
             Str::uuid()
         );
 
-        $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('a4');
+        $pdf = Pdf::loadView('pdf.contract', $payload)->setPaper('letter');
 
-        $this->storeNewPrivatePdf($relativePath, $pdf->output());
+        $this->storeNewPrivatePdf($relativePath, $this->renderCharterContents($pdf));
 
         return $relativePath;
     }
@@ -204,6 +204,34 @@ class ContratoPdfServicio
         if ($disk->exists($path) || $disk->put($path, $contents) !== true) {
             throw new \RuntimeException('No fue posible persistir el PDF Charter en almacenamiento privado.');
         }
+    }
+
+    private function renderCharterContents(\Barryvdh\DomPDF\PDF $pdf): string
+    {
+        $dompdf = $pdf->getDomPDF();
+        $dompdf->render();
+        $canvas = $dompdf->getCanvas();
+        $fontMetrics = $dompdf->getFontMetrics();
+        $regular = $fontMetrics->getFont('DejaVu Sans', 'normal');
+        $bold = $fontMetrics->getFont('DejaVu Sans', 'bold');
+        $navy = [0.063, 0.114, 0.173];
+        $muted = [0.40, 0.44, 0.50];
+        $gold = [0.714, 0.604, 0.376];
+
+        $canvas->page_script(static function (int $pageNumber, int $pageCount, $pageCanvas) use ($bold, $regular, $navy, $muted, $gold): void {
+            if ($pageNumber === 1) {
+                return;
+            }
+
+            $pageCanvas->line(42, 43, 570, 43, $gold, 0.8);
+            $pageCanvas->text(42, 27, 'SKY GROUP LLC', $bold, 8, $navy);
+            $pageCanvas->text(355, 27, 'CONTRATO CHARTER', $regular, 7, $muted);
+        });
+        $canvas->line(42, 748, 570, 748, $gold, 0.5);
+        $canvas->page_text(42, 764, 'SKY GROUP LLC · DOCUMENTO CONFIDENCIAL', $regular, 7, $muted);
+        $canvas->page_text(484, 764, 'Página {PAGE_NUM} de {PAGE_COUNT}', $regular, 7, $navy);
+
+        return $pdf->output();
     }
 
     private function normalizeHtmlDocument(string $html): string

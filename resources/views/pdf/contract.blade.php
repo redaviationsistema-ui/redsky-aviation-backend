@@ -4,431 +4,140 @@
     <meta charset="utf-8">
     <title>{{ $contract->contract_code ?: 'Contrato de reserva' }}</title>
     <style>
-        @page {
-            margin: 22px 24px 28px;
-        }
-        * {
-            box-sizing: border-box;
-        }
+        @page { size: letter portrait; margin: 56px 52px 56px; }
+        * { box-sizing: border-box; }
         body {
             margin: 0;
+            color: #202936;
+            background: #ffffff;
             font-family: DejaVu Sans, sans-serif;
-            color: #1a1f29;
-            font-size: 9px;
-            line-height: 1.38;
-            background: #ffffff;
+            font-size: 10pt;
+            line-height: 1.36;
         }
-        .page {
-            width: 100%;
-            border: 1px solid #e1dccf;
-            background: #fffdf8;
-            padding: 10px 10px 14px;
-        }
-        .top-nav {
-            width: 100%;
-            margin-bottom: 0;
-            color: #5f5b55;
-            font-size: 7px;
-            text-transform: uppercase;
-            padding: 4px 6px 8px;
-        }
-        .top-nav td {
-            vertical-align: middle;
-        }
-        .top-nav .brand {
-            width: 18%;
-            font-weight: 700;
-        }
-        .top-nav .menu {
-            width: 52%;
-            text-align: center;
-        }
-        .top-nav .menu span {
-            margin: 0 10px;
-        }
-        .top-nav .user {
-            width: 30%;
-            text-align: right;
-        }
-        .frame {
-            border: 1px solid #e5dfd4;
-            background: #fffdf8;
-            padding: 10px 12px 12px;
-        }
-        .hero-banner {
-            width: 100%;
-            background: transparent;
-            padding: 0;
-        }
-        .banner-box {
-            background: #1d2430;
-            border: 1px solid #3b4350;
-            padding: 12px 14px 8px;
-        }
-        .banner-box img {
-            display: block;
-            width: 100%;
-            max-width: none;
-        }
-        .banner-caption {
-            margin-top: 8px;
-            color: #efe9df;
-            font-size: 6px;
-            line-height: 1.3;
-            font-weight: 700;
-        }
-        .hero-content {
-            padding: 10px 0 0;
-        }
-        .hero-head {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        .hero-head td {
-            vertical-align: middle;
-        }
-        .reservation-strip {
-            margin: 0 0 10px;
-            color: #8d7d61;
-            font-size: 7px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .hero-badge-wrap {
-            text-align: right;
-        }
-        .hero-badge {
-            display: inline-block;
-            padding: 6px 12px;
-            border-radius: 999px;
-            background: #f1e4c6;
-            color: #9a7423;
-            font-size: 7px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .06em;
-        }
-        .title {
-            margin: 0;
-            font-size: 20px;
-            line-height: 1.2;
-            color: #20242f;
-            font-family: DejaVu Sans, sans-serif;
-        }
-        .route {
-            margin: 5px 0 8px;
-            color: #6b6256;
-            font-size: 9px;
-            font-weight: 700;
-        }
-        .hero-metrics {
-            margin: 0 0 10px;
-            color: #6b6861;
-            font-size: 6px;
-            font-weight: 700;
-        }
-        .hero-metrics span {
-            margin-right: 14px;
-            white-space: nowrap;
-        }
-        .intro {
-            margin: 0 0 10px;
-            color: #5d5b57;
-            font-size: 7px;
-            line-height: 1.45;
-        }
-        .summary-grid,
-        .anexo-table,
-        .compact-table,
-        .pricing-table,
-        .accounts-table,
-        .signature-table {
-            width: 100%;
-            border-collapse: separate;
-            border-spacing: 0;
-        }
-        .summary-grid td,
-        .accounts-table td,
-        .signature-table td {
-            vertical-align: top;
-        }
-        .summary-grid td {
-            padding: 3px;
-        }
-        .signature-table-single td {
-            width: 100%;
-        }
-        .gutter-right {
-            padding-right: 4px;
-        }
-        .gutter-left {
-            padding-left: 4px;
-        }
-        .card {
-            border: 1px solid #e5dfd4;
-            background: #ffffff;
-            border-radius: 8px;
-            padding: 8px 9px;
-        }
-        .label {
-            color: #9a8d78;
-            font-size: 6px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .metric {
-            margin-top: 4px;
-            font-size: 9px;
-            font-weight: 700;
-            color: #212734;
-        }
-        .hint {
-            margin-top: 4px;
-            color: #7d786f;
-            font-size: 6px;
-        }
-        .section-title {
-            margin: 12px 0 6px;
-            color: #2b2f37;
-            font-size: 8px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .section-rule {
-            height: 1px;
-            background: #e5dfd4;
-            margin-bottom: 6px;
-        }
-        .section-band {
-            margin: 12px 0 8px;
-            padding: 6px 10px;
-            text-align: center;
-            background: #f4efe5;
-            border-top: 1px solid #ddd3c1;
-            border-bottom: 1px solid #ddd3c1;
-            color: #2b2f37;
-            font-size: 8px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .section-band .sub {
-            display: block;
-            margin-top: 2px;
-            font-size: 6px;
-            color: #827664;
-            font-weight: 400;
-            text-transform: none;
-            letter-spacing: 0;
-        }
-        .anexo-table td {
-            width: 25%;
-            padding: 3px;
-            vertical-align: top;
-        }
-        .anexo-card {
-            border: 1px solid #e5dfd4;
-            background: #ffffff;
-            border-radius: 8px;
-            padding: 8px 9px;
-        }
-        .anexo-card .value {
-            margin-top: 3px;
-            font-size: 8px;
-            font-weight: 700;
-            color: #212734;
-        }
-        .anexo-card .subvalue {
-            margin-top: 2px;
-            color: #7d786f;
-            font-size: 6px;
-        }
-        .statement {
-            margin: 8px 0;
-            color: #595850;
-            text-align: justify;
-            font-size: 6px;
-            line-height: 1.4;
-        }
-        .compact-table th,
-        .compact-table td,
-        .pricing-table td {
-            border-bottom: 1px solid #ece6dc;
-            padding: 5px 6px;
-            vertical-align: top;
-        }
-        .compact-table,
-        .pricing-table {
-            border: 1px solid #ece6dc;
-            background: #ffffff;
-        }
-        .compact-table th,
-        .compact-table td,
-        .pricing-table td {
-            border-right: 1px solid #ece6dc;
-        }
-        .compact-table th:last-child,
-        .compact-table td:last-child,
-        .pricing-table td:last-child {
-            border-right: 0;
-        }
-        .compact-table th {
-            color: #8f816a;
-            font-size: 6px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-            text-align: left;
-            background: #fcfaf6;
-        }
-        .pricing-table .price-label {
-            width: 68%;
-            color: #8f816a;
-            font-size: 6px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .pricing-table .grand-total td {
-            color: #8b6a2f;
-            font-weight: 700;
-        }
-        .two-col {
-            width: 100%;
-            border-collapse: separate;
-            border-spacing: 0;
-        }
-        .two-col td {
-            width: 50%;
-            vertical-align: top;
-            padding-top: 2px;
-            padding-bottom: 2px;
-        }
-        .scope-card ul {
-            margin: 6px 0 0 14px;
-            padding: 0;
-        }
-        .scope-card li {
-            margin-bottom: 4px;
-        }
-        .legal-block {
-            margin-top: 10px;
-        }
-        .legal-section {
-            margin-bottom: 8px;
+        table { border-collapse: collapse; }
+        .cover-head { width: 100%; margin: 0 0 5px; }
+        .cover-head td { vertical-align: middle; }
+        .contract-logo { display: block; width: 45mm; max-width: 100%; height: auto; }
+        .cover-brand { display: block; margin-top: 1px; color: #101D2C; font-size: 7.5pt; font-weight: 700; letter-spacing: .08em; }
+        .cover-meta { text-align: right; color: #667085; font-size: 8.5pt; line-height: 1.5; }
+        .cover-meta strong { color: #101D2C; font-size: 9pt; }
+        .document-kicker { margin: 0 0 5px; color: #8b7446; font-size: 8pt; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+        h1 { margin: 0; color: #101D2C; font-size: 22pt; line-height: 1.16; font-weight: 700; }
+        .cover-subtitle { margin: 5px 0 8px; max-width: 470px; color: #667085; font-size: 10pt; }
+        .gold-rule { height: 2px; margin: 0 0 9px; background: #B69A60; }
+        .route-card {
+            margin: 0 0 9px;
+            padding: 9px 12px 9px;
+            color: #ffffff;
+            background: #101D2C;
+            border-left: 4px solid #B69A60;
             page-break-inside: avoid;
         }
-        .legal-title {
-            margin: 0 0 3px;
-            font-size: 7px;
-            font-weight: 700;
-            color: #212734;
-        }
-        .legal-section p {
-            margin: 0 0 4px;
-            color: #56544f;
-            text-align: justify;
-            font-size: 6px;
-            line-height: 1.35;
-        }
-        .account-card {
-            border: 1px solid #e5dfd4;
-            background: #ffffff;
-            border-radius: 6px;
-            padding: 8px 9px;
-            min-height: 126px;
-        }
-        .account-name {
-            margin-bottom: 5px;
-            font-size: 7px;
-            font-weight: 700;
-            color: #212734;
-        }
-        .security-box {
-            margin-top: 10px;
-            border: 1px solid #e5dfd4;
-            background: #f9f6ef;
-            border-radius: 6px;
-            padding: 8px 10px;
-        }
-        .hash {
-            margin-top: 4px;
-            font-size: 6px;
-            color: #7d786f;
-            line-height: 1.25;
-            word-wrap: break-word;
-        }
-        .signature-card {
-            border: 1px solid #e5dfd4;
-            background: #ffffff;
-            border-radius: 6px;
-            padding: 10px;
-        }
-        .signature-role {
-            color: #8f816a;
-            font-size: 6px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .signature-name {
-            margin-top: 4px;
-            font-size: 8px;
-            font-weight: 700;
-            color: #212734;
-        }
-        .signature-meta {
-            margin-top: 2px;
-            color: #6d6860;
-            font-size: 7px;
-        }
-        .signature-line {
-            margin-top: 22px;
-            height: 52px;
-            border-bottom: 1px solid #6b665f;
-            text-align: center;
-        }
-        .signature-line img {
-            max-width: 150px;
-            max-height: 44px;
-        }
-        .signature-anchor {
-            display: block;
-            margin-top: 34px;
-            font-size: 1px;
-            line-height: 1;
-            color: #ffffff;
-        }
-        .signature-caption {
-            margin-top: 5px;
-            color: #8f816a;
-            font-size: 6px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-        }
-        .footer {
-            margin-top: 10px;
-            padding-top: 6px;
-            border-top: 1px solid #e5dfd4;
-            text-align: center;
-            color: #7d786f;
-            font-size: 6px;
-        }
-        .panel-table {
-            border: 1px solid #e5dfd4;
-            border-radius: 6px;
-            overflow: hidden;
-            background: #ffffff;
-        }
+        .route-card__eyebrow { margin-bottom: 5px; color: #D8C49C; font-size: 8pt; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
+        .route-flow { width: 100%; }
+        .route-stop { display: inline-block; vertical-align: middle; margin: 0 3px 5px 0; page-break-inside: avoid; }
+        .route-node { display: inline-block; max-width: 126px; padding: 2px 0; vertical-align: middle; white-space: normal; }
+        .route-node__code { display: block; color: #ffffff; font-size: 16pt; line-height: 1.15; font-weight: 700; white-space: nowrap; }
+        .route-node__city { display: block; margin-top: 2px; color: #D8C49C; font-size: 8pt; line-height: 1.25; }
+        .route-arrow { display: inline-block; margin: 0 2px; color: #D8C49C; font-size: 13pt; font-weight: 700; vertical-align: middle; white-space: nowrap; }
+        .route-leg-grid { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 6px 3px; }
+        .route-leg-grid td { width: 50%; padding: 5px 7px; border-top: 1px solid #344354; vertical-align: middle; }
+        .route-leg-label { margin-bottom: 3px; color: #B8C2CE; font-size: 7pt; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+        .route-leg-points { width: 100%; table-layout: fixed; }
+        .route-leg-points td { width: 45%; padding: 0; border: 0; }
+        .route-leg-points td.route-leg-arrow-cell { width: 10%; text-align: center; color: #D8C49C; font-size: 13pt; font-weight: 700; }
+        .route-leg-code { display: block; color: #ffffff; font-size: 13pt; font-weight: 700; white-space: nowrap; }
+        .route-leg-city { display: block; margin-top: 2px; color: #D8C49C; font-size: 7.5pt; line-height: 1.2; }
+        .route-facts { width: 100%; margin-top: 5px; border-top: 1px solid #344354; }
+        .route-facts td { width: 25%; padding: 5px 8px 0 0; vertical-align: top; }
+        .fact-label { display: block; color: #B8C2CE; font-size: 7.5pt; text-transform: uppercase; letter-spacing: .06em; }
+        .fact-value { display: block; margin-top: 2px; color: #ffffff; font-size: 9pt; font-weight: 700; }
+        .section { margin: 9px 0 0; }
+        .section-heading { margin: 0 0 5px; padding: 0 0 4px; color: #101D2C; border-bottom: 1px solid #B69A60; font-size: 13pt; line-height: 1.2; page-break-after: avoid; }
+        .section-heading small { display: block; margin-top: 3px; color: #667085; font-size: 8.5pt; font-weight: 400; }
+        .section-intro { margin: 0 0 5px; color: #667085; font-size: 9pt; }
+        .commercial-grid { width: 100%; margin: 0 -3px; }
+        .commercial-grid td { width: 25%; padding: 3px; vertical-align: top; }
+        .info-card { padding: 7px 8px; border: 1px solid #E2DDD4; background: #ffffff; page-break-inside: avoid; }
+        .info-card__label { display: block; color: #667085; font-size: 7.5pt; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+        .info-card__value { display: block; margin-top: 4px; color: #202936; font-size: 10pt; line-height: 1.32; font-weight: 700; overflow-wrap: break-word; }
+        .info-card__hint { display: block; margin-top: 3px; color: #667085; font-size: 8.5pt; }
+        .annex-banner { margin: 10px 0 6px; padding: 7px 10px; color: #ffffff; background: #192B3D; border-left: 4px solid #B69A60; page-break-inside: avoid; page-break-after: avoid; }
+        .annex-banner strong { display: block; font-size: 13pt; letter-spacing: .03em; }
+        .annex-banner span { display: block; margin-top: 2px; color: #D8C49C; font-size: 8.5pt; }
+        .detail-grid { width: 100%; }
+        .detail-grid tr { page-break-inside: avoid; }
+        .detail-grid td { width: 33.333%; padding: 3px 7px 3px 0; vertical-align: top; border-bottom: 1px solid #E2DDD4; }
+        .detail-label { display: block; color: #667085; font-size: 8pt; text-transform: uppercase; }
+        .detail-value { display: block; margin-top: 2px; color: #202936; font-size: 9.5pt; font-weight: 700; overflow-wrap: break-word; }
+        .itinerary-table, .economic-table, .bank-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+        .itinerary-table { font-size: 8.5pt; }
+        .itinerary-table thead { display: table-header-group; page-break-inside: avoid; page-break-after: avoid; }
+        .itinerary-table tr { page-break-inside: avoid; }
+        .itinerary-table th { padding: 5px 6px; color: #ffffff; background: #192B3D; border-right: 1px solid #344354; text-align: left; font-size: 7.5pt; line-height: 1.25; }
+        .itinerary-table th:last-child { border-right: 0; }
+        .itinerary-table td { padding: 5px 6px; color: #202936; background: #ffffff; border-bottom: 1px solid #E2DDD4; vertical-align: top; overflow-wrap: break-word; }
+        .itinerary-table tbody tr:nth-child(even) td { background: #F7F5F0; }
+        .itinerary-table .leg-number { width: 7%; text-align: center; }
+        .itinerary-table .airport-column { width: 20%; }
+        .itinerary-table .date-column { width: 15%; }
+        .itinerary-table .time-column { width: 12%; }
+        .airport-code { display: block; color: #101D2C; font-size: 10pt; font-weight: 700; white-space: nowrap; }
+        .airport-city { display: block; margin-top: 2px; color: #667085; font-size: 8pt; line-height: 1.25; }
+        .no-legs { padding: 10px; color: #667085; background: #F7F5F0; }
+        .economic-wrap { margin-top: 7px; padding: 8px; border: 1px solid #E2DDD4; background: #F7F5F0; }
+        .economic-title { margin: 0 0 5px; color: #101D2C; font-size: 11pt; font-weight: 700; }
+        .economic-table td { padding: 4px 2px; border-bottom: 1px solid #E2DDD4; vertical-align: top; }
+        .economic-table tr:last-child td { border-bottom: 0; }
+        .economic-label { color: #667085; font-size: 9pt; }
+        .economic-value { color: #202936; text-align: right; font-size: 10pt; font-weight: 700; font-variant-numeric: tabular-nums; }
+        .economic-total td { padding-top: 6px; color: #101D2C; border-top: 1px solid #B69A60; font-size: 11pt; font-weight: 700; }
+        .economic-total .economic-value { color: #101D2C; font-size: 14pt; }
+        .two-column { width: 100%; margin-top: 6px; border-collapse: separate; border-spacing: 6px 0; }
+        .two-column td { width: 50%; padding: 0; vertical-align: top; }
+        .scope-card { padding: 8px 9px; border: 1px solid #E2DDD4; background: #ffffff; }
+        .scope-card--excluded { background: #F7F5F0; }
+        .scope-card h3 { margin: 0 0 6px; color: #101D2C; font-size: 10pt; }
+        .scope-card ul { margin: 0; padding-left: 16px; }
+        .scope-card li { margin: 0 0 4px; color: #202936; font-size: 9pt; }
+        .legal-intro { margin: 6px 0; color: #667085; font-size: 9pt; }
+        .terms-intro { page-break-after: avoid; }
+        .legal-section { margin: 0 0 6px; }
+        .legal-title { margin: 0 0 3px; color: #101D2C; font-size: 10.5pt; font-weight: 700; page-break-after: avoid; }
+        .legal-section p { margin: 0 0 4px; color: #202936; font-size: 9.5pt; line-height: 1.34; text-align: justify; orphans: 2; widows: 2; }
+        .account-grid { width: 100%; border-collapse: separate; border-spacing: 7px; }
+        .account-section { page-break-inside: avoid; }
+        .account-grid td { width: 50%; padding: 0; vertical-align: top; }
+        .account-card { padding: 6px 8px; border: 1px solid #E2DDD4; background: #F7F5F0; page-break-inside: avoid; }
+        .account-card h3 { margin: 0 0 5px; color: #101D2C; font-size: 10pt; }
+        .bank-table td { padding: 2px 0; border-bottom: 1px solid #E2DDD4; vertical-align: top; }
+        .bank-table tr:last-child td { border-bottom: 0; }
+        .bank-label { width: 34%; padding-right: 8px !important; color: #667085; font-size: 8pt; }
+        .bank-value { color: #202936; font-size: 9pt; font-weight: 700; overflow-wrap: break-word; }
+        .bank-value--numeric { white-space: nowrap; letter-spacing: .02em; font-size: 8pt; }
+        .security-box { margin-top: 5px; padding: 5px 8px; border: 1px solid #E2DDD4; background: #ffffff; }
+        .security-box strong { color: #101D2C; }
+        .security-hash { margin-top: 3px; color: #667085; font-size: 7.5pt; word-wrap: break-word; }
+        .signature-section { margin-top: 5px; page-break-inside: avoid; }
+        .signature-grid { width: 100%; border-collapse: separate; border-spacing: 8px 0; }
+        .signature-grid td { width: 50%; padding: 0; vertical-align: top; }
+        .signature-card { padding: 6px 8px; border: 1px solid #E2DDD4; background: #ffffff; page-break-inside: avoid; }
+        .signature-card h3 { margin: 0 0 4px; color: #101D2C; font-size: 10pt; }
+        .signature-legal-name { color: #667085; font-size: 8.5pt; }
+        .signature-space { position: relative; height: 44px; margin-top: 6px; border-bottom: 1px solid #667085; }
+        .signature-image { max-width: 150px; max-height: 56px; }
+        .signature-anchor { position: absolute; left: 4px; bottom: 4px; color: #ffffff; font-size: 1px; line-height: 1px; }
+        .signature-caption { margin-top: 5px; color: #667085; font-size: 8pt; }
+        .signature-date { margin-top: 6px; color: #202936; font-size: 8.5pt; }
+        .confidentiality { margin-top: 3px; color: #667085; font-size: 7.5pt; text-align: center; page-break-inside: avoid; }
     </style>
 </head>
 @php
     $contractCode = $contract->contract_code ?: ('CTR-'.$reservation->id);
     $reservationCode = $reservation->reservation_code ?: ('SKY-'.$reservation->id);
+    $reservationDisplay = (int) ($reservation->id ?? 0) > 0
+        ? $reservationCode
+        : 'MUESTRA · '.$reservationCode;
     $documentHash = strtoupper(hash('sha256', implode('|', [
         $contractCode,
         $reservationCode,
@@ -441,8 +150,43 @@
     $reservationDateTime = $departureDate ?: 'Pendiente';
     $originLabel = $segments[0]['origin'] ?? 'Origen por definir';
     $destinationLabel = $segments[count($segments) - 1]['destination'] ?? 'Destino por definir';
-    $operatorDisplay = trim((string) $operator) !== '' ? $operator : 'Red Aviation';
+    $operatorName = trim((string) $operator);
+    $operatorDisplay = strcasecmp($operatorName, 'Sky Group Aviation') === 0
+        ? 'SKY GROUP LLC'
+        : ($operatorName !== '' ? $operatorName : 'Red Aviation');
     $clientDisplay = trim((string) $customerName) !== '' ? $customerName : 'Cliente por confirmar';
+    $routeNode = static function (?string $label): array {
+        $parts = preg_split('/\s+·\s+/', trim((string) $label), 2) ?: [];
+
+        return [
+            'code' => trim((string) ($parts[0] ?? '')),
+            'city' => trim((string) ($parts[1] ?? '')),
+        ];
+    };
+    $routeLabels = [];
+    if ($segments !== []) {
+        $routeLabels[] = $segments[0]['origin'] ?? '';
+        foreach ($segments as $segment) {
+            $routeLabels[] = $segment['destination'] ?? '';
+        }
+    }
+    $routeNodes = array_map($routeNode, $routeLabels);
+    $firstRouteCode = $routeNodes[0]['code'] ?? '';
+    $lastRouteCode = $routeNodes[count($routeNodes) - 1]['code'] ?? '';
+    $hasContractedReturn = count($segments) > 1 && $firstRouteCode !== '' && $firstRouteCode === $lastRouteCode;
+    $flightType = count($segments) === 0
+        ? 'Itinerario por confirmar'
+        : (count($segments) === 1
+            ? 'Vuelo de solo ida'
+            : ($hasContractedReturn
+                ? (count($segments) === 2 ? 'Vuelo de ida y vuelta' : 'Multidestino con regreso')
+                : 'Multidestino abierto'));
+    $lastSegment = $segments[count($segments) - 1] ?? [];
+    $returnDate = $hasContractedReturn && filled($lastSegment['departure_date'] ?? null)
+        ? $lastSegment['departure_date']
+        : null;
+    $hasArrivalData = collect($segments)->contains(fn ($segment) => filled($segment['arrival_date'] ?? null) || filled($segment['arrival_time'] ?? null));
+    $currency = strtoupper((string) ($clientSnapshot['currency'] ?? $snapshot['currency'] ?? $reservation->currency ?? 'USD'));
     $clauses = [
         [
             'title' => '1. Definiciones',
@@ -508,334 +252,262 @@
     ];
 @endphp
 <body>
-    <div class="page">
-        <div class="frame">
-            <table class="top-nav">
-                <tr>
-                    <td class="brand">SkyGroup</td>
-                    <td class="menu"><span>Reservar</span><span>Mis vuelos</span><span>Perfil</span></td>
-                    <td class="user">{{ $clientDisplay }}</td>
-                </tr>
-            </table>
-
-            <div class="hero-banner">
-                <div class="banner-box">
+    <header class="cover-head">
+        <table width="100%">
+            <tr>
+                <td>
                     @if(is_file($logoPath))
-                        <img src="{{ $logoPath }}" alt="Sky Group">
+                        <img class="contract-logo" src="{{ $logoPath }}" alt="Sky Group">
+                        <span class="cover-brand">SKY GROUP LLC</span>
+                    @else
+                        <strong style="color:#101D2C;font-size:13pt;">SKY GROUP LLC</strong>
                     @endif
-                    <div class="banner-caption">Aircraft maintenance services including airframe, turbines, reciprocating engines, avionics, component repair, and air taxi operations.</div>
-                </div>
-            </div>
+                </td>
+                <td class="cover-meta">
+                    <strong>DOCUMENTO CONTRACTUAL CONFIDENCIAL</strong><br>
+                    Folio {{ $reservationDisplay }}<br>
+                    Emisión {{ $issueDate }}
+                </td>
+            </tr>
+        </table>
+    </header>
 
-            <div class="hero-content">
-                <table class="hero-head">
+    <div class="document-kicker">Aviación ejecutiva privada · Contrato de servicio</div>
+    <h1>Contrato de prestación de servicios de aviación ejecutiva</h1>
+    <p class="cover-subtitle">Acuerdo comercial y operativo entre {{ $operatorDisplay }} y {{ $clientDisplay }}.</p>
+    <p class="legal-intro">El presente instrumento documenta la coordinacion del servicio contratado entre <strong>RED AVIATION COMPANY S.A. DE C.V.</strong> y <strong>{{ $clientDisplay }}</strong>, para la operacion programada con salida <strong>{{ $reservationDateTime }}</strong>.</p>
+    <div class="gold-rule"></div>
+
+    <section class="route-card">
+        <div class="route-card__eyebrow">Itinerario contratado · {{ $flightType }}</div>
+        @if(count($segments) > 4)
+            <table class="route-leg-grid">
+                @foreach(array_chunk($segments, 2) as $legPair)
                     <tr>
-                        <td>
-                            <div class="reservation-strip">Reserva {{ $reservationCode }}</div>
-                        </td>
-                        <td class="hero-badge-wrap">
-                            <span class="hero-badge">Confidencial · Documento para firma</span>
-                        </td>
+                        @foreach($legPair as $segment)
+                            @php($legOrigin = $routeNode($segment['origin'] ?? ''))
+                            @php($legDestination = $routeNode($segment['destination'] ?? ''))
+                            <td>
+                                <div class="route-leg-label">Tramo {{ $segment['order'] ?? $loop->parent->iteration }}</div>
+                                <table class="route-leg-points"><tr>
+                                    <td><span class="route-leg-code">{{ $legOrigin['code'] ?: 'Por confirmar' }}</span>@if($legOrigin['city'] !== '')<span class="route-leg-city">{{ $legOrigin['city'] }}</span>@endif</td>
+                                    <td class="route-leg-arrow-cell">→</td>
+                                    <td><span class="route-leg-code">{{ $legDestination['code'] ?: 'Por confirmar' }}</span>@if($legDestination['city'] !== '')<span class="route-leg-city">{{ $legDestination['city'] }}</span>@endif</td>
+                                </tr></table>
+                            </td>
+                        @endforeach
+                        @if(count($legPair) === 1)<td></td>@endif
                     </tr>
-                </table>
-
-                <h1 class="title">Contrato de prestacion de servicios de aviacion ejecutiva</h1>
-                <div class="route">{{ $route }}</div>
-                <div class="hero-metrics">
-                    <span>Salida: {{ $reservationDateTime }}</span>
-                    <span>Pasajeros: {{ $passengers }}</span>
-                    <span>Aeronave: {{ $aircraft }}</span>
-                    <span>Tramos: {{ count($segments) }}</span>
-                    <span>Total: {{ $finalPrice }}</span>
-                </div>
-                <p class="intro">
-                    El presente instrumento documenta la coordinacion del servicio contratado entre
-                    <strong>RED AVIATION COMPANY S.A. DE C.V.</strong> y <strong>{{ $clientDisplay }}</strong>,
-                    para la operacion programada con salida <strong>{{ $reservationDateTime }}</strong>.
-                </p>
-            </div>
-
-            <table class="summary-grid">
-            <tr>
-                <td class="gutter-right" style="width: 25%;">
-                    <div class="card">
-                        <div class="label">Cliente</div>
-                        <div class="metric">{{ $clientDisplay }}</div>
-                        <div class="hint">{{ $customerRepresentative }}</div>
-                    </div>
-                </td>
-                <td class="gutter-right" style="width: 25%;">
-                    <div class="card">
-                        <div class="label">Ruta</div>
-                        <div class="metric">{{ $route }}</div>
-                        <div class="hint">{{ count($segments) }} tramo(s)</div>
-                    </div>
-                </td>
-                <td class="gutter-right" style="width: 25%;">
-                    <div class="card">
-                        <div class="label">Aeronave</div>
-                        <div class="metric">{{ $aircraft }}</div>
-                        <div class="hint">{{ $aircraftCategory }}</div>
-                    </div>
-                </td>
-                <td class="gutter-left" style="width: 25%;">
-                    <div class="card">
-                        <div class="label">Tarifa total</div>
-                        <div class="metric">{{ $finalPrice }}</div>
-                        <div class="hint">Deposito {{ $depositText }}</div>
-                    </div>
-                </td>
-            </tr>
+                @endforeach
             </table>
-
-            <div class="section-band">
-            ANEXO A — DATOS COMERCIALES DE LA RESERVA
-            <span class="sub">{{ $issueDate }}</span>
+        @else
+            <div class="route-flow">
+                @forelse($routeNodes as $index => $node)
+                    <span class="route-stop">
+                        <span class="route-node">
+                            <span class="route-node__code">{{ $node['code'] ?: 'Por confirmar' }}</span>
+                            @if($node['city'] !== '')<span class="route-node__city">{{ $node['city'] }}</span>@endif
+                        </span>
+                        @if($index < count($routeNodes) - 1)<span class="route-arrow">→</span>@endif
+                    </span>
+                @empty
+                    <span class="route-node"><span class="route-node__code">Ruta por confirmar</span></span>
+                @endforelse
             </div>
-
-            <table class="anexo-table">
+        @endif
+        <table class="route-facts">
             <tr>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Ruta contratada</div>
-                        <div class="value">{{ $route }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Aeronave</div>
-                        <div class="value">{{ $aircraft }}</div>
-                        <div class="subvalue">{{ $aircraftCategory }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Fecha de salida</div>
-                        <div class="value">{{ $reservationDateTime }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Tarifa final</div>
-                        <div class="value">{{ $finalPrice }}</div>
-                    </div>
-                </td>
+                <td><span class="fact-label">Tramos contratados</span><span class="fact-value">{{ count($segments) }}</span></td>
+                <td><span class="fact-label">Primera salida</span><span class="fact-value">{{ $reservationDateTime }}</span></td>
+                <td><span class="fact-label">Último tramo</span><span class="fact-value">{{ $lastSegment['destination'] ?? 'Por confirmar' }}</span></td>
+                <td><span class="fact-label">Fecha de regreso</span><span class="fact-value">{{ $returnDate ?: 'No aplica' }}</span></td>
             </tr>
-            <tr>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Cliente</div>
-                        <div class="value">{{ $clientDisplay }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Servicio</div>
-                        <div class="value">{{ $serviceTier }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Pasajeros</div>
-                        <div class="value">{{ $passengers }}</div>
-                    </div>
-                </td>
-                <td>
-                    <div class="anexo-card">
-                        <div class="label">Operador</div>
-                        <div class="value">{{ $operatorDisplay }}</div>
-                    </div>
-                </td>
-            </tr>
-            </table>
+        </table>
+    </section>
 
-            <p class="statement">
-            El presente contrato se celebra con fecha {{ $issueDate }} entre <strong>RED AVIATION COMPANY S.A. DE C.V.</strong>,
-            en adelante el Prestador del Servicio, y <strong>{{ $clientDisplay }}</strong>, en adelante el Cliente, conforme a los
-            terminos y condiciones comerciales y operativas aqui descritas. La informacion contenida en este documento forma parte integral
-            del expediente contractual y de la reserva identificada con el folio <strong>{{ $reservationCode }}</strong>.
-            </p>
+    <table class="commercial-grid">
+        <tr>
+            <td><div class="info-card"><span class="info-card__label">Cliente</span><span class="info-card__value">{{ $clientDisplay }}</span><span class="info-card__hint">{{ $customerRepresentative }}</span></div></td>
+            <td><div class="info-card"><span class="info-card__label">Operador</span><span class="info-card__value">{{ $operatorDisplay }}</span></div></td>
+            <td><div class="info-card"><span class="info-card__label">Aeronave</span><span class="info-card__value">{{ $aircraft }}</span><span class="info-card__hint">{{ $aircraftCategory }}</span></div></td>
+            <td><div class="info-card"><span class="info-card__label">Pasajeros</span><span class="info-card__value">{{ $passengers }}</span><span class="info-card__hint">{{ $serviceTier }}</span></div></td>
+        </tr>
+    </table>
 
-            <div class="section-title">Resumen comercial</div>
-            <div class="section-rule"></div>
-            <table class="compact-table panel-table">
+    <div class="annex-banner">
+        <strong>ANEXO A — DATOS COMERCIALES DE LA RESERVA</strong>
+        <span>Folio {{ $reservationDisplay }} · Fecha de emisión {{ $issueDate }}</span>
+    </div>
+
+    <table class="detail-grid">
+        <tr>
+            <td><span class="detail-label">Prestador del servicio</span><span class="detail-value">RED AVIATION COMPANY S.A. DE C.V.</span></td>
+            <td><span class="detail-label">Cliente</span><span class="detail-value">{{ $clientDisplay }}</span></td>
+            <td><span class="detail-label">Representante del cliente</span><span class="detail-value">{{ $customerRepresentative }}</span></td>
+        </tr>
+        <tr>
+            <td><span class="detail-label">Tipo de vuelo</span><span class="detail-value">{{ $flightType }}</span></td>
+            <td><span class="detail-label">Aeronave contratada</span><span class="detail-value">{{ $aircraft }} · {{ $aircraftCategory }}</span></td>
+            <td><span class="detail-label">Servicio y pasajeros</span><span class="detail-value">{{ $serviceTier }} · {{ $passengers }}</span></td>
+        </tr>
+        <tr>
+            <td><span class="detail-label">Folio de reservación</span><span class="detail-value">{{ $reservationCode }}</span></td>
+            <td><span class="detail-label">Moneda</span><span class="detail-value">{{ $currency }}</span></td>
+            <td><span class="detail-label">Salida del servicio</span><span class="detail-value">{{ $reservationDateTime }}</span></td>
+        </tr>
+    </table>
+
+    <p class="legal-intro">El presente contrato se celebra con fecha {{ $issueDate }} entre <strong>RED AVIATION COMPANY S.A. DE C.V.</strong>, en adelante el Prestador del Servicio, y <strong>{{ $clientDisplay }}</strong>, en adelante el Cliente, conforme a los terminos y condiciones comerciales y operativas aqui descritas. La informacion contenida en este documento forma parte integral del expediente contractual y de la reserva identificada con el folio <strong>{{ $reservationCode }}</strong>.</p>
+
+    <section class="section" @if(count($segments) <= 8) style="page-break-inside: avoid;" @endif>
+        <h2 class="section-heading">Itinerario contratado <small>Segmentos persistidos de la reservación</small></h2>
+        <table class="itinerary-table">
             <thead>
                 <tr>
-                    <th>Operador</th>
-                    <th>Cliente</th>
-                    <th>Ruta</th>
-                    <th>Salida</th>
-                    <th>Aeronave</th>
-                    <th>Pasajeros</th>
-                </tr>
-            </thead>
-            <tbody>
-                <tr>
-                    <td>{{ $operatorDisplay }}</td>
-                    <td>{{ $clientDisplay }}</td>
-                    <td>{{ $route }}</td>
-                    <td>{{ $reservationDateTime }}</td>
-                    <td>{{ $aircraft }}</td>
-                    <td>{{ $passengers }}</td>
-                </tr>
-            </tbody>
-            </table>
-
-            <div class="section-title">Itinerario</div>
-            <div class="section-rule"></div>
-            <table class="compact-table panel-table">
-            <thead>
-                <tr>
-                    <th>Tramo</th>
-                    <th>Origen</th>
-                    <th>Destino</th>
-                    <th>Fecha</th>
-                    <th>Hora</th>
+                    <th class="leg-number">Tramo</th>
+                    <th class="airport-column">Aeropuerto de origen</th>
+                    <th class="airport-column">Aeropuerto de destino</th>
+                    <th class="date-column">Fecha de salida</th>
+                    <th class="time-column">Hora local de salida</th>
+                    @if($hasArrivalData)
+                        <th class="date-column">Fecha de llegada</th>
+                        <th class="time-column">Hora local de llegada</th>
+                    @endif
                 </tr>
             </thead>
             <tbody>
                 @forelse($segments as $segment)
-                    @php
-                        $segmentDeparture = (string) ($segment['departure'] ?? '');
-                        $segmentDate = $segmentDeparture !== '' && str_contains($segmentDeparture, ' ')
-                            ? explode(' ', $segmentDeparture)[0]
-                            : ($segmentDeparture !== '' ? $segmentDeparture : 'Por confirmar');
-                        $segmentTime = $segmentDeparture !== '' && str_contains($segmentDeparture, ' ')
-                            ? explode(' ', $segmentDeparture, 2)[1]
-                            : 'Por confirmar';
-                    @endphp
+                    @php($origin = $routeNode($segment['origin'] ?? ''))
+                    @php($destination = $routeNode($segment['destination'] ?? ''))
                     <tr>
-                        <td>{{ $segment['order'] }}</td>
-                        <td>{{ $segment['origin'] }}</td>
-                        <td>{{ $segment['destination'] }}</td>
-                        <td>{{ $segmentDate }}</td>
-                        <td>{{ $segmentTime }}</td>
+                        <td class="leg-number">{{ $segment['order'] ?? $loop->iteration }}</td>
+                        <td><span class="airport-code">{{ $origin['code'] ?: 'Por confirmar' }}</span>@if($origin['city'] !== '')<span class="airport-city">{{ $origin['city'] }}</span>@endif</td>
+                        <td><span class="airport-code">{{ $destination['code'] ?: 'Por confirmar' }}</span>@if($destination['city'] !== '')<span class="airport-city">{{ $destination['city'] }}</span>@endif</td>
+                        <td>{{ filled($segment['departure_date'] ?? null) ? $segment['departure_date'] : '—' }}</td>
+                        <td>{{ trim(($segment['departure_time'] ?? '').' '.($segment['departure_timezone'] ?? '')) ?: '—' }}</td>
+                        @if($hasArrivalData)
+                            <td>{{ filled($segment['arrival_date'] ?? null) ? $segment['arrival_date'] : '—' }}</td>
+                            <td>{{ trim(($segment['arrival_time'] ?? '').' '.($segment['arrival_timezone'] ?? '')) ?: '—' }}</td>
+                        @endif
                     </tr>
                 @empty
-                    <tr>
-                        <td colspan="5">Sin tramos registrados.</td>
-                    </tr>
+                    <tr><td class="no-legs" colspan="{{ $hasArrivalData ? 7 : 5 }}">No hay tramos de vuelo contratados persistidos para esta reservación.</td></tr>
                 @endforelse
             </tbody>
-            </table>
+        </table>
+    </section>
 
-            <div class="section-title">Desglose economico</div>
-            <div class="section-rule"></div>
-            <table class="pricing-table panel-table">
-            <tbody>
+    <section class="section">
+        <h2 class="section-heading">Condiciones comerciales y desglose económico</h2>
+        <div class="economic-wrap">
+            <h3 class="economic-title">Compromiso económico de la reservación</h3>
+            <table class="economic-table">
                 @foreach($pricingRows as $row)
-                    <tr class="{{ str_contains(strtolower($row['label']), 'total') ? 'grand-total' : '' }}">
-                        <td class="price-label">{{ $row['label'] }}</td>
-                        <td>{{ '$'.number_format($row['amount'], 2, '.', ',').' USD' }}</td>
+                    @php($isTotal = str_contains(strtolower((string) ($row['label'] ?? '')), 'total'))
+                    <tr class="{{ $isTotal ? 'economic-total' : '' }}">
+                        <td class="economic-label">{{ $row['label'] ?? 'Concepto' }}</td>
+                        <td class="economic-value">{{ '$'.number_format((float) ($row['amount'] ?? 0), 2, '.', ',').' '.$currency }}</td>
                     </tr>
                 @endforeach
-            </tbody>
+                <tr><td class="economic-label">Depósito o anticipo requerido</td><td class="economic-value">{{ $depositText }}</td></tr>
+                <tr><td class="economic-label">Saldo pendiente</td><td class="economic-value">{{ $balanceText }}</td></tr>
             </table>
-
-            <div class="section-title">Incluye y no incluye</div>
-            <div class="section-rule"></div>
-            <table class="two-col">
+        </div>
+        <table class="two-column">
             <tr>
-                <td class="gutter-right">
-                    <div class="card scope-card">
-                        <div class="label">Incluye</div>
-                        <ul>
-                            @foreach($includesItems as $item)
-                                <li>{{ $item }}</li>
-                            @endforeach
-                        </ul>
-                    </div>
-                </td>
-                <td class="gutter-left">
-                    <div class="card scope-card">
-                        <div class="label">No incluye, salvo pacto expreso</div>
-                        <ul>
-                            @foreach($excludesItems as $item)
-                                <li>{{ $item }}</li>
-                            @endforeach
-                        </ul>
-                    </div>
-                </td>
+                <td><div class="scope-card"><h3>Servicios incluidos</h3><ul>@foreach($includesItems as $item)<li>{{ $item }}</li>@endforeach</ul></div></td>
+                <td><div class="scope-card scope-card--excluded"><h3>Servicios no incluidos</h3><ul>@foreach($excludesItems as $item)<li>{{ $item }}</li>@endforeach</ul></div></td>
             </tr>
-            </table>
+        </table>
+    </section>
 
-            <div class="legal-block">
-            @foreach($clauses as $clause)
-                <div class="legal-section">
-                    <div class="legal-title">{{ $clause['title'] }}</div>
-                    @foreach($clause['body'] as $paragraph)
-                        <p>{{ $paragraph }}</p>
+    <section class="section">
+        <h2 class="section-heading">Términos y condiciones</h2>
+        <p class="legal-intro terms-intro">Las siguientes cláusulas forman parte integral del contrato de la reservación {{ $reservationCode }}.</p>
+        @foreach($clauses as $clause)
+            <article class="legal-section">
+                <h3 class="legal-title">{{ $clause['title'] }}</h3>
+                @foreach($clause['body'] as $paragraph)<p>{{ $paragraph }}</p>@endforeach
+            </article>
+        @endforeach
+        @if(!empty($conditions))
+            <article class="legal-section">
+                <h3 class="legal-title">11. Notas operativas complementarias</h3>
+                @foreach($conditions as $condition)<p>{{ $condition }}</p>@endforeach
+            </article>
+        @endif
+    </section>
+
+    <section class="section account-section">
+        <h2 class="section-heading">Cuentas recaudadoras autorizadas</h2>
+        <p class="section-intro">Utilice únicamente los datos bancarios registrados para esta contratación.</p>
+        <table class="account-grid">
+            @foreach(array_chunk($bankAccounts, 2) as $accountPair)
+                <tr>
+                    @foreach($accountPair as $account)
+                        <td>
+                            <div class="account-card">
+                                <h3>{{ $account['bank'] ?? 'Institución bancaria' }}</h3>
+                                <table class="bank-table">
+                                    @foreach([
+                                        'Beneficiario' => $account['beneficiary'] ?? null,
+                                        'Institución' => $account['bank'] ?? null,
+                                        'Número de cuenta' => $account['account'] ?? null,
+                                        'CLABE' => $account['clabe'] ?? null,
+                                        'SWIFT' => $account['swift'] ?? null,
+                                        'Moneda' => $account['currency'] ?? null,
+                                        'Referencia' => $account['reference'] ?? null,
+                                        'Instrucciones' => $account['instructions'] ?? null,
+                                        'RFC' => $account['rfc'] ?? null,
+                                    ] as $label => $value)
+                                        @if(filled($value))
+                                            <tr><td class="bank-label">{{ $label }}</td><td class="bank-value {{ in_array($label, ['Número de cuenta', 'CLABE', 'SWIFT'], true) ? 'bank-value--numeric' : '' }}">{{ $value }}</td></tr>
+                                        @endif
+                                    @endforeach
+                                </table>
+                            </div>
+                        </td>
                     @endforeach
-                </div>
+                    @if(count($accountPair) === 1)<td></td>@endif
+                </tr>
             @endforeach
+        </table>
+    </section>
 
-            @if(!empty($conditions))
-                <div class="legal-section">
-                    <div class="legal-title">11. Notas operativas complementarias</div>
-                    @foreach($conditions as $condition)
-                        <p>{{ $condition }}</p>
-                    @endforeach
-                </div>
-            @endif
-            </div>
+    <section class="section">
+        <h2 class="section-heading">Seguridad documental · SKY GROUP LLC</h2>
+        <div class="security-box">
+            <div><strong>Número de contrato:</strong> {{ $contractCode }}</div>
+            <div><strong>Código de validación:</strong> {{ $validationCode }}</div>
+            <div class="security-hash"><strong>Huella SHA-256:</strong> {{ $documentHash }}</div>
+        </div>
+    </section>
 
-            <div class="section-title">Cuentas recaudadoras autorizadas</div>
-            <div class="section-rule"></div>
-            <table class="accounts-table">
-            <tr>
-                @foreach($bankAccounts as $index => $account)
-                    <td style="width: 33.33%;{{ $index < 2 ? 'padding-right: 4px;' : 'padding-left: 4px;' }}">
-                        <div class="account-card">
-                            <div class="account-name">{{ $account['bank'] }}</div>
-                            <div><span class="label">Beneficiario</span><br>{{ $account['beneficiary'] }}</div>
-                            <div style="margin-top: 4px;"><span class="label">Cuenta</span><br>{{ $account['account'] }}</div>
-                            <div style="margin-top: 4px;"><span class="label">Clabe</span><br>{{ $account['clabe'] }}</div>
-                            <div style="margin-top: 4px;"><span class="label">RFC</span><br>{{ $account['rfc'] }}</div>
-                        </div>
-                    </td>
-                @endforeach
-            </tr>
-            </table>
-
-            <div class="security-box">
-            <div class="label">Seguridad documental</div>
-            <div style="margin-top: 4px;"><strong>Numero de contrato:</strong> {{ $contractCode }}</div>
-            <div style="margin-top: 2px;"><strong>Codigo de validacion:</strong> {{ $validationCode }}</div>
-            <div style="margin-top: 2px;"><strong>Hash SHA256:</strong></div>
-            <div class="hash">{{ $documentHash }}</div>
-            <div style="margin-top: 4px; color: #69645d;">Este documento fue generado electronicamente y puede validarse mediante su folio unico y huella digital documental.</div>
-            </div>
-
-            <div class="section-title">Firmas</div>
-            <div class="section-rule"></div>
-            <table class="signature-table signature-table-single">
+    <section class="signature-section">
+        <h2 class="section-heading">Aceptación y firmas</h2>
+        <table class="signature-grid">
             <tr>
                 <td>
                     <div class="signature-card">
-                        <div class="signature-role">Cliente</div>
-                        <div class="signature-name">{{ $clientDisplay }}</div>
-                        <div class="signature-meta">{{ $customerRepresentative }}</div>
-                        <div class="signature-line">
-                            @if($clientSignatureDataUrl)
-                                <img src="{{ $clientSignatureDataUrl }}" alt="Firma cliente">
-                            @endif
-                            <span class="signature-anchor">/sig_cliente/</span>
+                        <h3>Prestador del servicio</h3>
+                        <div class="signature-legal-name">RED AVIATION COMPANY S.A. DE C.V.</div>
+                        <div class="signature-space">
+                            @if(is_file($providerSignaturePath))<img class="signature-image" src="{{ $providerSignaturePath }}" alt="Firma del prestador">@endif
                         </div>
-                        <div class="signature-caption">Firma digital / electronica</div>
-                        <div style="margin-top: 6px; color: #6d6860;">
-                            <strong>Folio:</strong> {{ $contractCode }}<br>
-                            <strong>Ruta:</strong> {{ $route }}<br>
-                            <strong>Total:</strong> {{ $finalPrice }}
-                        </div>
+                        <div class="signature-caption">Representante autorizado · Fecha: __________________</div>
+                    </div>
+                </td>
+                <td>
+                    <div class="signature-card">
+                        <h3>Cliente</h3>
+                        <div class="signature-legal-name">{{ $clientDisplay }} · {{ $customerRepresentative }}</div>
+                        <div class="signature-space"><span class="signature-anchor">/sig_cliente/</span></div>
+                        <div class="signature-caption">Firma electrónica del cliente · Fecha: __________________</div>
                     </div>
                 </td>
             </tr>
-            </table>
-
-            <div class="footer">
-                sales@redskyg.com · https://redskyg.com/mx · +52 558 618 6576 · +52 722 112 6671 · +1 305 464 6394
-            </div>
-        </div>
-    </div>
+        </table>
+        <p class="confidentiality">Documento confidencial de SKY GROUP LLC · {{ $contractCode }} · sales@redskyg.com · https://redskyg.com/mx · +52 558 618 6576 · +52 722 112 6671 · +1 305 464 6394</p>
+    </section>
 </body>
 </html>
