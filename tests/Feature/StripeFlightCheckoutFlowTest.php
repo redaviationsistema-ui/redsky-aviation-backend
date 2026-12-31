@@ -272,6 +272,74 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $this->assertSame(0, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
+    public function test_reservation_creation_preserves_a_complete_synthetic_test_scope(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['financial_environment.environment' => 'test']);
+        $context['reservation']->forceFill(['is_test' => false])->save();
+
+        app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)
+            ->markReservationScope($context['reservation']->fresh());
+
+        self::assertTrue($context['reservation']->fresh()->is_test);
+    }
+
+    public function test_mixed_test_and_live_source_records_cannot_assign_test_reservation_scope(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['financial_environment.environment' => 'test']);
+        $context['reservation']->forceFill(['is_test' => false])->save();
+        $context['quote']->forceFill(['is_test' => false])->save();
+
+        try {
+            app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)
+                ->markReservationScope($context['reservation']->fresh());
+            self::fail('Mixed financial source scope must fail closed.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            self::assertSame('CHARTER_TEST_RESERVATION_SOURCE_SCOPE_MISMATCH', $exception->getMessage());
+        }
+
+        self::assertFalse((bool) $context['reservation']->fresh()->is_test);
+    }
+
+    public function test_test_deployment_setting_does_not_promote_commercial_source_records(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config(['financial_environment.environment' => 'test']);
+        foreach (['flightRequest', 'provider', 'aircraft', 'quote', 'reservation'] as $key) {
+            $context[$key]->forceFill(['is_test' => false])->save();
+        }
+
+        app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)
+            ->markReservationScope($context['reservation']->fresh());
+
+        self::assertFalse((bool) $context['reservation']->fresh()->is_test);
+    }
+
+    public function test_unmarked_reservation_in_test_named_deployment_is_not_silently_reclassified(): void
+    {
+        $this->seed();
+        $context = $this->createFlightPaymentContext();
+        config([
+            'financial_environment.environment' => 'test',
+            'charter_payments.live_payments_enabled' => false,
+        ]);
+        foreach (['flightRequest', 'provider', 'aircraft', 'quote', 'reservation'] as $key) {
+            $context[$key]->forceFill(['is_test' => false])->save();
+        }
+
+        try {
+            app(\App\Servicios\Pagos\CharterStripeModeResolver::class)
+                ->forNewOperation($context['reservation']->fresh(), $context['user']->id);
+            self::fail('Unmarked commercial reservation must not be reclassified as TEST.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            self::assertSame('CHARTER_LIVE_PAYMENTS_DISABLED', $exception->getMessage());
+        }
+    }
+
     public function test_checkout_preflight_identifies_disabled_test_scope_without_creating_an_operation(): void
     {
         $this->seed();
