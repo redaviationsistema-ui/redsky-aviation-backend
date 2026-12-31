@@ -3,6 +3,7 @@
 namespace App\Servicios\Contratos;
 
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -116,16 +117,85 @@ class ContratoPdfServicio
     }
 
     /** Store an immutable copy of a remote envelope document for Charter history. */
-    public function archivarDocumentoEnvelope(int $reservationId, string $envelopeId, string $pdfContent): array
+    public function archivarDocumentoEnvelope(
+        int $reservationId,
+        string $envelopeId,
+        string $pdfContent,
+        ?string $correlationId = null,
+        ?int $flightRequestId = null,
+    ): array
     {
-        if ($reservationId < 1 || ! str_starts_with($pdfContent, '%PDF-')) {
+        if ($reservationId < 1 || ! $this->isValidPdfPayload($pdfContent)) {
             throw new \InvalidArgumentException('Invalid historical Charter envelope document.');
         }
         $safeEnvelopeId = preg_replace('/[^A-Za-z0-9_-]/', '', $envelopeId) ?: throw new \InvalidArgumentException('Invalid envelope identifier.');
-        $relativePath = sprintf('contracts/reservations/%d/envelope-history/%s_%s.pdf', $reservationId, $safeEnvelopeId, Str::uuid());
-        $this->storeNewPrivatePdf($relativePath, $pdfContent);
+        $sha256 = hash('sha256', $pdfContent);
+        $relativePath = sprintf('contracts/reservations/%d/envelope-history/%s_%s.pdf', $reservationId, $safeEnvelopeId, $sha256);
+        $writeResult = null;
+        $lastFailure = null;
+        $failurePhase = 'open_persistent_disk';
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            try {
+                $disk = Storage::disk('charter_private');
+                $failurePhase = 'check_existing_object';
+                $alreadyExists = $disk->exists($relativePath);
+                if (! $alreadyExists) {
+                    $failurePhase = 'write_object';
+                    if ($disk->put($relativePath, $pdfContent) !== true) {
+                        throw new \RuntimeException('Private storage did not confirm the historical PDF write.');
+                    }
+                }
+                $failurePhase = 'verify_object_exists';
+                if (! $disk->exists($relativePath)) {
+                    throw new \RuntimeException('Historical PDF is not visible after the storage write.');
+                }
+                $failurePhase = 'read_back_and_verify_integrity';
+                $storedContent = $disk->get($relativePath);
+                if (! is_string($storedContent) || strlen($storedContent) !== strlen($pdfContent)
+                    || ! $this->isValidPdfPayload($storedContent) || ! hash_equals($sha256, hash('sha256', $storedContent))) {
+                    throw new \RuntimeException('Historical Charter PDF failed storage readback integrity verification.');
+                }
+                $writeResult = $alreadyExists ? 'existing_object_verified' : 'written_and_verified';
+                $lastFailure = null;
+                break;
+            } catch (\Throwable $exception) {
+                $lastFailure = $exception;
+                if ($attempt < 2) usleep(50_000);
+            }
+        }
+        if ($lastFailure !== null) {
+            $exceptionCode = (int) $lastFailure->getCode();
+            Log::error('Charter historical envelope PDF persistence failed after controlled retry.', [
+                'correlation_id' => $correlationId,
+                'flight_request_id' => $flightRequestId,
+                'reservation_id' => $reservationId,
+                'envelope_id' => $safeEnvelopeId,
+                'operation' => 'archive_envelope_pdf',
+                'phase' => $failurePhase,
+                'storage_disk' => 'charter_private',
+                'write_result' => 'failed_or_readback_unverified',
+                'attempts' => 2,
+                'pdf_size_bytes' => strlen($pdfContent),
+                'pdf_sha256' => $sha256,
+                'exception_type' => get_class($lastFailure),
+                'storage_http_status' => $exceptionCode >= 100 && $exceptionCode <= 599 ? $exceptionCode : null,
+            ]);
+            throw $lastFailure;
+        }
 
-        return ['path' => $relativePath, 'sha256' => hash('sha256', $pdfContent)];
+        Log::info('Charter historical envelope PDF archived and verified.', [
+            'correlation_id' => $correlationId,
+            'flight_request_id' => $flightRequestId,
+            'reservation_id' => $reservationId,
+            'envelope_id' => $safeEnvelopeId,
+            'operation' => 'archive_envelope_pdf',
+            'storage_disk' => 'charter_private',
+            'write_result' => $writeResult,
+            'pdf_size_bytes' => strlen($pdfContent),
+            'pdf_sha256' => $sha256,
+        ]);
+
+        return ['path' => $relativePath, 'sha256' => $sha256, 'size_bytes' => strlen($pdfContent), 'disk' => 'charter_private'];
     }
 
     public function rutaAbsoluta(string $relativePath): string
@@ -232,6 +302,13 @@ class ContratoPdfServicio
         if ($disk->exists($path) || $disk->put($path, $contents) !== true) {
             throw new \RuntimeException('No fue posible persistir el PDF Charter en almacenamiento privado.');
         }
+    }
+
+    private function isValidPdfPayload(string $contents): bool
+    {
+        if (strlen($contents) < 16 || ! str_starts_with($contents, '%PDF-')) return false;
+        $tail = substr($contents, -2048);
+        return str_contains($tail, '%%EOF');
     }
 
     private function renderCharterContents(\Barryvdh\DomPDF\PDF $pdf): string

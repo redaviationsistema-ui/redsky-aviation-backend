@@ -168,7 +168,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->twice()->andReturnTrue();
         $docuSign->shouldReceive('construirReturnUrl')->twice()->andReturn('https://example.test/return');
-        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->with('env-view-retry', true)->andReturn([
             'status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
             'document' => ['document_id' => '1', 'sha256' => hash('sha256', self::PDF_FIXTURE_CONTENT)],
         ]);
@@ -238,15 +238,17 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $oldPdf = "%PDF-1.4\nlegacy charter\n%%EOF";
         $oldHash = hash('sha256', $oldPdf);
         $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
-        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->twice()->with('env-legacy-active')->andReturn(
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->with('env-legacy-active', true)->andReturn(
             ['status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
                 'created_at' => '2026-12-01T10:00:00Z', 'status_changed_at' => '2026-12-02T10:00:00Z',
-                'document' => ['document_id' => '1', 'sha256' => $oldHash]],
+                'document' => ['document_id' => '1', 'sha256' => $oldHash, 'content' => $oldPdf]],
+        );
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->with('env-legacy-active', false, false)->andReturn(
             ['status' => 'voided', 'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
                 'status_changed_at' => '2026-12-31T10:00:00Z',
                 'document' => ['document_id' => '1', 'sha256' => $oldHash]],
         );
-        $docuSign->shouldReceive('descargarDocumentoEnvelopeCharter')->once()->with('env-legacy-active', '1')->andReturn($oldPdf);
+        $docuSign->shouldReceive('descargarDocumentoEnvelopeCharter')->never();
         $docuSign->shouldReceive('cancelarEnvelopeCharter')->once()->with('env-legacy-active', Mockery::type('string'))->andReturn(['status' => 'voided']);
         $docuSign->shouldReceive('construirReturnUrl')->once()->andReturn('https://example.test/return');
         $docuSign->shouldReceive('crearEnvelopeParaFirmaEmbebida')->once()->andReturn('env-charter-v2');
@@ -283,7 +285,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         $context['contract']->update(['status' => 'sent', 'docusign_status' => 'sent', 'docusign_envelope_id' => 'env-legacy-partial']);
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
-        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->with('env-legacy-partial', true)->andReturn([
             'status' => 'sent', 'recipients' => [['recipient_id' => '1', 'status' => 'completed']],
             'document' => ['document_id' => '1', 'sha256' => str_repeat('a', 64)],
         ]);
@@ -313,7 +315,7 @@ class DocuSignEnvelopeLifecycleTest extends TestCase
         ]);
         $docuSign = Mockery::mock(DocuSignServicio::class);
         $docuSign->shouldReceive('estaConfigurado')->once()->andReturnTrue();
-        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->andReturn([
+        $docuSign->shouldReceive('inspeccionarEnvelopeCharter')->once()->with('env-auto-recovery', false)->andReturn([
             'status' => 'voided', 'status_changed_at' => '2026-12-31T10:00:00Z',
             'recipients' => [['recipient_id' => '1', 'status' => 'delivered']],
             'document' => ['document_id' => '1', 'sha256' => $oldHash],

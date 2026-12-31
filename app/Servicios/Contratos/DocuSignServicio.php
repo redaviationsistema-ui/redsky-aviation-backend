@@ -477,7 +477,11 @@ class DocuSignServicio
     }
 
     /** Read only: fetch the live envelope status, recipient states and contract document hash. */
-    public function inspeccionarEnvelopeCharter(string $envelopeId): array
+    public function inspeccionarEnvelopeCharter(
+        string $envelopeId,
+        bool $includeDocumentBytes = false,
+        bool $includeDocumentHash = true,
+    ): array
     {
         $api = new EnvelopesApi($this->getApiClient());
         $envelope = $api->getEnvelope($this->accountId(), $envelopeId);
@@ -497,11 +501,14 @@ class DocuSignServicio
         }
 
         $documentHash = null;
+        $documentBytes = null;
         $documentId = trim((string) ($contractDocument?->getDocumentId() ?? ''));
-        if ($documentId !== '') {
+        if ($documentId !== '' && $includeDocumentHash) {
             $documentBytes = $this->documentBytes($api->getDocument($this->accountId(), $documentId, $envelopeId));
             if ($documentBytes !== '' && str_starts_with($documentBytes, '%PDF-')) {
                 $documentHash = hash('sha256', $documentBytes);
+            } else {
+                $documentBytes = null;
             }
         }
 
@@ -519,6 +526,7 @@ class DocuSignServicio
                 'name' => (string) ($contractDocument->getName() ?? ''),
                 'type' => (string) ($contractDocument->getType() ?? ''),
                 'sha256' => $documentHash,
+                ...($includeDocumentBytes && is_string($documentBytes) ? ['content' => $documentBytes] : []),
             ] : null,
         ];
     }

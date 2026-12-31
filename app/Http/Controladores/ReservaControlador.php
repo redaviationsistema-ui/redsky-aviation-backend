@@ -1506,7 +1506,10 @@ class ReservaControlador extends ControladorBase
         if (! empty($claim['changed'])) return response()->json(['success' => false, 'code' => 'CONTRACT_ENVELOPE_CHANGED'], 409);
 
         try {
-            $remote = $docuSign->inspeccionarEnvelopeCharter($envelopeId);
+            $remote = $docuSign->inspeccionarEnvelopeCharter(
+                $envelopeId,
+                blank($recoveryOperation['staged_pdf_path'] ?? null),
+            );
         } catch (Throwable $exception) {
             $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_review_required', ['exception' => get_class($exception)]);
             return response()->json(['success' => false, 'code' => 'CHARTER_ENVELOPE_INSPECTION_FAILED',
@@ -1569,6 +1572,8 @@ class ReservaControlador extends ControladorBase
             }, 3);
             return null;
         }
+        $archivingPhase = 'read_document_bytes_from_inspection';
+        $historicalBytes = data_get($remote, 'document.content');
         try {
             $documentId = trim((string) data_get($remote, 'document.document_id', '1')) ?: '1';
             $stagedPath = trim((string) ($recoveryOperation['staged_pdf_path'] ?? ''));
@@ -1577,14 +1582,43 @@ class ReservaControlador extends ControladorBase
                 && hash_equals($remoteHash, strtolower($pdf->sha256($stagedPath)))) {
                 $archive = ['path' => $stagedPath, 'sha256' => $stagedHash];
             } else {
-                $bytes = $docuSign->descargarDocumentoEnvelopeCharter($envelopeId, $documentId);
+                if (! is_string($historicalBytes) || $historicalBytes === '') {
+                    $archivingPhase = 'download_document_from_docusign';
+                    $historicalBytes = $docuSign->descargarDocumentoEnvelopeCharter($envelopeId, $documentId);
+                }
+                $archivingPhase = 'validate_downloaded_document';
+                $bytes = $historicalBytes;
                 if (! hash_equals($remoteHash, hash('sha256', $bytes))) throw new RuntimeException('Remote PDF hash mismatch.');
-                $archive = $pdf->archivarDocumentoEnvelope((int) $reservation->id, $envelopeId, $bytes);
+                $archivingPhase = 'write_and_readback_document';
+                $archive = $pdf->archivarDocumentoEnvelope(
+                    (int) $reservation->id,
+                    $envelopeId,
+                    $bytes,
+                    (string) $request->header('X-Correlation-ID', ''),
+                    (int) $reservation->flight_request_id,
+                );
             }
+            $archivingPhase = 'verify_archive_hash';
             if (! hash_equals($remoteHash, strtolower((string) ($archive['sha256'] ?? '')))) throw new RuntimeException('Archived PDF hash mismatch.');
         } catch (Throwable $exception) {
+            $exceptionCode = (int) $exception->getCode();
             $this->recordAutomaticReplacementStage($contract, $keyHash, 'auto_review_required',
-                ['exception' => get_class($exception), 'remote_document_sha256' => $remoteHash]);
+                ['exception' => get_class($exception), 'remote_document_sha256' => $remoteHash,
+                    'archive_failure_phase' => $archivingPhase]);
+            Log::error('Automatic Charter envelope archive failed before the old envelope was cancelled.', [
+                'correlation_id' => (string) $request->header('X-Correlation-ID', ''),
+                'flight_request_id' => $reservation->flight_request_id,
+                'reservation_id' => $reservation->id,
+                'envelope_id' => $envelopeId,
+                'operation' => 'archive_legacy_envelope_document',
+                'phase' => $archivingPhase,
+                'docusign_http_status' => $exceptionCode >= 100 && $exceptionCode <= 599 ? $exceptionCode : null,
+                'storage_disk' => 'charter_private',
+                'write_result' => str_contains($archivingPhase, 'write') ? 'failed_or_unverified' : 'not_started',
+                'pdf_size_bytes' => is_string($historicalBytes) ? strlen($historicalBytes) : null,
+                'pdf_sha256' => $remoteHash,
+                'exception_type' => get_class($exception),
+            ]);
             return response()->json(['success' => false, 'code' => 'ENVELOPE_DOCUMENT_ARCHIVE_FAILED',
                 'message' => 'No se pudo preservar y verificar el PDF anterior. El envelope sigue vigente y no se creó otro.'], 503);
         }
@@ -1596,7 +1630,7 @@ class ReservaControlador extends ControladorBase
                 $docuSign->cancelarEnvelopeCharter($envelopeId,
                     'Actualización automática al contrato Charter '.ContratoPdfServicio::CURRENT_CHARTER_TEMPLATE_VERSION);
             }
-            $afterCancel = $remoteStatus === 'voided' ? $remote : $docuSign->inspeccionarEnvelopeCharter($envelopeId);
+            $afterCancel = $remoteStatus === 'voided' ? $remote : $docuSign->inspeccionarEnvelopeCharter($envelopeId, false, false);
             if (strtolower((string) ($afterCancel['status'] ?? 'unknown')) !== 'voided') {
                 throw new RuntimeException('DocuSign did not confirm voided status.');
             }
