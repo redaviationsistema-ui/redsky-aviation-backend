@@ -208,6 +208,13 @@ class ReservaControlador extends ControladorBase
     public function store(Request $request)
     {
         $payload = $request->only(['quote_id', 'flight_request_id']);
+        Log::info('Charter reservation create requested', [
+            'method' => $request->method(),
+            'endpoint' => '/cliente/reservas',
+            'correlation_id' => substr((string) $request->header('X-Correlation-ID', ''), 0, 80) ?: null,
+            'flight_request_id' => $payload['flight_request_id'] ?? null,
+            'quote_id' => $payload['quote_id'] ?? null,
+        ]);
         $fallback = 'reservation:'.($payload['flight_request_id'] ?? $payload['quote_id'] ?? 'missing');
 
         return $this->idempotencyService->replayOrRun(
@@ -952,7 +959,11 @@ class ReservaControlador extends ControladorBase
 
         $requestStartedAt = microtime(true);
         Log::info('DOCUSIGN 1 - Inicio endpoint', [
+            'method' => $request->method(),
+            'endpoint' => '/cliente/reservas/{reservation}/contrato/docusign',
+            'correlation_id' => substr((string) $request->header('X-Correlation-ID', ''), 0, 80) ?: null,
             'reservation_id' => $reservation->id,
+            'flight_request_id' => $reservation->flight_request_id,
             'user_id' => $request->user()?->id,
             'has_full_contract_html' => $request->filled('full_contract_html'),
             'has_document_html' => $request->filled('document_html'),
