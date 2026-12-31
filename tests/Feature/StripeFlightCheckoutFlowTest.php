@@ -1087,36 +1087,23 @@ class StripeFlightCheckoutFlowTest extends TestCase
             ->assertJsonPath('stripe_checkout_payment_status', 'unpaid');
     }
 
-    public function test_success_finalizes_paid_checkout_without_confirming_flight(): void
+    public function test_success_reports_test_checkout_simulation_without_settling_reservation(): void
     {
         $this->seed();
-        $this->configureStripe();
-
         $context = $this->createFlightPaymentContext(
             checkoutSessionId: 'cs_test_reservation_paid',
         );
-
         $operation = $this->createPendingCheckoutOperation(
             $context, 'cs_test_reservation_paid', 'pi_test_reservation_paid',
         );
-
-        $succeededPaymentIntent = $this->makeSucceededPaymentIntent(
-            'pi_test_reservation_paid',
-            (string) $context['flightRequest']->id,
-            $operation,
-        );
-
-        $sessionAlias = Mockery::mock('alias:Stripe\Checkout\Session');
-        $sessionAlias
-            ->shouldReceive('retrieve')
-            ->atLeast()->once()
-            ->with([
-                'id' => 'cs_test_reservation_paid',
-                'expand' => ['payment_intent'],
-            ])
-            ->andReturn($this->makePaidCheckoutSession(
-                'cs_test_reservation_paid', $operation, $succeededPaymentIntent,
-            ));
+        $operation->forceFill([
+            'state' => 'succeeded',
+            'response_payload' => [
+                ...$operation->response_payload,
+                'test_result' => ['result' => 'simulated_success'],
+            ],
+            'completed_at' => now(),
+        ])->save();
 
         $response = $this
             ->withHeader('Authorization', 'Bearer '.$context['token'])
@@ -1124,31 +1111,32 @@ class StripeFlightCheckoutFlowTest extends TestCase
 
         $response
             ->assertOk()
-            ->assertJsonPath('payment_status', 'paid')
-            ->assertJsonPath('booking_status', 'confirmed')
-            ->assertJsonPath('status', 'confirmed')
+            ->assertJsonPath('payment_mode', 'test')
+            ->assertJsonPath('is_test_payment', true)
+            ->assertJsonPath('test_payment_status', 'succeeded')
+            ->assertJsonPath('payment_status', 'pending')
+            ->assertJsonPath('booking_status', 'pending_payment')
+            ->assertJsonPath('status', 'pending')
             ->assertJsonPath('reservation_id', $context['reservation']->id)
-            ->assertJsonPath('flight_request_id', $context['flightRequest']->id)
-            ->assertJsonPath('payment_order.status', 'paid');
+            ->assertJsonPath('flight_request_id', $context['flightRequest']->id);
 
         $this->assertDatabaseHas('payments', [
             'reservation_id' => $context['reservation']->id,
             'flight_request_id' => $context['flightRequest']->id,
             'provider' => 'stripe',
-            'status' => 'paid',
+            'status' => 'pending',
             'stripe_checkout_session_id' => 'cs_test_reservation_paid',
             'stripe_payment_intent_id' => 'pi_test_reservation_paid',
         ]);
         $this->assertDatabaseHas('reservations', [
             'id' => $context['reservation']->id,
-            'status' => 'paid',
+            'status' => 'pending_payment',
         ]);
-        $this->assertSame(0, \App\Modelos\Notificacion::where('type', 'flight.confirmed')->where('provider_id', $context['provider']->id)->count());
-
         $this->assertDatabaseHas('flight_requests', [
             'id' => $context['flightRequest']->id,
-            'payment_status' => 'paid',
+            'payment_status' => 'pending',
         ]);
+        $this->assertDatabaseMissing('commissions', ['reservation_id' => $context['reservation']->id]);
     }
 
     private function configureStripe(): void

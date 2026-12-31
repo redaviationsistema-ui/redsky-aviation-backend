@@ -472,12 +472,27 @@ class StripePagoControlador extends ControladorBase
             'checkout_url' => $session->url,
             'checkout_session_id' => $session->id,
             'payment_mode' => $operation->stripe_mode,
+            'is_test_payment' => $operation->stripe_mode === 'test',
+            'test_notice' => $operation->stripe_mode === 'test'
+                ? 'Estás probando Stripe TEST. La reservación no se marcará como pagada.'
+                : null,
             'reservation_id' => $reservation->id,
             'payment_status' => 'pending',
         ];
         $this->charterPaymentOperationService->complete($operation, (string) $session->id, $operationResponse);
 
-        DB::transaction(function () use ($request, $flightRequest, $reservation, $session, $amount, $pricingBreakdown) {
+        DB::transaction(function () use ($request, $flightRequest, $reservation, $session, $amount, $pricingBreakdown, $operation) {
+            if ($operation->stripe_mode === 'test') {
+                // Store only the Stripe attempt references for recovery. TEST must
+                // not change any commercial settlement or reservation state.
+                $flightRequest->update([
+                    'payment_method' => 'stripe_checkout',
+                    'payment_status' => 'pending',
+                    'stripe_checkout_session_id' => $session->id,
+                ]);
+
+                return;
+            }
             $flightRequest->update([
                 'payment_method' => 'stripe_checkout',
                 'payment_status' => 'pending',
@@ -496,7 +511,10 @@ class StripePagoControlador extends ControladorBase
 
         });
 
-        $this->auditStripeAction($request->user()->id, 'stripe_checkout_created', 'Se creo una sesion de Stripe Checkout para reserva de cliente.', [
+        $this->auditStripeAction($request->user()->id, $operation->stripe_mode === 'test'
+            ? 'stripe_test_checkout_created' : 'stripe_checkout_created', $operation->stripe_mode === 'test'
+            ? 'Se creó Checkout Stripe TEST sin modificar el estado financiero comercial.'
+            : 'Se creo una sesion de Stripe Checkout para reserva de cliente.', [
             'flight_request_id' => $flightRequest->id,
             'reservation_id' => $reservation->id,
             'checkout_session_id' => $session->id,
@@ -532,7 +550,15 @@ class StripePagoControlador extends ControladorBase
         }
 
         $reservation = $this->authorizeReservationPayment($request, $flightRequest);
-        $stripeScope = $this->configureStripeForReservation($reservation, (int) $request->user()->id);
+        try {
+            $stripeScope = $this->configureStripeForReservation($reservation, (int) $request->user()->id);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code' => trim((string) $exception->getMessage()) ?: 'STRIPE_CONFIGURATION_UNAVAILABLE',
+                'message' => 'Stripe no está disponible para esta reserva. Contacta a soporte con el código de error.',
+            ], $exception->getStatusCode() >= 500 ? $exception->getStatusCode() : 503));
+        }
         $snapshot = $reservation->commercial_snapshot ?? [];
         $amount = (float) ($snapshot['total_amount'] ?? 0);
         abort_if($amount <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
@@ -710,12 +736,27 @@ class StripePagoControlador extends ControladorBase
             'payment_intent_id' => $paymentIntent->id,
             'publishable_key' => $this->charterStripeModeResolver->publishableKey($operation->stripe_mode),
             'payment_mode' => $operation->stripe_mode,
+            'is_test_payment' => $operation->stripe_mode === 'test',
+            'test_notice' => $operation->stripe_mode === 'test'
+                ? 'Estás probando Stripe TEST. La reservación no se marcará como pagada.'
+                : null,
             'reservation_id' => $reservation->id,
             'payment_status' => 'pending',
         ];
         $this->charterPaymentOperationService->complete($operation, (string) $paymentIntent->id, $operationResponse);
 
-        DB::transaction(function () use ($request, $flightRequest, $reservation, $paymentIntent, $amount, $pricingBreakdown) {
+        DB::transaction(function () use ($request, $flightRequest, $reservation, $paymentIntent, $amount, $pricingBreakdown, $operation) {
+            if ($operation->stripe_mode === 'test') {
+                // Keep the test PaymentIntent reference recoverable while leaving
+                // the commercial reservation and price untouched.
+                $flightRequest->update([
+                    'payment_method' => 'card',
+                    'payment_status' => 'pending',
+                    'stripe_payment_intent_id' => $paymentIntent->id,
+                ]);
+
+                return;
+            }
             $flightRequest->update([
                 'payment_method' => 'card',
                 'payment_status' => 'pending',
@@ -734,7 +775,10 @@ class StripePagoControlador extends ControladorBase
 
         });
 
-        $this->auditStripeAction($request->user()->id, 'stripe_payment_intent_created', 'Se creo un PaymentIntent de Stripe para reserva de cliente.', [
+        $this->auditStripeAction($request->user()->id, $operation->stripe_mode === 'test'
+            ? 'stripe_test_payment_intent_created' : 'stripe_payment_intent_created', $operation->stripe_mode === 'test'
+            ? 'Se creó un PaymentIntent Stripe TEST sin modificar el estado financiero comercial.'
+            : 'Se creo un PaymentIntent de Stripe para reserva de cliente.', [
             'flight_request_id' => $flightRequest->id,
             'reservation_id' => $reservation->id,
             'payment_intent_id' => $paymentIntent->id,
@@ -934,6 +978,26 @@ class StripePagoControlador extends ControladorBase
                 'No encontramos el pago de reserva solicitado.'
             );
 
+            $storedOperation = $payment
+                ? CharterPaymentOperation::query()->where('payment_id', $payment->id)->first()
+                : null;
+            $testSucceeded = $storedOperation?->stripe_mode === 'test'
+                && $storedOperation->state === 'succeeded'
+                && data_get($storedOperation->response_payload, 'test_result.result') === 'simulated_success';
+            if ($testSucceeded) {
+                return $this->ok([
+                    'reservation_id' => $reservation?->id ?? $payment?->reservation_id,
+                    'flight_request_id' => $flightRequest?->id ?? $payment?->flight_request_id,
+                    'payment_mode' => 'test',
+                    'is_test_payment' => true,
+                    'payment_status' => 'pending',
+                    'status' => 'pending',
+                    'booking_status' => $reservation?->status ?? 'pending_payment',
+                    'test_payment_status' => 'succeeded',
+                    'test_notice' => 'Prueba Stripe TEST completada. La reservación comercial continúa pendiente de pago.',
+                ]);
+            }
+
             if ($sessionId !== '') {
                 $this->reconcileStripeCheckoutSuccessBySession(
                     sessionId: $sessionId,
@@ -1029,6 +1093,13 @@ class StripePagoControlador extends ControladorBase
                     in_array($resolvedCheckoutSessionStatus, ['complete', 'completed', 'expired'], true)
                     || in_array($resolvedCheckoutPaymentStatus, ['paid'], true)
                 );
+            $testOperation = $latestPayment
+                ? CharterPaymentOperation::query()->where('payment_id', $latestPayment->id)->first()
+                : null;
+            $testResult = (array) data_get($latestPayment?->gateway_response, 'stripe_test_result',
+                data_get($testOperation?->response_payload, 'test_result', []));
+            $testSucceeded = $testOperation?->stripe_mode === 'test'
+                && ($testResult['result'] ?? null) === 'simulated_success';
 
             return $this->ok([
                 'payment_order' => $latestPayment,
@@ -1047,6 +1118,12 @@ class StripePagoControlador extends ControladorBase
                 'requires_new_checkout' => $requiresNewCheckout,
                 'stripe_checkout_status' => $resolvedCheckoutSessionStatus !== '' ? $resolvedCheckoutSessionStatus : null,
                 'stripe_checkout_payment_status' => $resolvedCheckoutPaymentStatus !== '' ? $resolvedCheckoutPaymentStatus : null,
+                'payment_mode' => $testOperation?->stripe_mode,
+                'is_test_payment' => $testOperation?->stripe_mode === 'test',
+                'test_payment_status' => $testSucceeded ? 'succeeded' : null,
+                'test_notice' => $testSucceeded
+                    ? 'Prueba Stripe TEST completada. La reservación comercial continúa pendiente de pago.'
+                    : null,
             ]);
         } catch (Throwable $exception) {
             Log::error('Fallo en checkout success Stripe.', [
@@ -1341,7 +1418,21 @@ class StripePagoControlador extends ControladorBase
             ], 409));
         }
 
-        $authorization = $this->paymentAuthorizationService->evaluate($reservation, true);
+        try {
+            $stripeScope = $this->configureStripeForReservation($reservation, (int) $request->user()->id);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code' => trim((string) $exception->getMessage()) ?: 'STRIPE_CONFIGURATION_UNAVAILABLE',
+                'message' => 'Stripe no está disponible para esta reserva. Contacta a soporte con el código de error.',
+            ], $exception->getStatusCode() >= 500 ? $exception->getStatusCode() : 503));
+        }
+        $isStripeTest = $stripeScope['mode'] === 'test';
+        $authorization = $this->paymentAuthorizationService->evaluate(
+            $reservation,
+            recoverHold: ! $isStripeTest,
+            skipInventoryForStripeTest: $isStripeTest,
+        );
         if (! $authorization['authorized']) {
             if (in_array('FINANCIAL_REVIEW_REQUIRED', $authorization['blocking_reasons'], true)) {
                 throw new HttpResponseException(response()->json([
@@ -1358,7 +1449,7 @@ class StripePagoControlador extends ControladorBase
             abort(409, $message);
         }
 
-        if (! $reservation->is_test) {
+        if (! $reservation->is_test && ! $isStripeTest) {
             try {
                 $this->ensureReservationAircraftHold($flightRequest, $reservation, (int) $request->user()->id);
             } catch (RuntimeException $exception) {
@@ -1603,6 +1694,10 @@ class StripePagoControlador extends ControladorBase
             abort_if($metadataFlightRequestId !== (int) $flightRequest->id, 409, 'El PaymentIntent no corresponde a esta reserva.');
         }
 
+        if ($operation->stripe_mode === 'test') {
+            return $this->recordTestPaymentResult($operation, $paymentIntent, $paymentMethod);
+        }
+
         $brand = trim((string) (
             $brandOverride
             ?? data_get($paymentIntent, 'payment_method_details.card.brand')
@@ -1722,6 +1817,57 @@ class StripePagoControlador extends ControladorBase
             'booking_status' => 'paid',
             'status' => 'paid',
             'workflow_status' => 'pago confirmado',
+        ]);
+    }
+
+    private function recordTestPaymentResult(
+        CharterPaymentOperation $operation,
+        PaymentIntent $paymentIntent,
+        string $paymentMethod,
+    ): JsonResponse {
+        $result = [
+            'payment_intent_id' => (string) $paymentIntent->id,
+            'checkout_session_id' => $operation->stripe_checkout_session_id,
+            'payment_mode' => 'test',
+            'livemode' => false,
+            'amount_received_minor' => (int) ($paymentIntent->amount_received ?? $paymentIntent->amount ?? 0),
+            'currency' => strtoupper((string) ($paymentIntent->currency ?? $operation->currency)),
+            'channel' => $paymentMethod,
+            'result' => 'simulated_success',
+            'commercial_settlement' => false,
+        ];
+        DB::transaction(function () use ($operation, $result): void {
+            $locked = CharterPaymentOperation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
+            $payment = Pago::query()->whereKey($locked->payment_id)->lockForUpdate()->firstOrFail();
+            $gateway = (array) ($payment->gateway_response ?? []);
+            $gateway['stripe_test_result'] = $result;
+            $payment->forceFill([
+                'status' => 'pending', 'paid_at' => null, 'transaction_reference' => null,
+                'failure_reason' => null,
+                'stripe_payment_intent_id' => $result['payment_intent_id'],
+                'stripe_checkout_session_id' => $result['checkout_session_id'] ?: $payment->stripe_checkout_session_id,
+                'gateway_response' => $gateway,
+            ])->save();
+            $response = (array) ($locked->response_payload ?? []);
+            $response['test_result'] = $result;
+            $locked->forceFill(['state' => 'succeeded', 'response_payload' => $response,
+                'stripe_payment_intent_id' => $result['payment_intent_id'],
+                'completed_at' => $locked->completed_at ?? now(), 'last_error' => null])->save();
+        }, 3);
+
+        Log::info('Charter Stripe TEST payment simulation completed without commercial settlement.', [
+            'operation_id' => $operation->id,
+            'reservation_id' => $operation->reservation_id,
+            'flight_request_id' => $operation->flight_request_id,
+            'payment_intent_id' => $result['payment_intent_id'],
+            'result' => $result['result'],
+        ]);
+
+        return $this->ok([
+            'payment_mode' => 'test', 'test_payment_status' => 'succeeded',
+            'payment_status' => 'pending', 'reservation_paid' => false,
+            'reservation_id' => $operation->reservation_id,
+            'message' => 'Prueba Stripe TEST completada. La reservación comercial continúa pendiente de pago.',
         ]);
     }
 

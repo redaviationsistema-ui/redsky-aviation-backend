@@ -324,6 +324,49 @@ class CharterPaymentWebhookService
                 'currency' => $currency, 'provider' => 'stripe', 'status' => 'pending']);
         }
 
+        if ($operation?->stripe_mode === 'test') {
+            $testResult = [
+                'event_id' => $eventId,
+                'event_type' => $eventType,
+                'payment_intent_id' => $intentId,
+                'checkout_session_id' => $checkoutId,
+                'amount_received_minor' => $actualMinor,
+                'currency' => $currency,
+                'payment_mode' => 'test',
+                'livemode' => false,
+                'result' => 'simulated_success',
+                'commercial_settlement' => false,
+            ];
+            $gateway = (array) ($payment->gateway_response ?? []);
+            $gateway['stripe_test_result'] = $testResult;
+            $payment->forceFill([
+                'status' => 'pending',
+                'stripe_payment_intent_id' => $intentId ?: $payment->stripe_payment_intent_id,
+                'stripe_checkout_session_id' => $checkoutId ?: $payment->stripe_checkout_session_id,
+                'paid_at' => null,
+                'transaction_reference' => null,
+                'failure_reason' => 'Stripe TEST simulation succeeded; no commercial settlement was applied.',
+                'gateway_response' => $gateway,
+            ])->save();
+            $response = (array) ($operation->response_payload ?? []);
+            $response['test_result'] = $testResult;
+            $operation->forceFill([
+                'state' => 'succeeded', 'response_payload' => $response,
+                'stripe_payment_intent_id' => $intentId ?: $operation->stripe_payment_intent_id,
+                'stripe_checkout_session_id' => $checkoutId ?: $operation->stripe_checkout_session_id,
+                'completed_at' => $operation->completed_at ?? now(), 'last_error' => null,
+            ])->save();
+            $this->audit($flight->client_id, 'charter_test_payment_simulated',
+                'Stripe TEST confirmó la simulación; no se liquidó ni modificó la reservación comercial.', [
+                    'event_id' => $eventId, 'flight_request_id' => $flight->id,
+                    'reservation_id' => $reservation->id, 'payment_id' => $payment->id,
+                    'operation_id' => $operation->id, 'amount_minor' => $actualMinor,
+                    'currency' => $currency, 'result' => 'simulated_without_commercial_settlement',
+                ]);
+
+            return;
+        }
+
         $gateway = (array) ($payment->gateway_response ?? []);
         $gateway['stripe_settlement'] = ['event_id' => $eventId, 'event_type' => $eventType,
             'payment_intent_id' => $intentId, 'checkout_session_id' => $checkoutId,
@@ -459,6 +502,25 @@ class CharterPaymentWebhookService
                     'charge_amount_minor' => $amount, 'expected_amount_minor' => $expectedAmount,
                     'amount_refunded_minor' => $refunded, 'currency' => $currency,
                     'result' => 'review_required']);
+            return;
+        }
+        if ($operation?->stripe_mode === 'test') {
+            $gateway = (array) ($payment->gateway_response ?? []);
+            $gateway['stripe_test_refund_result'] = [
+                'event_id' => $eventId,
+                'amount_refunded_minor' => $refunded,
+                'currency' => $currency,
+                'result' => $refunded >= $amount ? 'simulated_refund' : 'simulated_partial_refund',
+                'commercial_settlement' => false,
+            ];
+            $payment->forceFill(['gateway_response' => $gateway])->save();
+            $this->audit($payment->user_id, 'charter_test_refund_simulated',
+                'Stripe TEST registró un reembolso simulado sin modificar la reservación comercial.', [
+                    'event_id' => $eventId, 'reservation_id' => $reservation->id,
+                    'flight_request_id' => $flight->id, 'payment_id' => $payment->id,
+                    'amount_refunded_minor' => $refunded, 'result' => 'simulated_without_commercial_settlement',
+                ]);
+
             return;
         }
         $full = $amount > 0 && $refunded >= $amount;

@@ -25,29 +25,32 @@ class CharterStripeModeResolver
     /** @return array{mode:string, livemode:bool, authorization_id:?int} */
     public function forNewOperation(Reserva $reservation, int $userId): array
     {
-        abort_unless(config('financial_environment.environment') !== 'demo' || $reservation->is_test,
-            503, 'FINANCIAL_DEMO_LIVE_RESERVATION_PAYMENT_FORBIDDEN');
-        if ($reservation->is_test) {
-            if (config('financial_environment.environment') === 'demo') {
+        // is_test is a persisted scope for legacy DEMO fixtures. For ordinary
+        // Charter reservations, the Render-owned mode affects Stripe only.
+        if (config('financial_environment.environment') === 'demo' && $reservation->is_test) {
                 $authorization = app(CharterDemoPaymentPrincipal::class)->authorization();
                 $this->assertSyntheticReservation($reservation);
                 $this->assertCredentials('test');
 
                 return ['mode' => 'test', 'livemode' => false, 'authorization_id' => (int) $authorization->id];
-            }
+        }
+
+        abort_unless(config('financial_environment.environment') !== 'demo' || $reservation->is_test,
+            503, 'FINANCIAL_DEMO_LIVE_RESERVATION_PAYMENT_FORBIDDEN');
+        $mode = $reservation->is_test
+            ? 'test'
+            : strtolower(trim((string) config('charter_payments.mode', 'live')));
+        abort_unless(in_array($mode, ['test', 'live'], true), 503, 'CHARTER_PAYMENT_MODE_INVALID');
+
+        if ($mode === 'test') {
             abort_unless((bool) config('charter_payments.test_payments_enabled'), 503, 'CHARTER_TEST_PAYMENTS_DISABLED');
             $authorization = CharterTestPaymentAuthorization::query()->where('user_id', $userId)
-                ->where('active', true)->first();
+                ->where('active', true)->whereNull('revoked_at')->first();
             abort_unless($authorization, 403, 'CHARTER_TEST_ACCOUNT_NOT_AUTHORIZED');
             $contract = $reservation->contract;
-            abort_unless($contract && $contract->is_test && strtolower((string) $contract->docusign_status) === 'completed'
-                && $contract->completed_at !== null && blank($contract->docusign_envelope_id),
+            abort_unless($contract && strtolower((string) $contract->docusign_status) === 'completed'
+                && $contract->completed_at !== null,
                 409, 'CHARTER_TEST_CONTRACT_NOT_AUTHORIZED');
-            abort_unless($reservation->flightRequest?->is_test === true, 409, 'CHARTER_TEST_FLIGHT_REQUEST_NOT_SYNTHETIC');
-            $reservation->loadMissing(['provider', 'aircraft', 'quote']);
-            abort_unless($reservation->provider?->is_test === true
-                && $reservation->aircraft?->is_test === true
-                && $reservation->quote?->is_test === true, 409, 'CHARTER_TEST_INVENTORY_SCOPE_MISMATCH');
             $this->assertCredentials('test');
 
             return ['mode' => 'test', 'livemode' => false, 'authorization_id' => (int) $authorization->id];
@@ -68,7 +71,9 @@ class CharterStripeModeResolver
         abort_unless(in_array($mode, ['test', 'live'], true) && $operation->livemode === ($mode === 'live'),
             409, 'CHARTER_PAYMENT_MODE_UNVERIFIED');
         if ($mode === 'test') {
-            if (config('financial_environment.environment') === 'demo') {
+            $authorization = CharterTestPaymentAuthorization::query()->whereKey($operation->test_authorization_id)
+                ->where('user_id', $operation->user_id)->first();
+            if (config('financial_environment.environment') === 'demo' && ! $authorization) {
                 $principal = app(CharterDemoPaymentPrincipal::class)->authorization();
                 abort_unless((int) $operation->test_authorization_id === (int) $principal->id,
                     409, 'CHARTER_DEMO_PAYMENT_PRINCIPAL_MISMATCH');
@@ -77,18 +82,11 @@ class CharterStripeModeResolver
 
                 return ['mode' => 'test', 'livemode' => false, 'authorization_id' => (int) $principal->id];
             }
-            $authorization = CharterTestPaymentAuthorization::query()->whereKey($operation->test_authorization_id)
-                ->where('user_id', $operation->user_id)->first();
             abort_unless($authorization, 409, 'CHARTER_TEST_AUTHORIZATION_REFERENCE_MISSING');
             if ($requireActiveTestAuthorization) {
                 abort_unless((bool) config('charter_payments.test_payments_enabled'), 503, 'CHARTER_TEST_PAYMENTS_DISABLED');
                 abort_unless($authorization->active, 403, 'CHARTER_TEST_AUTHORIZATION_REVOKED');
             }
-            $operation->loadMissing('reservation.provider', 'reservation.aircraft', 'reservation.quote', 'reservation.flightRequest');
-            abort_unless($operation->reservation?->is_test && $operation->reservation?->contract?->is_test
-                && $operation->reservation?->provider?->is_test && $operation->reservation?->aircraft?->is_test
-                && $operation->reservation?->quote?->is_test && $operation->reservation?->flightRequest?->is_test,
-                409, 'CHARTER_TEST_SCOPE_MISMATCH');
         }
         $this->assertCredentials($mode);
 

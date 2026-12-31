@@ -930,11 +930,6 @@ class ClienteControlador extends ControladorBase
         $ignoredClientPricing = $this->extractIgnoredClientPricingFields($data);
         $data = $this->flightPricingService->sanitizeClientPayload($this->stripClientPricingFields($data));
         $idempotencyKey = $this->resolveFlightRequestIdempotencyKey($request, $data);
-        $testScope = app(\App\Servicios\Pagos\CharterTestOperationScopeService::class);
-        $charterTestMode = $testScope->isTestMode();
-        if ($charterTestMode) {
-            $testScope->assertAuthorized($user);
-        }
 
         if ($idempotencyKey && $this->flightRequestSupportsIdempotency()) {
             $existingRequest = $this->findExistingFlightRequestByIdempotency($user->id, $idempotencyKey);
@@ -950,7 +945,7 @@ class ClienteControlador extends ControladorBase
             }
         }
 
-        $duplicateRequest = $charterTestMode ? null : $this->findExistingComparableFlightRequest($user->id, $data);
+        $duplicateRequest = $this->findExistingComparableFlightRequest($user->id, $data);
 
         if ($duplicateRequest) {
             return $this->buildStoredFlightRequestResponse(
@@ -963,10 +958,10 @@ class ClienteControlador extends ControladorBase
         }
 
         try {
-            [$user, $solicitud, $chatId, $acceptedQuote, $reusedExistingRequest] = DB::transaction(function () use ($user, $data, $ignoredClientPricing, $idempotencyKey, $charterTestMode) {
+            [$user, $solicitud, $chatId, $acceptedQuote, $reusedExistingRequest] = DB::transaction(function () use ($user, $data, $ignoredClientPricing, $idempotencyKey) {
                 $freshUser = $user->fresh(['activeSuscripcion', 'demo']);
 
-                $existingComparableRequest = $charterTestMode ? null : $this->findExistingComparableFlightRequest($freshUser->id, $data, true);
+                $existingComparableRequest = $this->findExistingComparableFlightRequest($freshUser->id, $data, true);
 
                 if ($existingComparableRequest) {
                     $existingComparableRequest->loadMissing(['quotes:id,flight_request_id,aircraft_id,provider_id,status,total,currency,expires_at', 'chatsProtegidos:id,flight_request_id,status']);
@@ -1004,30 +999,18 @@ class ClienteControlador extends ControladorBase
                     ], fn ($value) => $value !== null),
                 ]);
 
-                if ($charterTestMode) {
-                    $solicitud->forceFill(['is_test' => true])->save();
-                }
-
                 $this->storeFlightRequestLegs($solicitud, $data);
 
-                if ($charterTestMode) {
-                    $sourceAircraftId = (int) ($data['aircraft_id'] ?? 0);
-                    if ($sourceAircraftId <= 0 && preg_match('/^preview-(\d+)$/', (string) ($data['match_id'] ?? $data['matched_option_id'] ?? ''), $sourceMatch)) {
-                        $sourceAircraftId = (int) ($sourceMatch[1] ?? 0);
-                    }
-                    $this->assignSyntheticTestAircraftToFlightRequest($solicitud, $data, $sourceAircraftId);
-                } else {
-                    $hasExplicitSelection = ! empty($data['provider_id'])
+                $hasExplicitSelection = ! empty($data['provider_id'])
                     || ! empty($data['aircraft_id'])
                     || ! empty($data['match_id'])
                     || ! empty($data['matched_option_id']);
 
-                    if ($hasExplicitSelection) {
-                        $this->assignSelectedMatchToFlightRequest($solicitud, $data);
-                    } else {
-                        $this->matchingServicio->ejecutar($solicitud);
-                        $this->assignSelectedMatchToFlightRequest($solicitud, $data);
-                    }
+                if ($hasExplicitSelection) {
+                    $this->assignSelectedMatchToFlightRequest($solicitud, $data);
+                } else {
+                    $this->matchingServicio->ejecutar($solicitud);
+                    $this->assignSelectedMatchToFlightRequest($solicitud, $data);
                 }
 
                 $acceptedQuote = $this->ensureAcceptedQuoteForFlightRequest($solicitud->fresh(['assignedAircraft', 'matches.aircraft']));
@@ -1070,9 +1053,7 @@ class ClienteControlador extends ControladorBase
         }
 
         $this->writeAudit($request, 'create', 'red_aviation.flight_requests', 'Solicitud Red Aviation creada.');
-        if (! $solicitud->is_test) {
-            $this->dispatchProviderFlightRequestNotifications((int) $solicitud->id);
-        }
+        $this->dispatchProviderFlightRequestNotifications((int) $solicitud->id);
 
         return $this->buildStoredFlightRequestResponse(
             $solicitud,
@@ -1535,42 +1516,6 @@ class ClienteControlador extends ControladorBase
                 app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class)->markDemoRecord($solicitud);
     }
 
-    /** Route Charter TEST requests exclusively through inactive synthetic inventory. */
-    private function assignSyntheticTestAircraftToFlightRequest(
-        SolicitudVuelo $solicitud,
-        array $data,
-        int $sourceAircraftId,
-    ): void {
-        $scope = app(\App\Servicios\Pagos\CharterTestOperationScopeService::class);
-        $inventory = $scope->syntheticInventoryFor($solicitud->client()->firstOrFail(), $sourceAircraftId);
-        $aircraft = $inventory['aircraft'];
-        $provider = $inventory['provider'];
-
-        // Price with the same server-side Charter pricing engine. The source is
-        // read as a catalog reference only; all assigned IDs are synthetic.
-        $serverPricing = $this->resolveServerPricingForSelectedAircraft($aircraft, $solicitud, $data);
-        $total = (float) ($serverPricing['total_amount'] ?? 0);
-        abort_if($total <= 0, 422, 'CHARTER_TEST_PRICING_UNAVAILABLE');
-
-        $solicitud->forceFill(['is_test' => true])->save();
-        $solicitud->update([
-            'assigned_provider_id' => $provider->id,
-            'assigned_aircraft_id' => $aircraft->id,
-            'assigned_aircraft_model' => $aircraft->model,
-            'final_price' => $total,
-            'pricing_context' => [...$serverPricing, 'synthetic_test_scope' => true],
-            'currency' => $aircraft->currency ?: ($solicitud->currency ?: 'USD'),
-            'workflow_status' => 'test_payment_pending',
-            'visibility_payload' => [...(array) $solicitud->visibility_payload,
-                'synthetic_test_scope' => true,
-                'selected_provider_id' => (int) $provider->id,
-                'selected_aircraft_id' => (int) $aircraft->id,
-                'aircraft_model' => $aircraft->model,
-                'aircraft_capacity' => $aircraft->capacity,
-                'selected_card_price' => $total],
-        ]);
-    }
-
     private function ensureAircraftIsAvailableForFlightRequest(int $aircraftId, SolicitudVuelo $solicitud, array $requestData = []): void
     {
         [$requestedStart, $requestedEnd] = $this->resolveAvailabilityWindowOrAbort([
@@ -1700,9 +1645,6 @@ class ClienteControlador extends ControladorBase
 
         if ($existingQuote) {
             $existingQuote->update($attributes);
-            if ($solicitud->is_test) {
-                $existingQuote->forceFill(['is_test' => true])->save();
-            }
             $scope = app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class);
             $scope->markDemoRecord($solicitud);
             $scope->markDemoRecord(\App\Modelos\Proveedor::query()->find($providerId));
@@ -1730,9 +1672,6 @@ class ClienteControlador extends ControladorBase
             'provider_id' => $providerId,
             'aircraft_id' => $aircraftId,
         ]);
-        if ($solicitud->is_test) {
-            $quote->forceFill(['is_test' => true])->save();
-        }
         $scope = app(\App\Servicios\Pagos\FinancialEnvironmentScopeService::class);
         $scope->markDemoRecord($solicitud);
         $scope->markDemoRecord(\App\Modelos\Proveedor::query()->find($providerId));

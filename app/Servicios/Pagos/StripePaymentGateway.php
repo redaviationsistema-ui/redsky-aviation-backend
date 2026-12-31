@@ -118,7 +118,8 @@ final class StripePaymentGateway
         abort_unless(in_array($mode, ['test', 'live'], true), 503, 'STRIPE_PAYMENT_MODE_INVALID');
         abort_unless(config('financial_environment.environment') !== 'demo' || $mode === 'test',
             503, 'FINANCIAL_DEMO_LIVE_PAYMENT_FORBIDDEN');
-        if (config('financial_environment.environment') === 'demo') {
+        if (config('financial_environment.environment') === 'demo'
+            && ! ($mode === 'test' && config('charter_payments.mode') === 'test')) {
             $this->identityResolver->assertDemoIdentity();
         }
     }

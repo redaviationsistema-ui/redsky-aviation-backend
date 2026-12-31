@@ -15,7 +15,7 @@ class ReservationPaymentAuthorizationService
         private readonly CommercialSnapshotService $commercialSnapshotService,
     ) {}
 
-    public function evaluate(Reserva $reservation, bool $recoverHold = false): array
+    public function evaluate(Reserva $reservation, bool $recoverHold = false, bool $skipInventoryForStripeTest = false): array
     {
         $reservation->loadMissing(['flightRequest', 'aircraft', 'contract', 'payments']);
         $blockingReasons = [];
@@ -58,10 +58,13 @@ class ReservationPaymentAuthorizationService
             $blockingReasons[] = 'AIRCRAFT_NOT_ACTIVE';
         }
 
-        $availability = $reservation->is_test
+        $availability = $skipInventoryForStripeTest
+            ? ['can_pay' => true, 'hold_valid' => true, 'reservation_booked' => false,
+                'availability' => ['available' => true, 'scope' => 'stripe_test'], 'invalid_reason' => null]
+            : ($reservation->is_test
             ? ['can_pay' => true, 'hold_valid' => true, 'reservation_booked' => false,
                 'availability' => ['available' => true, 'scope' => 'test'], 'invalid_reason' => null]
-            : $this->availabilityService->evaluateReservationPaymentAvailability($reservation, $recoverHold);
+            : $this->availabilityService->evaluateReservationPaymentAvailability($reservation, $recoverHold));
         if (! ($availability['can_pay'] ?? false)) {
             $blockingReasons[] = ($availability['invalid_reason'] ?? '') === 'aircraft_booked_by_other_reservation'
                 ? 'AIRCRAFT_NOT_AVAILABLE'
