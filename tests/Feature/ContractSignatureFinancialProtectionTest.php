@@ -11,10 +11,10 @@ use App\Modelos\Pago;
 use App\Modelos\Proveedor;
 use App\Modelos\Reserva;
 use App\Modelos\SolicitudVuelo;
+use App\Modelos\TokenApi;
 use App\Modelos\Usuario;
 use App\Servicios\Aeronaves\AircraftAvailabilityService;
 use App\Servicios\Contratos\ContratoReservaServicio;
-use App\Servicios\Pagos\CharterPaymentOperationService;
 use App\Servicios\Pagos\ReservationPaymentAuthorizationService;
 use App\Servicios\Reservas\CommercialSnapshotService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -39,7 +39,7 @@ class ContractSignatureFinancialProtectionTest extends TestCase
         ]);
     }
 
-    public function test_completed_signature_creates_one_reusable_pending_placeholder_and_enables_valid_flow(): void
+    public function test_signature_without_docuSign_envelope_cannot_authorize_payment(): void
     {
         $context = $this->makeContext();
         $result = $this->sign($context);
@@ -63,17 +63,63 @@ class ContractSignatureFinancialProtectionTest extends TestCase
         $availability->shouldNotReceive('evaluateReservationPaymentAvailability');
         $authorization = (new ReservationPaymentAuthorizationService($availability, app(CommercialSnapshotService::class)))
             ->evaluate($context['reservation']->fresh(['contract', 'payments', 'flightRequest', 'aircraft']));
-        $this->assertTrue($authorization['can_pay'], json_encode($authorization));
+        $this->assertFalse($authorization['can_pay'], json_encode($authorization));
+        $this->assertContains('CONTRACT_NOT_COMPLETED', $authorization['blocking_reasons']);
 
-        $operation = app(CharterPaymentOperationService::class)->acquire(
-            $context['reservation']->fresh(), $context['flight']->fresh(), $context['client']->id,
-            'payment_intent', 1599000, 'USD', ['amount' => 1599000],
-        );
-        $this->assertArrayNotHasKey('conflict', $operation, json_encode($operation));
-        $this->assertTrue($operation['should_call_stripe']);
-        $this->assertSame($result?->id, $operation['operation']->payment_id);
-        $this->assertSame('stripe', $result->fresh()->provider);
+        $this->assertSame('manual', $result->fresh()->provider);
         $this->assertSame(1, Pago::query()->where('reservation_id', $context['reservation']->id)->count());
+    }
+
+    public function test_contract_status_does_not_report_completed_without_verified_envelope_identity(): void
+    {
+        $context = $this->makeContext();
+        $context['contract']->forceFill([
+            'status' => 'completed', 'docusign_status' => 'completed',
+            'docusign_envelope_id' => null, 'completed_at' => now(),
+            'signed_at' => now(), 'signed_by_user_id' => $context['client']->id,
+            'signed_pdf_path' => null,
+        ])->save();
+
+        $this->withToken(TokenApi::issue($context['client']))
+            ->getJson('/api/v1/cliente/contratos/'.$context['contract']->id.'/estado')
+            ->assertOk()
+            ->assertJsonPath('frontend_state.ui_status', 'generated')
+            ->assertJsonPath('frontend_state.ready_for_payment', false)
+            ->assertJsonPath('status_summary.is_signed', false)
+            ->assertJsonPath('status_summary.payment_enabled', false);
+    }
+
+    public function test_stripe_test_mode_keeps_new_commercial_charter_contract_pending_for_docusign(): void
+    {
+        $context = $this->makeContext();
+        $context['contract']->delete();
+        $quote = Cotizacion::query()->findOrFail($context['reservation']->quote_id);
+        foreach (['provider', 'aircraft', 'flight', 'reservation'] as $key) {
+            $context[$key]->forceFill(['is_test' => false])->save();
+        }
+        $quote->forceFill(['is_test' => false])->save();
+        config(['charter_payments.mode' => 'test']);
+
+        $builder = new \ReflectionMethod(\App\Http\Controladores\ReservaControlador::class, 'buildReservationContract');
+        $builder->setAccessible(true);
+        $contract = $builder->invoke(app(\App\Http\Controladores\ReservaControlador::class), $context['reservation']->fresh(), false);
+
+        $this->assertSame('generated', $contract->status);
+        $this->assertNull($contract->docusign_status);
+        $this->assertNull($contract->docusign_envelope_id);
+        $this->assertNull($contract->signed_at);
+        $this->assertNull($contract->completed_at);
+        $this->assertFalse((bool) $contract->is_test);
+
+        $availability = Mockery::mock(AircraftAvailabilityService::class);
+        $availability->shouldReceive('evaluateReservationPaymentAvailability')->once()->andReturn([
+            'can_pay' => true, 'hold_valid' => true, 'reservation_booked' => true,
+            'availability' => ['available' => true], 'invalid_reason' => null,
+        ]);
+        $authorization = (new ReservationPaymentAuthorizationService($availability, app(CommercialSnapshotService::class)))
+            ->evaluate($context['reservation']->fresh(['contract', 'payments', 'flightRequest', 'aircraft']));
+        $this->assertFalse($authorization['can_pay']);
+        $this->assertContains('CONTRACT_NOT_COMPLETED', $authorization['blocking_reasons']);
     }
 
     public function test_repeated_signature_does_not_duplicate_pending_payment_or_change_contract_terms(): void

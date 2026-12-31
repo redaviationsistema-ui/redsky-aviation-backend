@@ -124,10 +124,9 @@ class CharterTestFixtureGenerator
                 $contract = ContratoReserva::query()->create([
                     'reservation_id' => $reservation->id,
                     'contract_code' => 'CTF-CONTRACT-'.strtoupper(substr($suffix, 0, 16)),
-                    'status' => 'completed', 'terms_snapshot' => [...$snapshot, 'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash],
-                    'docusign_envelope_id' => null, 'docusign_status' => 'completed',
-                    'generated_at' => now(), 'completed_at' => now(), 'signer_name' => 'Synthetic TEST Client',
-                    'signer_email' => 'charter-test-client-'.$client->id.'@example.invalid', 'client_user_id' => $client->id,
+                    'status' => 'generated', 'terms_snapshot' => [...$snapshot, 'commercial_snapshot_hash' => $reservation->commercial_snapshot_hash],
+                    'docusign_envelope_id' => null, 'docusign_status' => 'generated',
+                    'generated_at' => now(),
                 ]);
                 $contract->forceFill(['is_test' => true])->save();
 

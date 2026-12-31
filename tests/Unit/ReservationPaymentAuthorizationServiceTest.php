@@ -234,6 +234,7 @@ class ReservationPaymentAuthorizationServiceTest extends TestCase
             ? (new ContratoReserva)->forceFill([
                 'docusign_status' => $contractStatus,
                 'completed_at' => $contractStatus === 'completed' ? now() : null,
+                'docusign_envelope_id' => $contractStatus === 'completed' ? 'env-unit-verified-signature' : null,
                 'terms_snapshot' => [
                     ...$snapshot,
                     'commercial_snapshot_hash' => $snapshotHash,

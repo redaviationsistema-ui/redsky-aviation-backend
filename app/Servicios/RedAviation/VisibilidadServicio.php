@@ -35,9 +35,11 @@ class VisibilidadServicio
         $reservation = $skipReservationLookup ? null : $this->resolveReservation($solicitud);
         $latestPayment = $this->resolveLatestPayment($reservation);
         $contract = $reservation?->contract;
-        $contractReadyForPayment = in_array(strtolower((string) ($contract?->status ?? '')), ['signed', 'completed'], true)
-            || strtolower((string) ($contract?->docusign_status ?? '')) === 'completed'
-            || filled($contract?->signed_pdf_path);
+        $contractReadyForPayment = strtolower((string) ($contract?->docusign_status ?? '')) === 'completed'
+            && $contract?->completed_at !== null
+            && (filled($contract?->docusign_envelope_id)
+                || (! $contract?->is_test && filled($contract?->signed_pdf_path) && $contract?->signed_at !== null
+                    && $contract?->signed_by_user_id !== null));
 
         $timeline = $includeTimeline && $operacion
             ? ($operacion->relationLoaded('timeline')

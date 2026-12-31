@@ -35,7 +35,11 @@ class ReservationPaymentAuthorizationService
 
         $contractCompleted = $reservation->contract
             && strtolower((string) $reservation->contract->docusign_status) === 'completed'
-            && $reservation->contract->completed_at !== null;
+            && $reservation->contract->completed_at !== null
+            && (filled($reservation->contract->docusign_envelope_id)
+                || (! $reservation->is_test && filled($reservation->contract->signed_pdf_path)
+                    && $reservation->contract->signed_at !== null
+                    && $reservation->contract->signed_by_user_id !== null));
         if (! $contractCompleted) {
             $blockingReasons[] = 'CONTRACT_NOT_COMPLETED';
         } elseif ($reservation->is_test && ! $reservation->contract->is_test) {

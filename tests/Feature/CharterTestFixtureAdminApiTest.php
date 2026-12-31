@@ -61,8 +61,10 @@ class CharterTestFixtureAdminApiTest extends TestCase
         self::assertFalse($reservation->aircraft->is_active ?? false);
         self::assertSame('suspended', $reservation->provider->approval_status);
         self::assertTrue($reservation->contract->is_test);
-        self::assertSame('completed', $reservation->contract->docusign_status);
+        self::assertSame('generated', $reservation->contract->status);
+        self::assertSame('generated', $reservation->contract->docusign_status);
         self::assertNull($reservation->contract->docusign_envelope_id);
+        self::assertNull($reservation->contract->completed_at);
         $this->assertDatabaseMissing('payments', ['reservation_id' => $reservation->id]);
         $this->assertDatabaseMissing('aircraft_availability_blocks', ['reservation_id' => $reservation->id]);
         $this->assertDatabaseHas('audit_logs', ['entity' => 'charter_test_fixture', 'entity_id' => (string) $reservation->id]);
@@ -93,7 +95,7 @@ class CharterTestFixtureAdminApiTest extends TestCase
         $this->assertDatabaseMissing('charter_test_payment_authorizations', ['user_id' => $client->id]);
     }
 
-    public function test_demo_client_can_accept_a_noncommercial_synthetic_contract_without_docusign(): void
+    public function test_demo_fixture_cannot_mark_a_contract_signed_without_docusign(): void
     {
         $admin = Usuario::factory()->create(['role' => 'admin', 'status' => 'active']);
         $client = Usuario::factory()->create(['role' => 'client', 'status' => 'active']);
@@ -121,18 +123,17 @@ class CharterTestFixtureAdminApiTest extends TestCase
         $this->withToken(TokenApi::issue($client))
             ->postJson('/api/v1/cliente/reservas/'.$reservation->id.'/contrato/generar',
                 ['accept_demo_terms' => true], ['Idempotency-Key' => 'demo-contract-accept-01'])
-            ->assertOk()->assertJsonPath('contract.docusign_envelope_id', null)
-            ->assertJsonPath('contract.terms_snapshot.demo_contract.synthetic', true)
-            ->assertJsonPath('contract.terms_snapshot.demo_contract.commercially_valid', false);
+            ->assertStatus(409)
+            ->assertJsonPath('message', 'CHARTER_TEST_CONTRACT_GENERATION_NOT_IMPLEMENTED');
+
+        $this->assertSame('created', $reservation->contract->fresh()->docusign_status);
+        $this->assertNull($reservation->contract->fresh()->completed_at);
 
         $availability = $this->getJson('/api/v1/cliente/reservas/'.$reservation->id.'/payment-availability');
-        self::assertTrue((bool) $availability->json('payments_available'), json_encode($availability->json('unavailable_reasons')));
-        $availability
-            ->assertOk()->assertJsonPath('payment_mode', 'test')->assertJsonPath('payments_enabled', true)
-            ->assertJsonPath('payments_available', true)->assertJsonPath('stripe_key_present', true)
-            ->assertJsonPath('stripe_publishable_key', 'pk_test_demofixtureonly')
-            ->assertJsonPath('actions.full.allowed', true)->assertJsonPath('actions.full.amount_minor', 250000)
-            ->assertJsonPath('unavailable_reasons', []);
+        self::assertFalse((bool) $availability->json('payments_available'), json_encode($availability->json()));
+        $availability->assertOk()->assertJsonPath('payment_mode', 'test')
+            ->assertJsonPath('payments_available', false)
+            ->assertJsonFragment(['CONTRACT_NOT_COMPLETED']);
     }
 
     public function test_fixture_replay_is_idempotent_and_changed_payload_conflicts(): void
@@ -199,6 +200,14 @@ class CharterTestFixtureAdminApiTest extends TestCase
             'services.stripe.webhook_secret_mode' => '']);
         $fixture = $this->postFixture($admin, $this->payload($client))->assertCreated();
         $flightId = (int) $fixture->json('fixture.flight_request_id');
+        $reservation = Reserva::query()->with('contract')->findOrFail($fixture->json('fixture.reservation_id'));
+        // Fixture state represents a previously verified DocuSign completion;
+        // Stripe TEST itself never synthesizes contract evidence.
+        $reservation->contract->forceFill([
+            'status' => 'completed', 'docusign_status' => 'completed',
+            'docusign_envelope_id' => 'env_test_verified_fixture_'.$reservation->id,
+            'completed_at' => now(), 'signed_at' => now(),
+        ])->save();
         $intentId = 'pi_ctf_'.strtolower(substr((string) $fixture->json('fixture.reservation_code'), -8));
 
         $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
@@ -222,8 +231,13 @@ class CharterTestFixtureAdminApiTest extends TestCase
         $webhookAlias = $this->mockStripeWebhookVerifier();
         $webhookAlias->shouldReceive('constructEvent')->once()->andReturn($event);
         $this->postJson('/api/v1/stripe/webhook', [], ['Stripe-Signature' => 't=1,v1=synthetic'])->assertOk();
-        self::assertSame('paid', Reserva::query()->where('id', $fixture->json('fixture.reservation_id'))->value('status'));
+        self::assertSame('pending_payment', Reserva::query()->where('id', $fixture->json('fixture.reservation_id'))->value('status'));
+        self::assertSame('pending', \App\Modelos\Pago::query()->where('stripe_payment_intent_id', $intentId)->value('status'));
         self::assertSame('test', \App\Modelos\Pago::query()->where('stripe_payment_intent_id', $intentId)->value('stripe_mode'));
+        $this->assertDatabaseHas('charter_payment_operations', [
+            'stripe_payment_intent_id' => $intentId, 'state' => 'succeeded',
+        ]);
+        $this->assertDatabaseMissing('commissions', ['reservation_id' => $fixture->json('fixture.reservation_id')]);
         self::assertDatabaseHas('webhook_events', ['event_id' => $event->id, 'stripe_mode' => 'test', 'status' => 'processed']);
     }
 }

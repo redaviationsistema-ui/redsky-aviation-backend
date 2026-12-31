@@ -262,7 +262,11 @@ class CharterFinancialSummaryService
             'contractual_status' => $contractualStatus,
             'contract' => [
                 'status' => $contractualStatus,
-                'signature_verified' => strtolower((string) $contract?->docusign_status) === 'completed' && $contract?->completed_at !== null,
+                'signature_verified' => strtolower((string) $contract?->docusign_status) === 'completed'
+                    && $contract?->completed_at !== null
+                    && (filled($contract?->docusign_envelope_id)
+                        || (! $contract?->is_test && filled($contract?->signed_pdf_path) && $contract?->signed_at !== null
+                            && $contract?->signed_by_user_id !== null)),
                 'signed_pdf_status' => $this->signedPdfStatus($contract),
             ],
             'operational_status' => (string) ($reservation->flightRequest?->status ?: $reservation->status),

@@ -589,7 +589,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
     }
 
     #[RunInSeparateProcess]
-    public function test_verified_demo_charter_payment_intent_uses_system_principal_without_client_authorization(): void
+    public function test_demo_system_principal_cannot_use_a_synthetic_contract_to_authorize_test_payment(): void
     {
         config()->set('logging.default', 'null');
         $this->seed();
@@ -617,27 +617,13 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $identity->method('demoIdentity')->willReturn(['verified' => true, 'reasons' => []]);
         $this->app->instance(FinancialEnvironmentIdentityResolver::class, $identity);
 
-        $snapshot = (array) $context['reservation']->commercial_snapshot;
-        $intentAlias = Mockery::mock('alias:Stripe\\PaymentIntent');
-        $intentAlias->shouldReceive('create')->once()->andReturn((object) [
-            'id' => 'pi_demo_autonomous_only', 'client_secret' => 'pi_demo_autonomous_only_secret',
-            'status' => 'requires_payment_method', 'livemode' => false,
-            'amount' => (int) round(((float) $snapshot['total_amount']) * 100),
-            'currency' => strtolower((string) $snapshot['currency']),
-            'metadata' => (object) ['payment_mode' => 'test', 'financial_product' => 'charter_reservation'],
-        ]);
-        Mockery::mock('alias:Stripe\\Checkout\\Session')->shouldNotReceive('create');
-
-        $paymentResponse = $this->withToken($context['token'])->withHeader('Idempotency-Key', 'demo-charter-payment-01')
-            ->postJson('/api/v1/cliente/stripe/payment-intent', ['flight_request_id' => $context['flightRequest']->id]);
-        $operation = CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->first();
-        self::assertSame(200, $paymentResponse->status(), json_encode([
-            'response' => $paymentResponse->json(), 'state' => $operation?->state, 'last_error' => $operation?->last_error,
-        ]));
-        $paymentResponse->assertJsonPath('payment_intent_id', 'pi_demo_autonomous_only');
+        $authorization = $this->withToken($context['token'])
+            ->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-authorization')
+            ->assertStatus(409)
+            ->assertJsonPath('authorized', false);
+        self::assertContains('CONTRACT_NOT_COMPLETED', $authorization->json('blocking_reasons'));
         $this->assertDatabaseMissing('charter_test_payment_authorizations', ['user_id' => $context['user']->id]);
-        $this->assertDatabaseHas('charter_payment_operations', ['reservation_id' => $context['reservation']->id,
-            'stripe_mode' => 'test', 'livemode' => false, 'test_authorization_id' => $principal->id]);
+        $this->assertDatabaseMissing('charter_payment_operations', ['reservation_id' => $context['reservation']->id]);
     }
 
     #[RunInSeparateProcess]
@@ -1421,7 +1407,9 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'docusign_status' => 'completed',
             'signed_at' => now(),
             'completed_at' => now(),
-            'docusign_envelope_id' => null,
+            // The fixture models a Laravel-verified DocuSign completion. TEST
+            // payment tests must not use a synthetic completed contract.
+            'docusign_envelope_id' => 'env_test_verified_contract_'.$reservation->id,
             'is_test' => true,
             'signer_name' => $user->name,
             'signer_email' => $user->email,
