@@ -1144,9 +1144,13 @@ class StripeFlightCheckoutFlowTest extends TestCase
         $this->assertDatabaseMissing('commissions', ['reservation_id' => $context['reservation']->id]);
         $this->withHeader('Authorization', 'Bearer '.$context['token'])
             ->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-authorization')
-            ->assertStatus(409)
+            ->assertOk()
             ->assertJsonPath('authorized', false)
             ->assertJsonPath('can_pay', false)
+            ->assertJsonPath('payment_state', 'test_simulation_completed')
+            ->assertJsonPath('payment_completed', true)
+            ->assertJsonPath('test_simulation_completed', true)
+            ->assertJsonPath('balance_due_minor', 0)
             ->assertJsonPath('test_simulation.status', 'succeeded')
             ->assertJsonFragment(['CHARTER_TEST_SIMULATION_ALREADY_COMPLETED']);
     }

@@ -18,6 +18,17 @@ class CharterFinancialSummaryClientControlador extends ControladorBase
             'obligation' => $summary['obligation'],
             'totals' => $summary['totals'],
             'financial_status' => $summary['financial_status'],
+            // Keep successful Stripe TEST simulations visible to the customer
+            // without mixing them into commercial totals or transactions.
+            'test_simulations' => array_map(static fn (array $simulation) => [
+                'generation' => $simulation['generation'],
+                'status' => $simulation['status'],
+                'amount_minor' => $simulation['amount_minor'],
+                'currency' => $simulation['currency'],
+                'mode' => $simulation['mode'],
+                'livemode' => $simulation['livemode'],
+                'commercial_settlement' => $simulation['commercial_settlement'],
+            ], $summary['test_simulations']),
             'refund_status' => $summary['refund_status'],
             'contractual_status' => $summary['contractual_status'],
             'contract' => $summary['contract'],

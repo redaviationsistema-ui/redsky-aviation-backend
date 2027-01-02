@@ -239,10 +239,29 @@ class ReservaControlador extends ControladorBase
             'currency' => strtoupper((string) data_get($testSimulation->response_payload, 'test_result.currency', $testSimulation->currency)),
             'commercial_settlement' => false,
         ] : null;
-        $blockingReasons = array_values(array_unique([
+        $obligationMinor = (int) round(((float) data_get($reservation->commercial_snapshot, 'total_amount', 0)) * 100);
+        $obligationCurrency = strtoupper((string) data_get($reservation->commercial_snapshot, 'currency', $reservation->currency ?: 'USD'));
+        $testSimulationCompleted = $stripeMode === 'test'
+            && $testSimulationPayload !== null
+            && $obligationMinor > 0
+            && $testSimulationPayload['amount_minor'] === $obligationMinor
+            && $testSimulationPayload['currency'] === $obligationCurrency;
+        $authorizationBlockingReasons = array_values(array_unique([
             ...(array) ($authorization['blocking_reasons'] ?? []),
             ...($stripeModeError !== null ? [$stripeModeError] : []),
-            ...($stripeMode === 'test' && $testSimulationPayload !== null
+        ]));
+        $terminalTestSimulation = $testSimulationCompleted && $authorizationBlockingReasons === [];
+        $financialConflicts = [
+            'FINANCIAL_REVIEW_REQUIRED',
+            'STRIPE_PAYMENT_REQUIRES_RECONCILIATION',
+            'PAYMENT_OPERATION_ACTIVE_OR_UNCERTAIN',
+            'MANUAL_PAYMENT_REQUIRES_REVIEW',
+        ];
+        $terminalCommercialPayment = ($authorization['payment_status'] ?? null) === 'paid'
+            && array_intersect($financialConflicts, $authorizationBlockingReasons) === [];
+        $blockingReasons = array_values(array_unique([
+            ...$authorizationBlockingReasons,
+            ...($testSimulationCompleted
                 ? ['CHARTER_TEST_SIMULATION_ALREADY_COMPLETED'] : []),
         ]));
         $authorized = (bool) ($authorization['authorized'] ?? false) && $blockingReasons === [];
@@ -250,6 +269,20 @@ class ReservaControlador extends ControladorBase
         $authorization['authorized'] = $authorized;
         $authorization['can_pay'] = $authorized;
         $authorization['payment_mode'] = $stripeMode;
+        $authorization['payment_state'] = $terminalTestSimulation
+            ? 'test_simulation_completed'
+            : ($terminalCommercialPayment ? 'paid' : 'pending');
+        $authorization['payment_completed'] = $terminalTestSimulation
+            || $terminalCommercialPayment;
+        $authorization['requires_reconciliation'] = in_array('FINANCIAL_REVIEW_REQUIRED', $blockingReasons, true)
+            || in_array('STRIPE_PAYMENT_REQUIRES_RECONCILIATION', $blockingReasons, true);
+        $authorization['test_simulation_completed'] = $terminalTestSimulation;
+        if ($terminalTestSimulation || $terminalCommercialPayment) {
+            $authorization['paid_amount_minor'] = $terminalTestSimulation
+                ? $testSimulationPayload['amount_minor']
+                : $obligationMinor;
+            $authorization['balance_due_minor'] = 0;
+        }
         if ($stripeModeError !== null) {
             $authorization['code'] = $stripeModeError;
             $authorization['message'] = 'La configuración de pagos Stripe para el ambiente asignado no está disponible. No se inició ningún cobro; inténtalo más tarde o contacta a soporte.';
@@ -281,7 +314,7 @@ class ReservaControlador extends ControladorBase
             'request_id' => $reservation->flight_request_id,
             'aircraft_id' => $reservation->aircraft_id,
             'test_simulation' => $testSimulationPayload,
-        ], $stripeModeError !== null ? ($stripeModeErrorStatus >= 500 ? $stripeModeErrorStatus : 503) : ($authorized ? 200 : 409));
+        ], $stripeModeError !== null ? ($stripeModeErrorStatus >= 500 ? $stripeModeErrorStatus : 503) : (($authorized || $terminalTestSimulation || $terminalCommercialPayment) ? 200 : 409));
     }
 
     public function operation(Request $request, mixed $reservation)

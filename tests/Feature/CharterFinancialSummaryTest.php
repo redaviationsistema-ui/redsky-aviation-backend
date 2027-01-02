@@ -119,6 +119,49 @@ class CharterFinancialSummaryTest extends TestCase
         $this->assertSame('succeeded', $summary['test_simulations'][0]['status']);
         $this->assertFalse($summary['test_simulations'][0]['commercial_settlement']);
         $this->assertCount(0, $summary['transactions']);
+
+        $clientSummary = $this->withToken(TokenApi::issue($ctx['client'], 'client-summary-test-simulation'))
+            ->getJson('/api/v1/cliente/reservas/'.$ctx['reservation']->id.'/financial-summary')
+            ->assertOk()
+            ->assertJsonPath('financial_summary.financial_status', 'pending')
+            ->assertJsonPath('financial_summary.totals.confirmed_collected_minor', 0)
+            ->assertJsonPath('financial_summary.totals.contractual_balance_due_minor', 1599000)
+            ->assertJsonPath('financial_summary.test_simulations.0.status', 'succeeded')
+            ->assertJsonPath('financial_summary.test_simulations.0.amount_minor', 1599000)
+            ->assertJsonPath('financial_summary.test_simulations.0.commercial_settlement', false);
+        $this->assertArrayNotHasKey('response_payload', $clientSummary->json('financial_summary.test_simulations.0'));
+    }
+
+    public function test_completed_live_payment_returns_terminal_authorization_without_allowing_another_charge(): void
+    {
+        config([
+            'financial_environment.environment' => 'live',
+            'charter_payments.mode' => 'live',
+            'charter_payments.live_payments_enabled' => true,
+            'services.stripe.secret' => 'sk_live_charter_authorization_test',
+            'services.stripe.publishable' => 'pk_live_charterauthorizationtest',
+            'services.stripe.webhook_secret' => 'whsec_live_charter_authorization_test',
+            'services.stripe.webhook_secret_mode' => 'live',
+        ]);
+        $ctx = $this->context();
+        $this->payment($ctx, [
+            'provider' => 'stripe',
+            'status' => 'paid',
+            'stripe_mode' => 'live',
+            'livemode' => true,
+            'stripe_payment_intent_id' => 'pi_live_paid_terminal',
+        ]);
+
+        $this->withToken(TokenApi::issue($ctx['client'], 'client-live-payment-terminal'))
+            ->getJson('/api/v1/cliente/reservas/'.$ctx['reservation']->id.'/payment-authorization')
+            ->assertOk()
+            ->assertJsonPath('authorized', false)
+            ->assertJsonPath('can_pay', false)
+            ->assertJsonPath('payment_mode', 'live')
+            ->assertJsonPath('payment_state', 'paid')
+            ->assertJsonPath('payment_completed', true)
+            ->assertJsonPath('paid_amount_minor', 1599000)
+            ->assertJsonPath('balance_due_minor', 0);
     }
 
     public function test_distinct_paid_stripe_identities_are_both_visible_as_overpayment(): void
