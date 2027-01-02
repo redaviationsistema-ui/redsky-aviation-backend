@@ -16,6 +16,20 @@ class CharterStripeModeResolver
         $operation = CharterPaymentOperation::query()->where('reservation_id', $reservation->id)
             ->orderByDesc('generation')->first();
 
+        // A completed TEST operation is a simulation, not a commercial payment
+        // scope. Once the centrally configured mode is LIVE, permit the next
+        // generation to resolve as LIVE while keeping all historical operations
+        // pinned to their original credentials and livemode.
+        if ($operation
+            && $operation->stripe_mode === 'test'
+            && $operation->state === 'succeeded'
+            && data_get($operation->response_payload, 'test_result.result') === 'simulated_success'
+            && data_get($operation->response_payload, 'test_result.commercial_settlement') === false
+            && strtolower(trim((string) config('charter_payments.mode', 'live'))) === 'live'
+            && ! $reservation->is_test) {
+            return $this->forNewOperation($reservation, $userId);
+        }
+
         return $operation
             ? $this->forStoredOperation($operation)
             : $this->forNewOperation($reservation, $userId);

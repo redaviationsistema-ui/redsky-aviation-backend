@@ -225,9 +225,25 @@ class ReservaControlador extends ControladorBase
             skipInventoryForStripeTest: $financialScope === 'test',
         );
 
+        $testSimulation = \App\Modelos\CharterPaymentOperation::query()
+            ->where('reservation_id', $reservation->id)
+            ->where('stripe_mode', 'test')
+            ->orderByDesc('generation')
+            ->get(['id', 'generation', 'state', 'amount_minor', 'currency', 'response_payload'])
+            ->first(fn ($operation) => $operation->state === 'succeeded'
+                && data_get($operation->response_payload, 'test_result.result') === 'simulated_success'
+                && data_get($operation->response_payload, 'test_result.commercial_settlement') === false);
+        $testSimulationPayload = $testSimulation ? [
+            'status' => 'succeeded',
+            'amount_minor' => (int) data_get($testSimulation->response_payload, 'test_result.amount_received_minor', $testSimulation->amount_minor),
+            'currency' => strtoupper((string) data_get($testSimulation->response_payload, 'test_result.currency', $testSimulation->currency)),
+            'commercial_settlement' => false,
+        ] : null;
         $blockingReasons = array_values(array_unique([
             ...(array) ($authorization['blocking_reasons'] ?? []),
             ...($stripeModeError !== null ? [$stripeModeError] : []),
+            ...($stripeMode === 'test' && $testSimulationPayload !== null
+                ? ['CHARTER_TEST_SIMULATION_ALREADY_COMPLETED'] : []),
         ]));
         $authorized = (bool) ($authorization['authorized'] ?? false) && $blockingReasons === [];
         $authorization['blocking_reasons'] = $blockingReasons;
@@ -254,6 +270,7 @@ class ReservaControlador extends ControladorBase
             'selected_secret_type' => $selectedSecretType,
             'configuration_cached' => app()->configurationIsCached(),
             'payment_mode' => $stripeMode,
+            'test_simulation' => $testSimulationPayload,
             'authorized' => $authorized,
             'stripe_configuration_error' => $stripeModeError,
         ]);
@@ -263,6 +280,7 @@ class ReservaControlador extends ControladorBase
             'reservation_id' => $reservation->id,
             'request_id' => $reservation->flight_request_id,
             'aircraft_id' => $reservation->aircraft_id,
+            'test_simulation' => $testSimulationPayload,
         ], $stripeModeError !== null ? ($stripeModeErrorStatus >= 500 ? $stripeModeErrorStatus : 503) : ($authorized ? 200 : 409));
     }
 

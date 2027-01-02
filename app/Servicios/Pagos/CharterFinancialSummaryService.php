@@ -82,6 +82,36 @@ class CharterFinancialSummaryService
                 ->whereIn('payment_id', $paymentIds)->get(['id', 'payment_id', 'stripe_refund_id', 'amount_minor', 'status', 'currency'])->groupBy('payment_id');
         }
 
+        // TEST operations are simulated Stripe traffic. Keep them visible to the
+        // owner for diagnosis, but remove their payments and operations from the
+        // commercial totals and processing state entirely.
+        $testOperations = $operations->filter(fn ($operation) => $operation->stripe_mode === 'test')->values();
+        $testPaymentIds = $testOperations->pluck('payment_id')->filter()->map(fn ($id) => (int) $id)->all();
+        $testPayments = $payments->filter(fn ($payment) => $payment->stripe_mode === 'test'
+            || in_array((int) $payment->id, $testPaymentIds, true)
+            || is_array(data_get($payment->gateway_response, 'stripe_test_result')))->values();
+        $testPaymentIds = array_values(array_unique([...$testPaymentIds, ...$testPayments->pluck('id')->map(fn ($id) => (int) $id)->all()]));
+        $testSimulations = $testOperations->map(function ($operation) {
+            $result = (array) data_get($operation->response_payload, 'test_result', []);
+            $completed = $operation->state === 'succeeded'
+                && ($result['result'] ?? null) === 'simulated_success'
+                && ($result['commercial_settlement'] ?? true) === false;
+
+            return [
+                'operation_id' => (int) $operation->id,
+                'generation' => (int) $operation->generation,
+                'status' => $completed ? 'succeeded' : (in_array($operation->state, ['creating', 'pending', 'uncertain'], true)
+                    ? 'processing' : (string) $operation->state),
+                'amount_minor' => (int) ($result['amount_received_minor'] ?? $operation->amount_minor),
+                'currency' => strtoupper((string) ($result['currency'] ?? $operation->currency)),
+                'mode' => 'test',
+                'livemode' => false,
+                'commercial_settlement' => false,
+            ];
+        })->values()->all();
+        $payments = $payments->reject(fn ($payment) => in_array((int) $payment->id, $testPaymentIds, true))->values();
+        $operations = $operations->reject(fn ($operation) => $operation->stripe_mode === 'test')->values();
+
         [$obligationMinor, $obligationCurrency, $snapshotIssue] = $this->resolveObligation($reservation);
         $contract = $reservation->contract;
         $contractualStatus = $this->contractState($reservation, $snapshotIssue);
@@ -256,6 +286,7 @@ class CharterFinancialSummaryService
             'totals_by_currency' => $this->currencyTotals($confirmedByCurrency, $refundedByCurrency, $pendingByCurrency),
             'obligation_financially_covered' => $obligationCovered,
             'financial_status' => $financialStatus,
+            'test_simulations' => $testSimulations,
             'refund_status' => $refundState,
             'reconciliation_required' => $reconciliationRequired,
             'reconciliation_codes' => array_values(array_unique($reconciliationCodes)),

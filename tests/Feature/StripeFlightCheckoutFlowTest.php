@@ -184,9 +184,11 @@ class StripeFlightCheckoutFlowTest extends TestCase
     #[RunInSeparateProcess]
     public function test_live_reservation_uses_the_shared_checkout_flow_with_mocked_live_credentials(): void
     {
+        config()->set('logging.default', 'null');
         $this->seed();
         config([
             'financial_environment.environment' => 'live',
+            'charter_payments.mode' => 'live',
             'charter_payments.live_payments_enabled' => true,
             'services.stripe.secret' => 'sk_live_backend_checkout',
             'services.stripe.publishable' => 'pk_live_backendcheckout',
@@ -213,14 +215,14 @@ class StripeFlightCheckoutFlowTest extends TestCase
                 'cs_live_mocked_reservation', $parameters,
             ));
 
-        $this->withToken($context['token'])
+        $response = $this->withToken($context['token'])
             ->postJson('/api/v1/cliente/stripe/checkout/create', [
                 'flight_request_id' => $context['flightRequest']->id,
                 'success_url' => 'https://example.com/success',
                 'cancel_url' => 'https://example.com/cancel',
-            ])
-            ->assertOk()
-            ->assertJsonPath('checkout_session_id', 'cs_live_mocked_reservation');
+            ]);
+        self::assertSame(200, $response->status(), $response->getContent());
+        $response->assertJsonPath('checkout_session_id', 'cs_live_mocked_reservation');
 
         $this->assertDatabaseHas('charter_payment_operations', [
             'reservation_id' => $context['reservation']->id,
@@ -1103,7 +1105,7 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'state' => 'succeeded',
             'response_payload' => [
                 ...$operation->response_payload,
-                'test_result' => ['result' => 'simulated_success'],
+                'test_result' => ['result' => 'simulated_success', 'commercial_settlement' => false],
             ],
             'completed_at' => now(),
         ])->save();
@@ -1140,6 +1142,65 @@ class StripeFlightCheckoutFlowTest extends TestCase
             'payment_status' => 'pending',
         ]);
         $this->assertDatabaseMissing('commissions', ['reservation_id' => $context['reservation']->id]);
+        $this->withHeader('Authorization', 'Bearer '.$context['token'])
+            ->getJson('/api/v1/cliente/reservas/'.$context['reservation']->id.'/payment-authorization')
+            ->assertStatus(409)
+            ->assertJsonPath('authorized', false)
+            ->assertJsonPath('can_pay', false)
+            ->assertJsonPath('test_simulation.status', 'succeeded')
+            ->assertJsonFragment(['CHARTER_TEST_SIMULATION_ALREADY_COMPLETED']);
+    }
+
+    public function test_completed_test_simulation_allows_a_new_live_generation_without_replaying_test(): void
+    {
+        $this->seed();
+        config([
+            'financial_environment.environment' => 'test',
+            'charter_payments.test_payments_enabled' => true,
+            'services.stripe.test_secret' => 'sk_test_backend_checkout',
+            'services.stripe.test_publishable' => 'pk_test_backendcheckout',
+        ]);
+        $context = $this->createFlightPaymentContext();
+        $service = app(\App\Servicios\Pagos\CharterPaymentOperationService::class);
+        $created = $service->acquire($context['reservation'], $context['flightRequest'], $context['user']->id,
+            'checkout', 1599000, 'USD', ['mode' => 'payment', 'line_items' => []]);
+        $old = $created['operation'];
+        $old->forceFill([
+            'state' => 'succeeded',
+            'stripe_checkout_session_id' => 'cs_test_completed_simulation',
+            'response_payload' => ['test_result' => [
+                'result' => 'simulated_success', 'commercial_settlement' => false,
+                'amount_received_minor' => 1599000, 'currency' => 'USD',
+            ]],
+        ])->save();
+
+        // Model the owner later changing the centrally configured server policy.
+        $context['provider']->forceFill(['is_test' => false])->save();
+        $context['aircraft']->forceFill(['is_test' => false])->save();
+        $context['flightRequest']->forceFill(['is_test' => false])->save();
+        $context['quote']->forceFill(['is_test' => false])->save();
+        $context['reservation']->forceFill(['is_test' => false])->save();
+        $context['reservation']->contract()->update(['is_test' => false]);
+        config([
+            'financial_environment.environment' => 'live',
+            'charter_payments.mode' => 'live',
+            'charter_payments.live_payments_enabled' => true,
+            'services.stripe.secret' => 'sk_live_backend_checkout',
+            'services.stripe.publishable' => 'pk_live_backendcheckout',
+            'services.stripe.webhook_secret' => 'whsec_backend_checkout_live',
+            'services.stripe.webhook_secret_mode' => 'live',
+        ]);
+
+        $result = $service->acquire($context['reservation']->fresh(), $context['flightRequest']->fresh(),
+            $context['user']->id, 'checkout', 1599000, 'USD', ['mode' => 'payment', 'line_items' => []]);
+
+        self::assertArrayHasKey('should_call_stripe', $result, json_encode($result));
+        self::assertTrue($result['should_call_stripe']);
+        self::assertSame(2, (int) $result['operation']->generation);
+        self::assertSame('live', $result['operation']->stripe_mode);
+        self::assertTrue($result['operation']->livemode);
+        self::assertSame('succeeded', $old->fresh()->state);
+        self::assertSame(2, CharterPaymentOperation::query()->where('reservation_id', $context['reservation']->id)->count());
     }
 
     private function configureStripe(): void

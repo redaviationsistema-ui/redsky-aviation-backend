@@ -271,8 +271,9 @@ class StripePagoControlador extends ControladorBase
             ], $exception->getStatusCode() >= 500 ? $exception->getStatusCode() : 503);
         }
         $snapshot = $reservation->commercial_snapshot ?? [];
-        $amount = (float) ($snapshot['total_amount'] ?? 0);
-        abort_if($amount <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
+        $amountMinor = $this->decimalToMinorUnits($snapshot['total_amount'] ?? null);
+        abort_if($amountMinor === null || $amountMinor <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
+        $amount = $amountMinor / 100;
 
         $reusablePayment = $this->findStoredReservationStripePayment(
             reservationId: (int) $reservation->id,
@@ -359,6 +360,9 @@ class StripePagoControlador extends ControladorBase
                     $intent = $this->retrievePaymentIntent($existingIntentId);
                     if (strtolower((string) ($intent->status ?? '')) === 'canceled') {
                         $this->markPaymentSafelyRetryable($reusablePayment, 'payment_intent_canceled');
+                    } elseif (strtolower((string) ($intent->status ?? '')) === 'succeeded') {
+                        return $this->finalizeSuccessfulPayment($flightRequest, $reservation, $existingIntentId,
+                            paymentMethod: 'stripe_payment_intent', resolvedPaymentIntent: $intent);
                     } else {
                         return $this->paymentOperationConflict('PAYMENT_CHANNEL_ALREADY_ACTIVE');
                     }
@@ -397,7 +401,7 @@ class StripePagoControlador extends ControladorBase
                     'product_data' => [
                         'name' => 'Reserva de vuelo privado #'.$flightRequest->id,
                     ],
-                    'unit_amount' => (int) round($amount * 100),
+                    'unit_amount' => $amountMinor,
                 ],
                 'quantity' => 1,
             ]],
@@ -417,7 +421,7 @@ class StripePagoControlador extends ControladorBase
             $flightRequest,
             (int) $request->user()->id,
             'checkout',
-            (int) round($amount * 100),
+            $amountMinor,
             (string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD'),
             $checkoutPayload,
         );
@@ -560,8 +564,9 @@ class StripePagoControlador extends ControladorBase
             ], $exception->getStatusCode() >= 500 ? $exception->getStatusCode() : 503));
         }
         $snapshot = $reservation->commercial_snapshot ?? [];
-        $amount = (float) ($snapshot['total_amount'] ?? 0);
-        abort_if($amount <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
+        $amountMinor = $this->decimalToMinorUnits($snapshot['total_amount'] ?? null);
+        abort_if($amountMinor === null || $amountMinor <= 0, 422, 'La reserva no tiene un snapshot comercial valido para cobrar.');
+        $amount = $amountMinor / 100;
 
         $reusablePayment = $this->findStoredReservationStripePayment(
             reservationId: (int) $reservation->id,
@@ -648,6 +653,9 @@ class StripePagoControlador extends ControladorBase
                     $intent = $this->retrievePaymentIntent($existingIntentId);
                     if (strtolower((string) ($intent->status ?? '')) === 'canceled') {
                         $this->markPaymentSafelyRetryable($reusablePayment, 'payment_intent_canceled');
+                    } elseif (strtolower((string) ($intent->status ?? '')) === 'succeeded') {
+                        return $this->finalizeSuccessfulPayment($flightRequest, $reservation, $existingIntentId,
+                            paymentMethod: 'stripe_payment_intent', resolvedPaymentIntent: $intent);
                     } elseif (! CharterPaymentOperation::query()->where('payment_id', $reusablePayment->id)->exists()) {
                         return $this->paymentOperationConflict('PAYMENT_CHANNEL_ALREADY_ACTIVE');
                     }
@@ -669,7 +677,7 @@ class StripePagoControlador extends ControladorBase
         }
 
         $paymentIntentPayload = [
-            'amount' => (int) round($amount * 100),
+            'amount' => $amountMinor,
             'currency' => strtolower((string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD')),
             'automatic_payment_methods' => ['enabled' => true],
             'receipt_email' => $data['contact_email'] ?? $request->user()->email,
@@ -683,7 +691,7 @@ class StripePagoControlador extends ControladorBase
             $flightRequest,
             (int) $request->user()->id,
             'payment_intent',
-            (int) round($amount * 100),
+            $amountMinor,
             (string) ($snapshot['currency'] ?? $reservation->currency ?? 'USD'),
             $paymentIntentPayload,
         );
@@ -1499,6 +1507,16 @@ class StripePagoControlador extends ControladorBase
             ?: ($pricingContext['total'] ?? 0)
             ?: ($pricingContext['final_price'] ?? 0)
         );
+    }
+
+    private function decimalToMinorUnits(mixed $amount): ?int
+    {
+        $value = trim((string) $amount);
+        if (! preg_match('/^(\d+)(?:\.(\d{1,2}))?$/', $value, $parts)) return null;
+        $whole = ltrim($parts[1], '0');
+        $whole = $whole === '' ? '0' : $whole;
+        if (strlen($whole) > 12 || (strlen($whole) === 12 && (int) $whole > intdiv(PHP_INT_MAX, 100))) return null;
+        return ((int) $whole * 100) + (int) str_pad($parts[2] ?? '', 2, '0');
     }
 
     private function resolveFlightRequestPricingBreakdown(SolicitudVuelo $flightRequest): array

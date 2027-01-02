@@ -125,6 +125,55 @@ class CharterPaymentOperationService
                 }
 
                 return ['operation' => $operation, 'should_call_stripe' => false];
+            } elseif (! $createdNewOperation
+                && $operation->state === 'succeeded'
+                && $operation->stripe_mode === 'test'
+                && data_get($operation->response_payload, 'test_result.result') === 'simulated_success'
+                && data_get($operation->response_payload, 'test_result.commercial_settlement') === false) {
+                if (! CharterPaymentWriteSwitch::enabled()) {
+                    return ['conflict' => 'PAYMENT_WRITES_DISABLED', 'operation' => $operation];
+                }
+                try {
+                    $scope = $this->modeResolver->forNewOperation($lockedReservation, $userId);
+                } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+                    return ['conflict' => (string) $exception->getMessage(), 'operation' => $operation];
+                }
+                // Do not create another TEST charge after a completed simulation.
+                // A new generation is valid only when server policy has moved this
+                // real reservation to LIVE.
+                if ($scope['mode'] !== 'live') {
+                    return ['conflict' => 'CHARTER_TEST_SIMULATION_ALREADY_COMPLETED', 'operation' => $operation];
+                }
+                $nextOperation = $this->newOperation(
+                    $lockedReservation,
+                    $flightRequest,
+                    $userId,
+                    $channel,
+                    $obligationFingerprint,
+                    $amountMinor,
+                    $currency,
+                    $requestPayload,
+                    $operation->generation + 1,
+                    $scope,
+                );
+                $payment = Pago::query()->create([
+                    'user_id' => $userId,
+                    'reservation_id' => $lockedReservation->id,
+                    'flight_request_id' => $flightRequest->id,
+                    'payment_type' => 'reservation',
+                    'amount' => number_format($amountMinor / 100, 2, '.', ''),
+                    'currency' => strtoupper($currency),
+                    'provider' => 'stripe',
+                    'status' => 'pending',
+                    'stripe_mode' => $nextOperation->stripe_mode,
+                    'livemode' => $nextOperation->livemode,
+                    'gateway_response' => ['charter_operation_id' => $nextOperation->id, 'generation' => $nextOperation->generation],
+                ]);
+                $nextOperation->forceFill(['payment_id' => $payment->id])->save();
+                $nextPayload = $this->attachOperationIdentity($nextOperation, $requestPayload);
+                $nextOperation->forceFill(['request_payload' => $nextPayload])->save();
+
+                return ['operation' => $nextOperation->fresh(), 'should_call_stripe' => true];
             } elseif (! $createdNewOperation && $operation->state === 'confirmed_not_chargeable') {
                 if (! CharterPaymentWriteSwitch::enabled()) {
                     return ['conflict' => 'PAYMENT_WRITES_DISABLED', 'operation' => $operation];

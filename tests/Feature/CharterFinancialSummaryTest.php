@@ -90,6 +90,37 @@ class CharterFinancialSummaryTest extends TestCase
         $this->assertSame('covered', $summary['financial_status']);
     }
 
+    public function test_successful_test_simulation_is_visible_but_never_counted_as_commercial_money_or_processing(): void
+    {
+        $ctx = $this->context();
+        $payment = $this->payment($ctx, [
+            'status' => 'pending', 'stripe_mode' => 'test', 'livemode' => false,
+            'stripe_payment_intent_id' => 'pi_test_simulation_only',
+            'gateway_response' => ['stripe_test_result' => [
+                'result' => 'simulated_success', 'commercial_settlement' => false,
+            ]],
+        ]);
+        $operation = $this->operation($ctx, $payment, [
+            'stripe_mode' => 'test', 'livemode' => false, 'state' => 'succeeded',
+            'stripe_payment_intent_id' => 'pi_test_simulation_only',
+            'response_payload' => ['test_result' => [
+                'result' => 'simulated_success', 'commercial_settlement' => false,
+                'amount_received_minor' => 1599000, 'currency' => 'USD',
+            ]],
+        ]);
+
+        $summary = $this->summary($ctx['reservation']);
+        $this->assertSame(0, $summary['totals']['confirmed_collected_minor']);
+        $this->assertSame(0, $summary['totals']['processing_operations_count']);
+        $this->assertSame(1599000, $summary['totals']['contractual_balance_due_minor']);
+        $this->assertSame('pending', $summary['financial_status']);
+        $this->assertFalse($summary['reconciliation_required']);
+        $this->assertSame($operation->id, $summary['test_simulations'][0]['operation_id']);
+        $this->assertSame('succeeded', $summary['test_simulations'][0]['status']);
+        $this->assertFalse($summary['test_simulations'][0]['commercial_settlement']);
+        $this->assertCount(0, $summary['transactions']);
+    }
+
     public function test_distinct_paid_stripe_identities_are_both_visible_as_overpayment(): void
     {
         $ctx = $this->context();
@@ -126,7 +157,8 @@ class CharterFinancialSummaryTest extends TestCase
     public function test_administrative_refund_requires_scoped_permission_and_uses_mocked_stripe_idempotently(): void
     {
         $ctx = $this->context();
-        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_endpoint']);
+        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_endpoint',
+            'stripe_mode' => 'test', 'livemode' => false]);
         $admin = $this->admin();
         config(['charter_payments.financial_admin_user_ids' => [$admin->id],
             'charter_payments.refund_user_ids' => [$admin->id], 'charter_payments.refunds_enabled' => true,
@@ -160,7 +192,8 @@ class CharterFinancialSummaryTest extends TestCase
     public function test_refund_cannot_exceed_original_payment_after_successful_refunds(): void
     {
         $ctx = $this->context();
-        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_limit']);
+        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_limit',
+            'stripe_mode' => 'test', 'livemode' => false]);
         $admin = $this->admin();
         CharterRefund::query()->create(['payment_id' => $payment->id, 'reservation_id' => $ctx['reservation']->id,
             'requested_by' => $admin->id, 'amount_minor' => 1000000, 'currency' => 'USD', 'status' => 'succeeded',
@@ -180,7 +213,8 @@ class CharterFinancialSummaryTest extends TestCase
     public function test_stripe_refund_transport_uncertainty_is_persisted_and_retried_with_same_provider_identity(): void
     {
         $ctx = $this->context();
-        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_uncertain']);
+        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_refund_uncertain',
+            'stripe_mode' => 'test', 'livemode' => false]);
         $admin = $this->admin();
         config(['charter_payments.financial_admin_user_ids' => [$admin->id], 'charter_payments.refund_user_ids' => [$admin->id],
             'charter_payments.refunds_enabled' => true, 'services.stripe.secret' => 'sk_test_unit']);
@@ -208,7 +242,8 @@ class CharterFinancialSummaryTest extends TestCase
     public function test_exception_resolution_requires_matching_retrieved_stripe_evidence_and_audit_context(): void
     {
         $ctx = $this->context();
-        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_abc123']);
+        $payment = $this->payment($ctx, ['provider' => 'stripe', 'status' => 'paid', 'stripe_payment_intent_id' => 'pi_abc123',
+            'stripe_mode' => 'test', 'livemode' => false]);
         $admin = $this->admin();
         $this->exception($ctx, ['stripe_payment_intent_id' => $payment->stripe_payment_intent_id, 'code' => 'charter_webhook_identity_unresolved']);
         $exception = DB::table('charter_payment_exceptions')->where('stripe_payment_intent_id', $payment->stripe_payment_intent_id)->first();
@@ -401,7 +436,7 @@ class CharterFinancialSummaryTest extends TestCase
             ...$ctx['reservation']->commercial_snapshot,
             'commercial_snapshot_hash' => $ctx['reservation']->commercial_snapshot_hash,
             'docusign' => ['signed_pdf_status' => 'pending_retrieval'],
-        ]])->save();
+        ], 'docusign_envelope_id' => 'env-summary-verified'])->save();
         $before = [$ctx['reservation']->fresh()->status, $ctx['flight']->fresh()->status];
         $summary = $this->summary($ctx['reservation']);
 
@@ -562,8 +597,8 @@ class CharterFinancialSummaryTest extends TestCase
             'flight_request_id' => $ctx['flight']->id, 'payment_type' => 'reservation', 'amount' => '15990.00',
             'currency' => 'USD', 'provider' => 'stripe', 'status' => 'paid',
             'stripe_payment_intent_id' => 'pi_summary_'.$ctx['reservation']->id.'_'.bin2hex(random_bytes(3)),
-            'stripe_mode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? 'test' : null,
-            'livemode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? false : null,
+            'stripe_mode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? 'live' : null,
+            'livemode' => ($overrides['provider'] ?? 'stripe') === 'stripe' ? true : null,
         ], $overrides));
     }
 
